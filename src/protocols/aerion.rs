@@ -953,6 +953,7 @@ async fn build_hysteria2_config(
             congestion_control: remote.congestion_control.clone(),
             auth_timeout: hysteria_auth_timeout(remote)?,
             masquerade,
+            alpn_protocols: remote.alpn.clone(),
         },
     ))
 }
