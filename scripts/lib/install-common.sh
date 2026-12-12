@@ -6,6 +6,9 @@
 : "${SERVICE_NAME:=noders}"
 : "${LEGACY_SERVICE_NAME:=${SERVICE_NAME}-anytls}"
 INSTALL_ONLY="${INSTALL_ONLY:-0}"
+# User-facing product name. The command/binary name stays lowercase
+# rsnode; noders survives only as legacy paths/unit names for migration.
+DISPLAY_NAME="RsNode"
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -335,7 +338,7 @@ print_bind_later_guidance() {
     break
   done
   shopt -u nullglob
-  echo "安装完成（仅安装二进制，未绑定面板）"
+  echo "$DISPLAY_NAME 安装完成（仅安装二进制，未绑定面板）"
   if [[ "$preserved" -eq 1 ]]; then
     echo "已有实例配置已保留：${CONFIG_DIR%/}/machines/"
   fi
@@ -514,7 +517,7 @@ append_unique_service_unit() {
   local candidate existing
   candidate="$1"
   if ! valid_managed_service_unit_name "$candidate"; then
-    printf 'Skipping invalid rsnode service unit name: %q\n' "$candidate" >&2
+    printf 'Skipping invalid RsNode service unit name: %q\n' "$candidate" >&2
     return 0
   fi
   for existing in "${DISCOVERED_UNITS[@]}"; do
@@ -595,7 +598,138 @@ support_root_dir() {
 }
 
 runtime_binary_path() {
+  printf '%s\n' "$(support_root_dir)/rsnode"
+}
+
+# Pre-rename installed binary location. Kept only so installs made
+# before the rename can be detected, backed up and migrated; removed
+# after a successful install/upgrade once no unit references it.
+legacy_runtime_binary_path() {
   printf '%s\n' "$(support_root_dir)/noders"
+}
+
+# Binary inside an unpacked release bundle: rsnode preferred, noders
+# fallback for bundles built before the rename.
+staging_binary_path() {
+  if [[ -x "$1/rsnode" ]]; then
+    printf '%s\n' "$1/rsnode"
+  elif [[ -x "$1/noders" ]]; then
+    printf '%s\n' "$1/noders"
+  else
+    printf '%s\n' "$1/rsnode"
+  fi
+}
+
+# Currently installed binary: the new path, or the legacy path on an
+# install that has not migrated yet.
+installed_runtime_binary_path() {
+  if [[ -x "$(runtime_binary_path)" ]]; then
+    runtime_binary_path
+  elif [[ -x "$(legacy_runtime_binary_path)" ]]; then
+    legacy_runtime_binary_path
+  else
+    runtime_binary_path
+  fi
+}
+
+# Seed the new binary path with the currently installed (old) binary
+# before any unit file is rewritten to point at it, so an aborted
+# upgrade never leaves units ExecStart-ing a missing file.
+preseed_runtime_binary() {
+  local runtime_binary legacy_binary
+  runtime_binary="$(runtime_binary_path)"
+  [[ -x "$runtime_binary" ]] && return 0
+  legacy_binary="$(legacy_runtime_binary_path)"
+  if [[ -x "$legacy_binary" ]]; then
+    install -d "$(support_root_dir)"
+    install -m 0755 "$legacy_binary" "$runtime_binary"
+  elif [[ -x "$PREFIX/bin/${SERVICE_NAME}-anytls" ]]; then
+    install -d "$(support_root_dir)"
+    install -m 0755 "$PREFIX/bin/${SERVICE_NAME}-anytls" "$runtime_binary"
+  fi
+}
+
+# Remove the pre-rename binary after a successful install/upgrade.
+# If some unit/service script still references the old path (e.g. a
+# unit we could not rewrite), keep it and say so instead of breaking
+# that service on its next restart.
+remove_legacy_runtime_binary() {
+  local legacy_binary unit_path
+  legacy_binary="$(legacy_runtime_binary_path)"
+  [[ -e "$legacy_binary" || -L "$legacy_binary" ]] || return 0
+  if [[ "$legacy_binary" -ef "$(runtime_binary_path)" ]]; then
+    return 0
+  fi
+  shopt -s nullglob
+  for unit_path in     /etc/systemd/system/${SERVICE_NAME}.service     /etc/systemd/system/${SERVICE_NAME}-*.service     /etc/systemd/system/${LEGACY_SERVICE_NAME}.service     /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service     "${OPENRC_DIR:-/etc/init.d}/${SERVICE_NAME}"     "${OPENRC_DIR:-/etc/init.d}/${SERVICE_NAME}-"*     "${OPENRC_DIR:-/etc/init.d}/${LEGACY_SERVICE_NAME}"     "${OPENRC_DIR:-/etc/init.d}/${LEGACY_SERVICE_NAME}-"*; do
+    [[ -f "$unit_path" ]] || continue
+    if grep -Fq "$legacy_binary" "$unit_path"; then
+      shopt -u nullglob
+      echo "Keeping legacy binary $legacy_binary: $unit_path still references it." >&2
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  rm -f "$legacy_binary"
+}
+
+# Rewrite every existing systemd unit for a bound instance so its
+# ExecStart follows runtime_binary_path (rename migration). Units
+# whose instance config is gone are left alone. Root only; a
+# customized service account is preserved.
+refresh_existing_systemd_units() {
+  local template="${1:-}" unit_path unit_name instance_id config_path existing_user
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  shopt -s nullglob
+  for unit_path in /etc/systemd/system/${SERVICE_NAME}-*.service; do
+    [[ -f "$unit_path" ]] || continue
+    unit_name="$(basename "$unit_path" .service)"
+    instance_id="${unit_name#${SERVICE_NAME}-}"
+    [[ -n "$instance_id" ]] || continue
+    config_path="$(node_config_path "$instance_id")"
+    [[ -f "$config_path" ]] || continue
+    existing_user="$(sed -n 's/^User=//p' "$unit_path" 2>/dev/null | head -n 1)"
+    if [[ "$existing_user" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      SERVICE_USER="$existing_user"
+    else
+      SERVICE_USER="noders"
+    fi
+    render_systemd_service_file "$unit_path" "$config_path" "$template"
+  done
+  shopt -u nullglob
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# OpenRC twin of refresh_existing_systemd_units: re-render every
+# existing service script so command= follows runtime_binary_path,
+# preserving the configured command_user account.
+refresh_existing_openrc_units() {
+  local service_path unit_name instance_id config_path
+  local service_user="noders" service_group="noders" command_user
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  command -v rc-service >/dev/null 2>&1 || return 0
+  shopt -s nullglob
+  for service_path in     "${OPENRC_DIR:-/etc/init.d}/${SERVICE_NAME}"     "${OPENRC_DIR:-/etc/init.d}/${SERVICE_NAME}-"*     "${OPENRC_DIR:-/etc/init.d}/${LEGACY_SERVICE_NAME}"     "${OPENRC_DIR:-/etc/init.d}/${LEGACY_SERVICE_NAME}-"*; do
+    [[ -f "$service_path" ]] || continue
+    command_user="$(sed -n 's/^command_user="\([^"]*\)"$/\1/p' "$service_path" | head -n 1)"
+    if [[ -n "$command_user" ]]; then
+      IFS=':' read -r service_user service_group <<<"$command_user"
+      [[ -n "$service_user" ]] || service_user="noders"
+      [[ -n "$service_group" ]] || service_group="$service_user"
+      break
+    fi
+  done
+  for service_path in "${OPENRC_DIR:-/etc/init.d}/${SERVICE_NAME}-"*; do
+    [[ -f "$service_path" ]] || continue
+    unit_name="$(basename "$service_path")"
+    instance_id="${unit_name#${SERVICE_NAME}-}"
+    [[ -n "$instance_id" ]] || continue
+    config_path="$(node_config_path "$instance_id")"
+    [[ -f "$config_path" ]] || continue
+    render_openrc_service_file "$service_path" "$instance_id" "$config_path" "$service_user" "$service_group"
+  done
+  shopt -u nullglob
 }
 
 write_manager_install_env() {
@@ -626,6 +760,8 @@ write_management_script() {
 
   cat > "$target" <<'EOF'
 #!/usr/bin/env bash
+# RsNode manager script — installed and regenerated by the RsNode
+# installer on install/upgrade; local edits will be overwritten.
 set -euo pipefail
 
 DEFAULT_PREFIX="/usr/local"
@@ -635,8 +771,10 @@ DEFAULT_LOG_DIR="/var/log/noders"
 DEFAULT_RUN_DIR="/run/noders"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# Display name is always rsnode (noders is the legacy internal name).
+# Command name is lowercase rsnode (noders is the legacy alias);
+# DISPLAY_NAME is the user-facing product name.
 PROG_NAME="rsnode"
+DISPLAY_NAME="RsNode"
 SUPPORT_DIR=""
 PREFIX=""
 CONFIG_DIR=""
@@ -685,10 +823,10 @@ Commands:
       when any instance is down.
 
   version
-      Show the installed rsnode and Aerion kernel versions.
+      Show the installed RsNode and Aerion kernel versions.
 
   kernel
-      Show the Aerion kernel and rsnode versions.
+      Show the Aerion kernel and RsNode versions.
 
   enable / disable
       Enable or disable autostart for all instances.
@@ -707,7 +845,7 @@ Commands:
 
   update [--version <tag>] [--no-restart]
   upgrade [--version <tag>] [--no-restart]
-      Upgrade the installed rsnode binary (upgrade is an alias).
+      Upgrade the installed RsNode binary (upgrade is an alias).
 
   uninstall [--purge] [--yes]
       Remove the whole installation. Without --purge the instance
@@ -740,10 +878,10 @@ Commands:
   start [all|selector...]
   stop [all|selector...]
   restart [all|selector...]
-      Control discovered rsnode services. With no selector, all services are targeted.
+      Control discovered RsNode services. With no selector, all services are targeted.
 
   log [-f|--follow] [-n|--lines <count>] [all|selector...]
-      Show rsnode logs. With no selector, all services are targeted.
+      Show RsNode logs. With no selector, all services are targeted.
 
   help
       Show this help message.
@@ -791,7 +929,7 @@ append_unique_unit() {
       ;;
   esac
   if [[ ! "$candidate" =~ ^[A-Za-z0-9_.:@-]+$ ]]; then
-    printf 'Skipping invalid rsnode service unit name: %q\n' "$candidate" >&2
+    printf 'Skipping invalid RsNode service unit name: %q\n' "$candidate" >&2
     return 0
   fi
   for existing in "${DISCOVERED_UNITS[@]}"; do
@@ -858,13 +996,25 @@ load_install_env() {
   LEGACY_SERVICE_NAME="${LEGACY_SERVICE_NAME:-${SERVICE_NAME}-anytls}"
 }
 
+# Installed agent binary: rsnode, with the pre-rename noders path as
+# fallback so an install that has not migrated yet keeps working.
+manager_binary_path() {
+  if [[ -x "$SUPPORT_DIR/rsnode" ]]; then
+    printf '%s\n' "$SUPPORT_DIR/rsnode"
+  elif [[ -x "$SUPPORT_DIR/noders" ]]; then
+    printf '%s\n' "$SUPPORT_DIR/noders"
+  else
+    printf '%s\n' "$SUPPORT_DIR/rsnode"
+  fi
+}
+
 print_discovered_units() {
   if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
-    echo "No rsnode services were discovered."
+    echo "No RsNode services were discovered."
     return
   fi
 
-  echo "Discovered rsnode services (${SERVICE_MANAGER}):"
+  echo "Discovered RsNode services (${SERVICE_MANAGER}):"
   local unit
   for unit in "${DISCOVERED_UNITS[@]}"; do
     echo "  - $unit"
@@ -956,7 +1106,7 @@ resolve_targets() {
     exit 1
   fi
   if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
-    echo "No rsnode services were discovered." >&2
+    echo "No RsNode services were discovered." >&2
     exit 1
   fi
 
@@ -974,7 +1124,7 @@ resolve_targets() {
       fi
     done
     if [[ "$matched" -ne 0 ]]; then
-      echo "No rsnode service matched selector: $selector" >&2
+      echo "No RsNode service matched selector: $selector" >&2
       print_discovered_units >&2
       exit 1
     fi
@@ -998,7 +1148,7 @@ require_helper_script() {
   helper="$1"
   if [[ ! -f "$helper" ]]; then
     echo "Required helper script not found: $helper" >&2
-    echo "Please reinstall rsnode so the support files are refreshed." >&2
+    echo "Please reinstall RsNode so the support files are refreshed." >&2
     exit 1
   fi
 }
@@ -1126,7 +1276,7 @@ show_logs() {
 # ---- Interactive menu (xbnode-style numbered menu) ----
 # Numbering, titles and layout mirror xbnode's menu (cmd/xbnode/menu.go)
 # verbatim; only the binary/service names differ. Items whose backend
-# feature does not exist yet in rsnode (1 node binding, 10 kernel switch,
+# feature does not exist yet in RsNode (1 node binding, 10 kernel switch,
 # 16/17/18 block rules) say so plainly instead of pretending to work.
 
 menu_is_tty() {
@@ -1269,7 +1419,7 @@ print_menu_status_lines() {
     是) autostart="$(colorize_status "$autostart" green)" ;;
     否) autostart="$(colorize_status "$autostart" red)" ;;
   esac
-  echo "rsnode 状态：$status"
+  echo "RsNode 状态：$status"
   echo "是否开机自启：$autostart"
   local rule rule_state
   for rule in ads bt-proto pt-tracker smtp antivirus competitor abuse; do
@@ -1284,24 +1434,24 @@ print_menu_status_lines() {
 
 print_menu() {
   echo
-  echo "==================== rsnode 管理菜单 ===================="
+  echo "==================== RsNode 管理菜单 ===================="
   echo "  首次安装请使用 install.sh；本菜单用于已安装后的日常管理。"
   echo "  支持系统：Ubuntu、Debian、CentOS、RHEL、Rocky、AlmaLinux、Fedora、Alpine"
   echo "  支持架构：amd64、arm64（systemd 或 OpenRC）"
   echo "------------------------------------------------------------"
   printf '  %2d. %s%s\n' 1  "安装/绑定节点    " "填写面板地址、节点密钥（server_token）和节点 ID，绑定单个节点"
   printf '  %2d. %s%s\n' 2  "绑定机器        " "填写面板地址、机器密钥和机器 ID，绑定一台机器"
-  printf '  %2d. %s%s\n' 3  "启动服务        " "启动 rsnode 服务"
-  printf '  %2d. %s%s\n' 4  "停止服务        " "停止 rsnode 服务（需确认）"
-  printf '  %2d. %s%s\n' 5  "重启服务        " "重启 rsnode 服务（需确认）"
+  printf '  %2d. %s%s\n' 3  "启动服务        " "启动 RsNode 服务"
+  printf '  %2d. %s%s\n' 4  "停止服务        " "停止 RsNode 服务（需确认）"
+  printf '  %2d. %s%s\n' 5  "重启服务        " "重启 RsNode 服务（需确认）"
   printf '  %2d. %s%s\n' 6  "查看服务状态    " "服务、健康检查与实例一览"
   printf '  %2d. %s%s\n' 7  "查看实例列表    " "列出已绑定的节点/机器实例"
   printf '  %2d. %s%s\n' 8  "查看实时日志    " "跟随输出服务日志，按 Ctrl+C 退出（将结束菜单程序）"
   printf '  %2d. %s%s\n' 9  "查看内核版本    " "显示 Aerion 内核版本"
   printf '  %2d. %s%s\n' 10 "更新到最新版    " "从发布页下载最新版并替换二进制（需确认）"
   printf '  %2d. %s%s\n' 11 "卸载            " "停止并删除服务与二进制，可选清除配置（需确认）"
-  printf '  %2d. %s%s\n' 12 "开启开机自启    " "设置 rsnode 开机自启"
-  printf '  %2d. %s%s\n' 13 "关闭开机自启    " "取消 rsnode 开机自启"
+  printf '  %2d. %s%s\n' 12 "开启开机自启    " "设置 RsNode 开机自启"
+  printf '  %2d. %s%s\n' 13 "关闭开机自启    " "取消 RsNode 开机自启"
   printf '  %2d. %s%s\n' 14 "删除实例        " "删除一个已绑定的节点/机器实例"
   printf '  %2d. %s%s\n' 15 "去广告开关      " "查看当前状态并一键开启/关闭广告拦截（需重启）"
   printf '  %2d. %s%s\n' 16 "更新广告规则    " "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"
@@ -1387,7 +1537,7 @@ instance_health_port() {
 }
 
 probe_health_port() {
-  local port="$1" binary="$SUPPORT_DIR/noders"
+  local port="$1" binary="$(manager_binary_path)"
   if [[ -x "$binary" ]]; then
     "$binary" health --port "$port" >/dev/null 2>&1
     return
@@ -1627,11 +1777,11 @@ cmd_health() {
 }
 
 show_version() {
-  local binary="$SUPPORT_DIR/noders"
+  local binary="$(manager_binary_path)"
   if [[ -x "$binary" ]]; then
     "$binary" --version
   else
-    echo "未找到 rsnode 二进制：$binary（尚未安装？）" >&2
+    echo "未找到 RsNode 二进制：$binary（尚未安装？）" >&2
     return 1
   fi
 }
@@ -1874,27 +2024,28 @@ menu_bind_machine() {
   return "$status"
 }
 
-# Menu 9 / `rsnode kernel`: rsnode is single-kernel (Aerion), so
+# Menu 9 / `rsnode kernel`: RsNode is single-kernel (Aerion), so
 # instead of xbnode's kernel switch this shows the kernel version
 # xbnode's 查看版本 item was removed at DTRT request as it
 # conflicted with this item; kernel version is the one kept,
 # and later items renumbered sequentially (no gaps). The
-# binary prints "noders <ver>" then "aerion <ver>"; an older binary
+# binary prints "rsnode <ver>" then "aerion <ver>" (pre-rename
+# binaries print "noders <ver>"); an older binary
 # without the aerion line is reported as unknown rather than guessed.
 show_kernel_version() {
-  local binary="$SUPPORT_DIR/noders" output rsnode_version aerion_version
+  local binary="$(manager_binary_path)" output rsnode_version aerion_version
   if [[ ! -x "$binary" ]]; then
-    echo "未找到 rsnode 二进制：$binary（尚未安装？）" >&2
+    echo "未找到 RsNode 二进制：$binary（尚未安装？）" >&2
     return 1
   fi
   output="$("$binary" --version)" || return 1
-  rsnode_version="$(printf '%s\n' "$output" | sed -n 's/^noders[[:space:]]\{1,\}//p' | head -n 1)"
+  rsnode_version="$(printf '%s\n' "$output" | awk '$1 == "rsnode" || $1 == "noders" { print $2; exit }')"
   aerion_version="$(printf '%s\n' "$output" | sed -n 's/^aerion[[:space:]]\{1,\}//p' | head -n 1)"
   echo "内核：Aerion"
   if [[ -n "$aerion_version" ]]; then
     echo "Aerion 内核版本：$aerion_version"
   else
-    echo "Aerion 内核版本：未知（当前二进制未提供，更新 rsnode 后可见）"
+    echo "Aerion 内核版本：未知（当前二进制未提供，更新 RsNode 后可见）"
   fi
 }
 
@@ -1914,7 +2065,7 @@ menu_uninstall() {
     echo "配置将保留在 $CONFIG_DIR，重装后可继续使用。"
   fi
   status=0
-  confirm_prompt "确认卸载 rsnode 吗？此操作不可撤销" || status=$?
+  confirm_prompt "确认卸载 RsNode 吗？此操作不可撤销" || status=$?
   if [[ "$status" -ne 0 ]]; then
     echo "已取消。"
     return 0
@@ -2463,7 +2614,7 @@ menu_service_action() {
   case "$action" in
     stop)
       status=0
-      confirm_prompt "确认停止 rsnode 服务吗？停止后所有节点将离线" || status=$?
+      confirm_prompt "确认停止 RsNode 服务吗？停止后所有节点将离线" || status=$?
       if [[ "$status" -ne 0 ]]; then
         echo "已取消。"
         return 0
@@ -2471,7 +2622,7 @@ menu_service_action() {
       ;;
     restart)
       status=0
-      confirm_prompt "确认重启 rsnode 服务吗？重启期间现有连接会中断" || status=$?
+      confirm_prompt "确认重启 RsNode 服务吗？重启期间现有连接会中断" || status=$?
       if [[ "$status" -ne 0 ]]; then
         echo "已取消。"
         return 0
@@ -2771,12 +2922,12 @@ cmd_bind() {
 
 cmd_config() {
   local subcommand="${1:-}"
-  local binary="$SUPPORT_DIR/noders"
+  local binary="$(manager_binary_path)"
   case "$subcommand" in
     init)
       shift
       if [[ ! -x "$binary" ]]; then
-        echo "rsnode binary not found: $binary (not installed?)" >&2
+        echo "RsNode binary not found: $binary (not installed?)" >&2
         return 1
       fi
       # Peek at mode/ids/output to place the config under the
@@ -2842,7 +2993,7 @@ cmd_config() {
     check)
       shift
       if [[ ! -x "$binary" ]]; then
-        echo "rsnode binary not found: $binary (not installed?)" >&2
+        echo "RsNode binary not found: $binary (not installed?)" >&2
         return 1
       fi
       if [[ -n "${1:-}" ]]; then
@@ -2854,7 +3005,7 @@ cmd_config() {
     health-port)
       shift
       if [[ ! -x "$binary" ]]; then
-        echo "rsnode binary not found: $binary (not installed?)" >&2
+        echo "RsNode binary not found: $binary (not installed?)" >&2
         return 1
       fi
       local config_path=""
@@ -3020,21 +3171,38 @@ install_support_file() {
   install -m "$mode" "$src" "$dst"
 }
 
-# rsnode: one-command menu entry (mirrors the xbnode habit; name decided
-# 2026-12-12 and stays rsnode even if repo naming changes). It is a
-# relative symlink to the noders manager in the same bin directory, so
-# the default PREFIX yields /usr/local/bin/rsnode and a custom or
-# non-root PREFIX keeps the shortcut next to the manager it opens.
-rsnode_link_path() {
-  printf '%s\n' "${PREFIX%/}/bin/rsnode"
+# Manager layout: $PREFIX/bin/rsnode is the real manager script (the
+# one-command menu entry, mirroring the xbnode habit) and
+# $PREFIX/bin/noders is a legacy relative symlink to it, so both names
+# keep working after the rename. Before the rename the arrangement was
+# flipped (real script at bin/noders, bin/rsnode symlinking to it);
+# install_management_support migrates that layout in place.
+#
+# A foreign file/symlink/directory at either path (a user's own
+# command) is never clobbered or deleted: install warns and degrades
+# to whichever name is usable, uninstall leaves it in place.
+MANAGER_SCRIPT_PATH=""
+
+manager_script_is_managed() {
+  # Our generated manager script carries this marker in its header.
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  head -n 5 "$1" 2>/dev/null | grep -Fq 'RsNode manager script'
 }
 
-# Only a symlink pointing at this installation's manager counts as ours.
-# Anything else at that path (a user's own rsnode command, a directory,
-# a link elsewhere) is foreign and must never be clobbered or deleted.
+# Pre-rename manager script (real file at bin/noders, no marker yet).
+legacy_manager_script_is_managed() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  grep -Fq 'PROG_NAME="rsnode"' "$1" 2>/dev/null
+}
+
+# True when bin/rsnode is ours: the real manager script, or the
+# pre-rename symlink to the noders manager.
 rsnode_link_is_managed() {
   local link target
-  link="$(rsnode_link_path)"
+  link="${PREFIX%/}/bin/rsnode"
+  if manager_script_is_managed "$link"; then
+    return 0
+  fi
   [[ -L "$link" ]] || return 1
   target="$(readlink "$link")" || return 1
   [[ "$target" == "noders" \
@@ -3042,43 +3210,66 @@ rsnode_link_is_managed() {
     || "$target" == "$PREFIX/bin/noders" ]]
 }
 
-install_rsnode_link() {
-  local link
-  link="$(rsnode_link_path)"
-
-  if rsnode_link_is_managed; then
-    # Already ours (install/upgrade re-run): leave it exactly as is.
-    return 0
-  fi
-  if [[ -e "$link" || -L "$link" ]]; then
-    echo "Warning: $link already exists and is not managed by rsnode; leaving it untouched, so the rsnode menu shortcut was not created. Use ${PREFIX%/}/bin/noders instead." >&2
-    return 0
-  fi
-  # No -f: creation fails rather than following or replacing anything
-  # that appears at the path after the check above.
-  ln -s noders "$link"
+# True when bin/noders is our legacy symlink to the rsnode manager.
+noders_link_is_managed() {
+  local link target
+  link="${PREFIX%/}/bin/noders"
+  [[ -L "$link" ]] || return 1
+  target="$(readlink "$link")" || return 1
+  [[ "$target" == "rsnode" \
+    || "$target" == "${PREFIX%/}/bin/rsnode" \
+    || "$target" == "$PREFIX/bin/rsnode" ]]
 }
 
-remove_rsnode_link() {
+install_legacy_noders_link() {
   local link
-  link="$(rsnode_link_path)"
-
-  if rsnode_link_is_managed; then
-    # rm on a symlink removes the link itself, never its target.
-    rm -f "$link"
-  elif [[ -e "$link" || -L "$link" ]]; then
-    echo "Warning: leaving $link in place; it is not managed by rsnode." >&2
+  link="${PREFIX%/}/bin/noders"
+  if noders_link_is_managed; then
+    return 0
   fi
+  if [[ -L "$link" || -d "$link" ]]; then
+    echo "Warning: $link already exists and is not managed by RsNode; leaving it untouched, so the legacy noders alias was not created. Use ${PREFIX%/}/bin/rsnode instead." >&2
+    return 0
+  fi
+  if [[ -e "$link" ]] && ! legacy_manager_script_is_managed "$link" && ! manager_script_is_managed "$link"; then
+    echo "Warning: $link already exists and is not managed by RsNode; leaving it untouched, so the legacy noders alias was not created. Use ${PREFIX%/}/bin/rsnode instead." >&2
+    return 0
+  fi
+  # Absent, or the pre-rename real manager script: flip it to the
+  # legacy symlink. No -f on ln: creation fails rather than replacing
+  # anything that appears at the path after the checks above.
+  rm -f "$link"
+  ln -s rsnode "$link"
 }
 
 install_management_support() {
-  local staging_dir support_dir
+  local staging_dir support_dir rsnode_path noders_path
   staging_dir="$1"
   support_dir="$(support_root_dir)"
+  rsnode_path="${PREFIX%/}/bin/rsnode"
+  noders_path="${PREFIX%/}/bin/noders"
 
   install -d "$PREFIX/bin" "$support_dir" "$support_dir/lib"
-  write_management_script "$PREFIX/bin/noders"
-  install_rsnode_link
+  if [[ -L "$rsnode_path" ]] && rsnode_link_is_managed; then
+    # Pre-rename layout: bin/rsnode symlinks to the old manager.
+    # Remove the link first so writing the real script cannot follow
+    # it and overwrite through the symlink.
+    rm -f "$rsnode_path"
+  fi
+  if [[ -e "$rsnode_path" || -L "$rsnode_path" ]] && ! manager_script_is_managed "$rsnode_path"; then
+    # Foreign rsnode: never clobber it. Degrade to the pre-rename
+    # layout (real manager at bin/noders) so the install still works.
+    echo "Warning: $rsnode_path already exists and is not managed by RsNode; leaving it untouched. The RsNode manager was installed as $noders_path instead." >&2
+    if noders_link_is_managed; then
+      rm -f "$noders_path"
+    fi
+    MANAGER_SCRIPT_PATH="$noders_path"
+    write_management_script "$noders_path"
+  else
+    MANAGER_SCRIPT_PATH="$rsnode_path"
+    write_management_script "$rsnode_path"
+    install_legacy_noders_link
+  fi
   install_support_file "$staging_dir/install.sh" "$support_dir/install.sh" 0755
   install_support_file "$staging_dir/install-openrc.sh" "$support_dir/install-openrc.sh" 0755
   install_support_file "$staging_dir/upgrade.sh" "$support_dir/upgrade.sh" 0755
@@ -3091,8 +3282,19 @@ install_management_support() {
 }
 
 remove_management_support() {
-  remove_rsnode_link
-  rm -f "$PREFIX/bin/noders"
+  local rsnode_path noders_path
+  rsnode_path="${PREFIX%/}/bin/rsnode"
+  noders_path="${PREFIX%/}/bin/noders"
+  if rsnode_link_is_managed; then
+    rm -f "$rsnode_path"
+  elif [[ -e "$rsnode_path" || -L "$rsnode_path" ]]; then
+    echo "Warning: leaving $rsnode_path in place; it is not managed by RsNode." >&2
+  fi
+  if noders_link_is_managed || manager_script_is_managed "$noders_path" || legacy_manager_script_is_managed "$noders_path"; then
+    rm -f "$noders_path"
+  elif [[ -e "$noders_path" || -L "$noders_path" ]]; then
+    echo "Warning: leaving $noders_path in place; it is not managed by RsNode." >&2
+  fi
   rm -rf "$(support_root_dir)"
 }
 
@@ -3110,7 +3312,7 @@ render_openrc_service_file() {
 #!/sbin/openrc-run
 
 name="${SERVICE_NAME}-${instance_id}"
-description="rsnode service for instance ${instance_id}"
+description="RsNode service for instance ${instance_id}"
 command="$(runtime_binary_path)"
 command_args="${config_path}"
 command_user="${service_user}:${service_group}"
@@ -3136,8 +3338,9 @@ EOF
 }
 
 validate_bundle_panels() {
-  local staging_dir spec spec_panel_type config_path needs_pxboard=0
+  local staging_dir spec spec_panel_type config_path needs_pxboard=0 staging_binary
   staging_dir="$1"
+  staging_binary="$(staging_binary_path "$staging_dir")"
   for spec in "${XBOARD_SPECS[@]:-}"; do
     IFS='|' read -r _ _ _ spec_panel_type <<<"$spec"
     [[ "${spec_panel_type:-xboard}" != "pxboard" ]] || needs_pxboard=1
@@ -3146,8 +3349,8 @@ validate_bundle_panels() {
     [[ -f "$config_path" ]] || continue
     if grep -Eq '^[[:space:]]*type[[:space:]]*=[[:space:]]*"pxboard"' "$config_path"; then needs_pxboard=1; fi
   done
-  if [[ "$needs_pxboard" -eq 1 ]] && ! "$staging_dir/noders" --supported-panels 2>/dev/null | grep -qw pxboard; then
-    echo "This release does not support PxBoard. Use a release or local bundle built from the PxBoard-enabled rsnode source." >&2
+  if [[ "$needs_pxboard" -eq 1 ]] && ! "$staging_binary" --supported-panels 2>/dev/null | grep -qw pxboard; then
+    echo "This release does not support PxBoard. Use a release or local bundle built from the PxBoard-enabled RsNode source." >&2
     exit 1
   fi
 }
@@ -3292,14 +3495,15 @@ spec_allow_insecure() {
 
 validate_panel_bindings() {
   local staging_dir spec panel_api panel_key machine_id spec_panel_type spec_mode spec_node_type instance_id config_path
-  local tmp_dir tmp_config
+  local tmp_dir tmp_config staging_binary
   staging_dir="$1"
+  staging_binary="$(staging_binary_path "$staging_dir")"
   if [[ "${SKIP_PANEL_CHECK:-0}" -eq 1 ]]; then
     echo "Warning: panel binding check skipped (--skip-panel-check); a wrong panel address, key or machine id will surface as a failing service." >&2
     return 0
   fi
-  if [[ ! -x "$staging_dir/noders" ]]; then
-    echo "Bundle binary not found at $staging_dir/noders; cannot validate panel binding." >&2
+  if [[ ! -x "$staging_binary" ]]; then
+    echo "Bundle binary not found at $staging_binary; cannot validate panel binding." >&2
     exit 1
   fi
   if [[ "${HEALTH_PORT_SET:-0}" -eq 1 && "${HEALTH_PORT:-0}" -gt 0 ]]; then
@@ -3350,7 +3554,7 @@ validate_panel_bindings() {
         "$spec_mode" \
         "${spec_node_type:-}"
     fi
-    if ! "$staging_dir/noders" panel-check "$tmp_config"; then
+    if ! "$staging_binary" panel-check "$tmp_config"; then
       rm -rf "$tmp_dir"
       echo "Install aborted before changing anything: panel binding validation failed for $panel_api (${spec_mode}_id $machine_id)." >&2
       echo "Fix the panel address, key or ${spec_mode} id and re-run; use --skip-panel-check only for offline installs." >&2
@@ -3365,7 +3569,7 @@ validate_panel_bindings() {
 probe_health_port() {
   local port binary
   port="$1"
-  binary="$(runtime_binary_path)"
+  binary="$(installed_runtime_binary_path)"
   if [[ -x "$binary" ]]; then
     "$binary" health --port "$port" >/dev/null 2>&1
     return
@@ -3455,7 +3659,7 @@ render_systemd_service_file() {
   fi
   cat > "$target" <<EOF
 [Unit]
-Description=rsnode service
+Description=RsNode service
 After=network-online.target
 Wants=network-online.target
 

@@ -41,7 +41,7 @@ usage() {
   cat <<'EOF'
 Usage: upgrade.sh [options]
 
-Upgrade the installed rsnode binary in place.
+Upgrade the installed RsNode binary in place.
 Existing machine configs, certificates, ACME account files, and state are preserved.
 
 Options:
@@ -213,7 +213,7 @@ parse_args() {
 }
 
 release_layout_present() {
-  [[ -f "$SCRIPT_DIR/noders" ]] &&
+  [[ -f "$SCRIPT_DIR/rsnode" || -f "$SCRIPT_DIR/noders" ]] &&
   [[ -f "$SCRIPT_DIR/config.example.toml" ]] &&
   [[ -f "$COMMON_LIB_PATH" ]] &&
   [[ ! -f "$SCRIPT_DIR/install.env" ]]
@@ -243,12 +243,21 @@ bootstrap_release() {
   local tag asset_suffix package_name archive_path package_root
   tag="$(resolve_release_tag)"
   asset_suffix="$(detect_asset_suffix)"
-  package_name="noders-${tag}-${asset_suffix}"
   TMP_ROOT="$(mktemp -d)"
+  # Current asset name is rsnode-<tag>-<suffix>; releases from before
+  # the rename (and the legacy alias asset) use noders-<tag>-<suffix>.
+  package_name="rsnode-${tag}-${asset_suffix}"
   archive_path="$TMP_ROOT/${package_name}.tar.gz"
-
   echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag}"
-  curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz"
+  if ! curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz"; then
+    package_name="noders-${tag}-${asset_suffix}"
+    archive_path="$TMP_ROOT/${package_name}.tar.gz"
+    echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag} (legacy asset name)"
+    curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz" || {
+      echo "Unable to download the RsNode release bundle for ${tag} (${asset_suffix})." >&2
+      exit 1
+    }
+  fi
   # Verify integrity before extracting/executing anything from the
   # archive. Fail closed: no checksum file or a mismatch aborts.
   # (Signed releases are planned; sha256 from the same release is
@@ -281,8 +290,8 @@ bootstrap_release() {
 }
 
 ensure_existing_installation() {
-  [[ -x "$(runtime_binary_path)" || -x "$PREFIX/bin/${SERVICE_NAME}-anytls" ]] || {
-    echo "Existing installation not found at $(runtime_binary_path)" >&2
+  [[ -x "$(runtime_binary_path)" || -x "$(legacy_runtime_binary_path)" || -x "$PREFIX/bin/${SERVICE_NAME}-anytls" ]] || {
+    echo "Existing installation not found at $(runtime_binary_path) (or legacy $(legacy_runtime_binary_path))" >&2
     echo "Use scripts/install.sh for first-time installation." >&2
     exit 1
   }
@@ -334,7 +343,7 @@ legacy_service_units_detected() {
 legacy_config_or_binary_detected() {
   local config_path
 
-  if [[ -x "$PREFIX/bin/${SERVICE_NAME}-anytls" && ! -x "$(runtime_binary_path)" ]]; then
+  if [[ -x "$PREFIX/bin/${SERVICE_NAME}-anytls" && ! -x "$(runtime_binary_path)" && ! -x "$(legacy_runtime_binary_path)" ]]; then
     return 0
   fi
 
@@ -465,7 +474,7 @@ migrate_legacy_openrc_units() {
 migrate_legacy_layout() {
   migrate_legacy_configs
   if legacy_config_or_binary_detected || [[ ${#MIGRATED_LEGACY_INSTANCES[@]} -gt 0 ]] || legacy_service_units_detected; then
-    echo "Migrating legacy noders-anytls layout to current noders runtime layout."
+    echo "Migrating legacy noders-anytls layout to current RsNode runtime layout."
   fi
   migrate_legacy_systemd_units
   migrate_legacy_openrc_units
@@ -561,15 +570,17 @@ discover_restart_targets() {
 }
 
 backup_current_binary() {
-  if [[ -x "$(runtime_binary_path)" ]]; then
+  local current_binary
+  current_binary="$(installed_runtime_binary_path)"
+  if [[ -x "$current_binary" ]]; then
     need_cmd mktemp
     TMP_ROOT="${TMP_ROOT:-$(mktemp -d)}"
-    BACKUP_BINARY="$TMP_ROOT/noders.previous"
-    cp "$(runtime_binary_path)" "$BACKUP_BINARY"
+    BACKUP_BINARY="$TMP_ROOT/rsnode.previous"
+    cp "$current_binary" "$BACKUP_BINARY"
   elif [[ -x "$PREFIX/bin/${SERVICE_NAME}-anytls" ]]; then
     need_cmd mktemp
     TMP_ROOT="${TMP_ROOT:-$(mktemp -d)}"
-    BACKUP_BINARY="$TMP_ROOT/noders.previous"
+    BACKUP_BINARY="$TMP_ROOT/rsnode.previous"
     cp "$PREFIX/bin/${SERVICE_NAME}-anytls" "$BACKUP_BINARY"
   else
     BACKUP_BINARY=""
@@ -625,60 +636,30 @@ repair_openrc_permissions() {
 
 refresh_systemd_unit_files() {
   [[ "$SERVICE_MANAGER" == "systemd" ]] || return 0
-  [[ "$(id -u)" -eq 0 ]] || return 0
-
-  local unit_name instance_id unit_path config_path existing_user
-  for unit_name in "${DISCOVERED_UNITS[@]}"; do
-    [[ "$unit_name" == "${SERVICE_NAME}-"* ]] || continue
-    instance_id="${unit_name#${SERVICE_NAME}-}"
-    [[ -n "$instance_id" ]] || continue
-    unit_path="/etc/systemd/system/${unit_name}.service"
-    config_path="$(node_config_path "$instance_id")"
-    [[ -f "$config_path" ]] || continue
-    # Preserve a customized service account across the refresh.
-    existing_user="$(sed -n 's/^User=//p' "$unit_path" 2>/dev/null | head -n 1)"
-    if [[ "$existing_user" =~ ^[A-Za-z0-9_-]+$ ]]; then
-      SERVICE_USER="$existing_user"
-    else
-      SERVICE_USER="noders"
-    fi
-    render_systemd_service_file "$unit_path" "$config_path" "$SCRIPT_DIR/packaging/systemd/noders.service"
-  done
+  refresh_existing_systemd_units "$SCRIPT_DIR/packaging/systemd/noders.service"
 }
 
 refresh_openrc_unit_scripts() {
   [[ "$SERVICE_MANAGER" == "openrc" ]] || return 0
-  [[ "$(id -u)" -eq 0 ]] || return 0
-
-  discover_openrc_service_account
-
-  local unit_name node_id service_path config_path
-  for unit_name in "${DISCOVERED_UNITS[@]}"; do
-    [[ "$unit_name" == "${SERVICE_NAME}-"* ]] || continue
-    node_id="${unit_name#${SERVICE_NAME}-}"
-    [[ -n "$node_id" ]] || continue
-    service_path="${OPENRC_DIR%/}/${unit_name}"
-    config_path="$(node_config_path "$node_id")"
-    [[ -f "$config_path" ]] || continue
-    render_openrc_service_file "$service_path" "$node_id" "$config_path" "$OPENRC_SERVICE_USER" "$OPENRC_SERVICE_GROUP"
-  done
+  refresh_existing_openrc_units
 }
 
 install_from_bundle() {
-  local staging_dir runtime_binary config_path
+  local staging_dir staging_binary runtime_binary config_path
   staging_dir="$1"
   validate_bundle_panels "$staging_dir"
+  staging_binary="$(staging_binary_path "$staging_dir")"
   runtime_binary="$(runtime_binary_path)"
 
-  if ! "$staging_dir/noders" --version >/dev/null 2>&1; then
-    echo "Downloaded rsnode binary does not run on this host; upgrade aborted, existing installation untouched." >&2
+  if ! "$staging_binary" --version >/dev/null 2>&1; then
+    echo "Downloaded RsNode binary does not run on this host; upgrade aborted, existing installation untouched." >&2
     exit 1
   fi
   shopt -s nullglob
   for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
-    if ! "$staging_dir/noders" config-check "$config_path" >/dev/null; then
+    if ! "$staging_binary" config-check "$config_path" >/dev/null; then
       shopt -u nullglob
-      echo "Downloaded rsnode binary rejects existing config $config_path; upgrade aborted, existing installation untouched." >&2
+      echo "Downloaded RsNode binary rejects existing config $config_path; upgrade aborted, existing installation untouched." >&2
       exit 1
     fi
   done
@@ -686,12 +667,15 @@ install_from_bundle() {
 
   install -d "$PREFIX/bin"
   install_management_support "$staging_dir"
-  if [[ -e "$runtime_binary" && "$staging_dir/noders" -ef "$runtime_binary" ]]; then
+  if [[ -e "$runtime_binary" && "$staging_binary" -ef "$runtime_binary" ]]; then
     :
   else
-    install -m 0755 "$staging_dir/noders" "$runtime_binary"
+    install -m 0755 "$staging_binary" "$runtime_binary"
   fi
   rm -f "$PREFIX/bin/${SERVICE_NAME}-anytls"
+  # The pre-rename binary is removed by main() only after services
+  # restart healthy on the new binary, so a rollback still has both
+  # the backup and the old path available.
 }
 
 restart_active_units() {
@@ -717,7 +701,7 @@ restart_active_units() {
 
   if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
     RESTART_STATE="no-services"
-    echo "Binary upgraded; no rsnode ${SERVICE_MANAGER} units were found."
+    echo "Binary upgraded; no RsNode ${SERVICE_MANAGER} units were found."
     return 0
   fi
 
@@ -728,9 +712,9 @@ restart_active_units() {
   if [[ ${#RESTART_TARGET_UNITS[@]} -eq 0 ]]; then
     RESTART_STATE="no-active-services"
     if [[ "$SERVICE_MANAGER" == "openrc" ]]; then
-      echo "Binary upgraded; no enabled or running rsnode services needed a restart."
+      echo "Binary upgraded; no enabled or running RsNode services needed a restart."
     else
-      echo "Binary upgraded; no active rsnode services needed a restart."
+      echo "Binary upgraded; no active RsNode services needed a restart."
     fi
     return 0
   fi
@@ -796,13 +780,13 @@ restart_active_units() {
 print_summary() {
   local unit_name
   cat <<EOF
-Upgraded rsnode
+Upgraded RsNode
   Binary: $(runtime_binary_path)
-  Manager: $PREFIX/bin/noders
+  Manager: ${MANAGER_SCRIPT_PATH:-$PREFIX/bin/rsnode}
   Config: $CONFIG_DIR
 EOF
-  if rsnode_link_is_managed; then
-    echo "  Menu:    $PREFIX/bin/rsnode"
+  if noders_link_is_managed; then
+    echo "  Legacy alias: $PREFIX/bin/noders"
   fi
 
   case "$RESTART_STATE" in
@@ -841,6 +825,9 @@ main() {
     return
   fi
 
+  # Seed the renamed binary path with the current binary before any
+  # unit is rewritten to point at it (rename migration).
+  preseed_runtime_binary
   if legacy_layout_detected; then
     migrate_legacy_layout
   else
@@ -855,6 +842,7 @@ main() {
   backup_current_binary
   install_from_bundle "$SCRIPT_DIR"
   restart_active_units
+  remove_legacy_runtime_binary
   print_summary
 }
 

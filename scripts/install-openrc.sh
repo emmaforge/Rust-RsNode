@@ -59,7 +59,7 @@ Install mode:
   This installer is for Alpine/OpenRC or other non-systemd Linux hosts.
   It downloads the Linux release bundle automatically, writes configs under
   /etc/noders/anytls, creates OpenRC service scripts, enables them, and starts them.
-  With no binding arguments it installs the binary and the rsnode manager
+  With no binding arguments it installs the binary and the RsNode manager
   only (xbnode-style "install first, bind later"): afterwards run `rsnode`
   and pick menu 1 (bind node) or 2 (bind machine).
 
@@ -205,7 +205,7 @@ detect_asset_suffix() {
 }
 
 release_layout_present() {
-  [[ -f "$SCRIPT_DIR/noders" ]] &&
+  [[ -f "$SCRIPT_DIR/rsnode" || -f "$SCRIPT_DIR/noders" ]] &&
   [[ -f "$SCRIPT_DIR/config.example.toml" ]] &&
   [[ -f "$COMMON_LIB_PATH" ]]
 }
@@ -232,12 +232,21 @@ bootstrap_release() {
   local tag asset_suffix package_name archive_path package_root bundle_script
   tag="$(resolve_release_tag)"
   asset_suffix="$(detect_asset_suffix)"
-  package_name="noders-${tag}-${asset_suffix}"
   TMP_ROOT="$(mktemp -d)"
+  # Current asset name is rsnode-<tag>-<suffix>; releases from before
+  # the rename (and the legacy alias asset) use noders-<tag>-<suffix>.
+  package_name="rsnode-${tag}-${asset_suffix}"
   archive_path="$TMP_ROOT/${package_name}.tar.gz"
-
   echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag}"
-  curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz"
+  if ! curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz"; then
+    package_name="noders-${tag}-${asset_suffix}"
+    archive_path="$TMP_ROOT/${package_name}.tar.gz"
+    echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag} (legacy asset name)"
+    curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz" || {
+      echo "Unable to download the RsNode release bundle for ${tag} (${asset_suffix})." >&2
+      exit 1
+    }
+  fi
   # Verify integrity before extracting/executing anything from the
   # archive. Fail closed: no checksum file or a mismatch aborts.
   # (Signed releases are planned; sha256 from the same release is
@@ -517,7 +526,7 @@ remove_all_nodes() {
     stop_disable_unit "$unit_name"
   done
 
-  rm -f "$(runtime_binary_path)" "$PREFIX/bin/${SERVICE_NAME}-anytls"
+  rm -f "$(runtime_binary_path)" "$(legacy_runtime_binary_path)" "$PREFIX/bin/${SERVICE_NAME}-anytls"
   remove_management_support
   if [[ "${PURGE:-0}" -eq 1 ]]; then
     rm -rf "$CONFIG_DIR" "$STATE_DIR" "$LOG_DIR" "$RUN_DIR"
@@ -543,9 +552,9 @@ uninstall() {
     if [[ "${ASSUME_YES:-0}" -ne 1 ]]; then
       local answer=""
       if [[ "${PURGE:-0}" -eq 1 ]]; then
-        echo "This removes rsnode services, binary, manager, configs, state and logs."
+        echo "This removes RsNode services, binary, manager, configs, state and logs."
       else
-        echo "This removes rsnode services, binary and manager; configs and state are preserved (use --purge to delete them)."
+        echo "This removes RsNode services, binary and manager; configs and state are preserved (use --purge to delete them)."
       fi
       printf 'Proceed with uninstall? [y/N]: '
       read -r answer || answer=""
@@ -559,9 +568,9 @@ uninstall() {
     fi
     remove_all_nodes
     if [[ "${PURGE:-0}" -eq 1 ]]; then
-      echo "Removed all rsnode machine instances, configs, OpenRC services, logs, and binary."
+      echo "Removed all RsNode machine instances, configs, OpenRC services, logs, and binary."
     else
-      echo "Removed all rsnode OpenRC services and binary; configs and state preserved."
+      echo "Removed all RsNode OpenRC services and binary; configs and state preserved."
     fi
     return
   fi
@@ -615,14 +624,14 @@ uninstall() {
 print_summary() {
   local service_unit log_path
   cat <<EOF
-Installed rsnode (OpenRC)
+Installed RsNode (OpenRC)
   Binary: $(runtime_binary_path)
-  Manager: $PREFIX/bin/noders
+  Manager: ${MANAGER_SCRIPT_PATH:-$PREFIX/bin/rsnode}
   State:  $STATE_DIR
   Logs:   $LOG_DIR
 EOF
-  if rsnode_link_is_managed; then
-    echo "  Menu:    $PREFIX/bin/rsnode"
+  if noders_link_is_managed; then
+    echo "  Legacy alias: $PREFIX/bin/noders"
   fi
 
   for config_path in "${GENERATED_CONFIGS[@]}"; do
@@ -643,8 +652,9 @@ EOF
 }
 
 install_from_bundle() {
-  local staging_dir
+  local staging_dir staging_binary
   staging_dir="$1"
+  staging_binary="$(staging_binary_path "$staging_dir")"
 
   validate_bundle_panels "$staging_dir"
   if [[ "${INSTALL_ONLY:-0}" -ne 1 ]]; then
@@ -653,9 +663,18 @@ install_from_bundle() {
 
   ensure_directories
   install_management_support "$staging_dir"
-  install -m 0755 "$staging_dir/noders" "$(runtime_binary_path)"
+  if [[ -e "$(runtime_binary_path)" && "$staging_binary" -ef "$(runtime_binary_path)" ]]; then
+    :
+  else
+    install -m 0755 "$staging_binary" "$(runtime_binary_path)"
+  fi
   rm -f "$PREFIX/bin/${SERVICE_NAME}-anytls"
   if [[ "${INSTALL_ONLY:-0}" -eq 1 ]]; then
+    # Existing instances keep running; point their service scripts at
+    # the (possibly renamed) binary before dropping the old name.
+    refresh_existing_openrc_units
+    refresh_existing_systemd_units "$staging_dir/packaging/systemd/noders.service"
+    remove_legacy_runtime_binary
     print_summary
     print_bind_later_guidance
     return
@@ -666,6 +685,11 @@ install_from_bundle() {
     rollback_failed_install
     exit 1
   fi
+  # Migrate other existing instances' service scripts/units to the
+  # current binary path, then drop the pre-rename binary.
+  refresh_existing_openrc_units
+  refresh_existing_systemd_units "$staging_dir/packaging/systemd/noders.service"
+  remove_legacy_runtime_binary
   print_summary
 }
 

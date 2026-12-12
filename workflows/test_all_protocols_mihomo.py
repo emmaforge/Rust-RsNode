@@ -11,7 +11,7 @@ For each protocol, this script:
 
 Usage:
   python test_all_protocols_mihomo.py [--protocol hysteria2] [--only-protocols X,Y]
-       [--aerion-bin PATH] [--noders-bin PATH] [--mihomo-bin PATH] [--verbose]
+       [--aerion-bin PATH] [--rsnode-bin PATH] [--mihomo-bin PATH] [--verbose]
 """
 
 import argparse
@@ -728,13 +728,13 @@ def main():
     parser.add_argument("--protocol", help="Test a single protocol")
     parser.add_argument("--only-protocols", help="Comma-separated protocols")
     parser.add_argument("--aerion-bin", help="Path to aerion binary")
-    parser.add_argument("--noders-bin", help="Path to noders binary")
+    parser.add_argument("--rsnode-bin", "--noders-bin", dest="rsnode_bin", help="Path to rsnode binary")
     parser.add_argument("--mihomo-bin", help="Path to mihomo binary")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args()
 
     aerion_bin = args.aerion_bin or str(AERION_DIR / "target" / "debug" / f"aerion{BIN_SUFFIX}")
-    noders_bin = args.noders_bin or str(ROOT / "target" / "debug" / f"noders{BIN_SUFFIX}")
+    noders_bin = args.rsnode_bin or str(ROOT / "target" / "debug" / f"rsnode{BIN_SUFFIX}")
     mihomo_bin = args.mihomo_bin or os.path.join(os.environ.get("TEMP", "/tmp"), f"mihomo{BIN_SUFFIX}")
 
     for name, path in [("aerion", aerion_bin), ("noders", noders_bin), ("mihomo", mihomo_bin)]:
@@ -752,7 +752,7 @@ def main():
     print("=" * 70)
     print("NodeRS + Aerion -> mihomo Protocol Integration Test")
     print(f"  aerion: {aerion_bin}")
-    print(f"  noders: {noders_bin}")
+    print(f"  rsnode: {noders_bin}")
     print(f"  mihomo: {mihomo_bin}")
     print(f"  protocols: {protocols}")
     print("=" * 70)

@@ -1,8 +1,19 @@
 [package]
-name = "noders"
-version = "0.2.7"
+name = "rsnode"
+version = "0.2.8"
 edition = "2024"
 license = "MIT"
+
+[[bin]]
+name = "rsnode"
+path = "src/main.rs"
+
+# Legacy binary name, kept one release so the existing release
+# workflow (BIN_NAME=noders, needs web-UI edit to change) still
+# builds/packages; installers migrate installs to rsnode.
+[[bin]]
+name = "noders"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.104"

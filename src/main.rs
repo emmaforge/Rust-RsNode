@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const USAGE: &str = "\
-rsnode — Rust node agent
+RsNode — Rust node agent
 
 Usage:
   rsnode [config.toml]            Run the agent (default config: config.toml)
@@ -35,7 +35,7 @@ Usage:
   rsnode health [--port <port>] [config]
                                   Probe the local /healthz endpoint and exit
                                   (0 = ok or disabled, 1 = down)
-  rsnode --version                Show rsnode and Aerion kernel versions
+  rsnode --version                Show RsNode and Aerion kernel versions
   rsnode --help                   Show this help
 
 The agent serves GET /healthz -> {\"status\":\"ok\"} on 127.0.0.1:<health_port>
@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("--version" | "-V" | "version") => {
-            println!("noders {}", env!("CARGO_PKG_VERSION"));
+            println!("rsnode {}", env!("CARGO_PKG_VERSION"));
             println!("aerion {}", aerion::VERSION);
             return Ok(());
         }

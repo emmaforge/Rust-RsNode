@@ -2362,36 +2362,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "noders"
-version = "0.2.7"
-dependencies = [
- "aerion",
- "anyhow",
- "base64 0.22.1",
- "boring",
- "futures-util",
- "hex",
- "hmac 0.12.1",
- "libc",
- "p256",
- "percent-encoding",
- "rcgen",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha1 0.10.7",
- "sha2",
- "time",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,6 +2977,36 @@ dependencies = [
  "libc",
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rsnode"
+version = "0.2.8"
+dependencies = [
+ "aerion",
+ "anyhow",
+ "base64 0.22.1",
+ "boring",
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "libc",
+ "p256",
+ "percent-encoding",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1 0.10.7",
+ "sha2",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

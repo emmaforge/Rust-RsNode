@@ -1,5 +1,5 @@
 [Unit]
-Description=NodeRS service
+Description=RsNode service
 After=network-online.target
 Wants=network-online.target
 

@@ -1,4 +1,4 @@
-//! `noders config init` (xbnode parity): generate an instance
+//! `rsnode config init` (xbnode parity): generate an instance
 //! config file for node mode, machine mode or standalone local
 //! mode. The token is written to the file (0600) and never echoed.
 //! Re-running against the same binding preserves operator sections
@@ -14,7 +14,7 @@ use crate::config::{
 };
 
 const INIT_USAGE: &str = "\
-usage: noders config init --mode node|machine|standalone [flags]
+usage: rsnode config init --mode node|machine|standalone [flags]
   --panel-url URL        Panel address (https://; node/machine modes)
   --token TOKEN          Machine key / server_token (or --token-env NAME)
   --token-env NAME       Read the token from environment variable NAME

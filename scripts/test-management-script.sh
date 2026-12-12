@@ -50,7 +50,7 @@ make_fake_command() {
 make_fake_binary_stub() {
   make_fake_command "$1" '#!/bin/sh
 case "$1" in
-  --version|-V|version) echo "noders 0.1.99" ;;
+  --version|-V|version) echo "rsnode 0.1.99" ;;
   --supported-panels) echo "xboard pxboard" ;;
   panel-check)
     if [ "${NODERS_FAKE_PANEL_CHECK:-ok}" = "fail" ]; then
@@ -90,7 +90,7 @@ case "$1" in
       exit 1
     fi
     echo "ok" ;;
-  *) echo "noders 0.1.99" ;;
+  *) echo "rsnode 0.1.99" ;;
 esac'
 }
 
@@ -99,6 +99,7 @@ prepare_fake_release_bundle() {
   bundle_dir="$1"
 
   install -d "$bundle_dir/lib" "$bundle_dir/packaging/systemd"
+  make_fake_binary_stub "$bundle_dir/rsnode"
   make_fake_binary_stub "$bundle_dir/noders"
   cp "$ROOT_DIR/config.example.toml" "$bundle_dir/config.example.toml"
   cp "$ROOT_DIR/scripts/install.sh" "$bundle_dir/install.sh"
@@ -219,7 +220,7 @@ test_management_script_filters_invalid_units() (
     NODERS_FAKE_SYSTEMCTL_LOG="$systemctl_log" \
     "$PREFIX/bin/noders" restart >"$stdout_path" 2>"$stderr_path"
 
-  assert_contains "Skipping invalid rsnode service unit name" "$stderr_path" "management script did not report the invalid systemd unit name"
+  assert_contains "Skipping invalid RsNode service unit name" "$stderr_path" "management script did not report the invalid systemd unit name"
 
   expected="$(printf '[restart]\n[%s]' "$valid_unit")"
   actual="$(<"$systemctl_log")"
@@ -262,8 +263,12 @@ EOF
     exit 1
   fi
 
-  [[ -x "$PREFIX/bin/noders" ]] || {
-    echo "upgrade.sh did not install the current noders binary" >&2
+  [[ -x "$PREFIX/lib/noders/rsnode" ]] || {
+    echo "upgrade.sh did not install the current rsnode binary" >&2
+    exit 1
+  }
+  [[ ! -e "$PREFIX/lib/noders/noders" ]] || {
+    echo "upgrade.sh left the legacy noders binary behind" >&2
     exit 1
   }
   [[ ! -e "$PREFIX/bin/noders-anytls" ]] || {
@@ -278,12 +283,18 @@ EOF
     echo "upgrade.sh left the legacy numeric config name behind" >&2
     exit 1
   }
-  assert_contains "Migrating legacy noders-anytls layout" "$stdout_path" "upgrade.sh did not report migration"
-  [[ -L "$PREFIX/bin/rsnode" && "$(readlink "$PREFIX/bin/rsnode")" == "noders" ]] || {
-    echo "upgrade.sh did not create the rsnode menu shortcut" >&2
+  assert_contains "Migrating legacy noders-anytls layout to current RsNode runtime layout" "$stdout_path" "upgrade.sh did not report migration"
+  [[ -f "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" ]] || {
+    echo "upgrade.sh did not install the real rsnode manager script" >&2
     exit 1
   }
-  assert_contains "Menu:    $PREFIX/bin/rsnode" "$stdout_path" "upgrade.sh summary did not mention rsnode"
+  [[ -L "$PREFIX/bin/noders" && "$(readlink "$PREFIX/bin/noders")" == "rsnode" ]] || {
+    echo "upgrade.sh did not create the legacy noders alias symlink" >&2
+    exit 1
+  }
+  assert_contains "Upgraded RsNode" "$stdout_path" "upgrade.sh summary did not use the RsNode display name"
+  assert_contains "Manager: $PREFIX/bin/rsnode" "$stdout_path" "upgrade.sh summary did not mention the rsnode manager"
+  assert_contains "Legacy alias: $PREFIX/bin/noders" "$stdout_path" "upgrade.sh summary did not mention the legacy alias"
 )
 
 test_upgrade_removes_stale_numeric_systemd_unit() (
@@ -302,7 +313,9 @@ test_upgrade_removes_stale_numeric_systemd_unit() (
   STATE_DIR="$tmp_root/state"
   OPENRC_DIR="$tmp_root/openrc"
   install -d "$PREFIX/bin" "$CONFIG_DIR/machines" "$STATE_DIR" "$OPENRC_DIR" /etc/systemd/system
-  install -m 0755 /bin/sh "$PREFIX/bin/noders"
+  printf '#!/usr/bin/env bash\nPROG_NAME="rsnode"\n' > "$PREFIX/bin/noders"
+  chmod 0755 "$PREFIX/bin/noders"
+  ln -s noders "$PREFIX/bin/rsnode"
   cat > "$unit_path" <<'EOF'
 [Unit]
 Description=stale numeric NodeRS service
@@ -338,6 +351,10 @@ EOF
     exit 1
   }
   assert_contains "[noders-998877665]" "$systemctl_log" "upgrade.sh did not stop the stale numeric systemd unit"
+  [[ -f "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" && -L "$PREFIX/bin/noders" && "$(readlink "$PREFIX/bin/noders")" == "rsnode" ]] || {
+    echo "upgrade.sh did not flip the manager layout to rsnode + legacy noders symlink" >&2
+    exit 1
+  }
   assert_contains "Migrating legacy noders-anytls layout" "$stdout_path" "upgrade.sh did not report stale unit migration"
 )
 
@@ -410,10 +427,18 @@ test_upgrade_skips_binary_self_copy() (
     exit 1
   fi
 
-  assert_contains "Upgraded rsnode" "$stdout_path" "upgrade.sh did not finish successfully in binary self-copy scenario"
+  assert_contains "Upgraded RsNode" "$stdout_path" "upgrade.sh did not finish successfully in binary self-copy scenario"
+  [[ -x "$support_dir/rsnode" ]] || {
+    echo "upgrade.sh did not migrate a noders-only bundle to the rsnode binary path" >&2
+    exit 1
+  }
+  [[ ! -e "$support_dir/noders" ]] || {
+    echo "upgrade.sh left the legacy noders binary behind in self-copy scenario" >&2
+    exit 1
+  }
 )
 
-test_noders_update_bootstraps_from_installed_support_dir() (
+test_rsnode_update_bootstraps_from_installed_support_dir() (
   local tmp_root fake_bin release_src asset_suffix pkg_name tarball_path stdout_path stderr_path
 
   tmp_root="$(mktemp -d)"
@@ -434,10 +459,10 @@ test_noders_update_bootstraps_from_installed_support_dir() (
 printf "old-binary\n"'
 
   asset_suffix="$(detect_release_asset_suffix)"
-  pkg_name="noders-v0.1.99-${asset_suffix}"
+  pkg_name="rsnode-v0.1.99-${asset_suffix}"
   release_src="$tmp_root/release-src"
   prepare_fake_release_bundle "$release_src/$pkg_name"
-  make_fake_command "$release_src/$pkg_name/noders" '#!/bin/sh
+  make_fake_command "$release_src/$pkg_name/rsnode" '#!/bin/sh
 printf "v0.1.99\n"'
   tarball_path="$tmp_root/${pkg_name}.tar.gz"
   tar -C "$release_src" -czf "$tarball_path" "$pkg_name"
@@ -455,7 +480,9 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
-if [[ "$url" == *.sha256 ]]; then
+if [[ "$url" == *rsnode-v0.1.98* ]]; then
+  exit 22
+elif [[ "$url" == *.sha256 ]]; then
   (cd "$(dirname "$NODERS_FAKE_RELEASE_TARBALL")" && sha256sum "$(basename "$NODERS_FAKE_RELEASE_TARBALL")") > "$out"
 else
   cp "$NODERS_FAKE_RELEASE_TARBALL" "$out"
@@ -465,14 +492,37 @@ fi'
   stderr_path="$tmp_root/stderr"
   if ! PATH="$fake_bin:$PATH" \
     NODERS_FAKE_RELEASE_TARBALL="$tarball_path" \
-    "$PREFIX/bin/noders" update --version v0.1.99 --no-restart >"$stdout_path" 2>"$stderr_path"; then
-    echo "noders update failed to bootstrap release from installed support dir" >&2
+    "$PREFIX/bin/rsnode" update --version v0.1.99 --no-restart >"$stdout_path" 2>"$stderr_path"; then
+    echo "rsnode update failed to bootstrap release from installed support dir" >&2
     cat "$stderr_path" >&2
     exit 1
   fi
 
-  assert_equals "v0.1.99" "$("$PREFIX/lib/noders/noders")" "noders update did not replace installed binary from release bundle"
-  assert_contains "Downloading ${pkg_name}.tar.gz" "$stdout_path" "noders update did not download release bundle"
+  assert_equals "v0.1.99" "$("$PREFIX/lib/noders/rsnode")" "rsnode update did not replace installed binary from release bundle"
+  [[ ! -e "$PREFIX/lib/noders/noders" ]] || {
+    echo "rsnode update left the legacy noders binary behind" >&2
+    exit 1
+  }
+  assert_contains "Downloading ${pkg_name}.tar.gz" "$stdout_path" "rsnode update did not download release bundle"
+
+  # Pre-rename release: only the noders-<tag>-<suffix> asset exists;
+  # the bootstrapper must fall back to the legacy asset name.
+  local legacy_pkg_name legacy_tarball_path
+  legacy_pkg_name="noders-v0.1.98-${asset_suffix}"
+  prepare_fake_release_bundle "$release_src/$legacy_pkg_name"
+  make_fake_command "$release_src/$legacy_pkg_name/rsnode" '#!/bin/sh
+printf "v0.1.98\n"'
+  legacy_tarball_path="$tmp_root/${legacy_pkg_name}.tar.gz"
+  tar -C "$release_src" -czf "$legacy_tarball_path" "$legacy_pkg_name"
+  if ! PATH="$fake_bin:$PATH" \
+    NODERS_FAKE_RELEASE_TARBALL="$legacy_tarball_path" \
+    "$PREFIX/bin/rsnode" update --version v0.1.98 --no-restart >"$stdout_path" 2>"$stderr_path"; then
+    echo "rsnode update failed to fall back to the legacy release asset" >&2
+    cat "$stderr_path" >&2
+    exit 1
+  fi
+  assert_equals "v0.1.98" "$("$PREFIX/lib/noders/rsnode")" "legacy-asset update did not replace installed binary"
+  assert_contains "Downloading ${legacy_pkg_name}.tar.gz" "$stdout_path" "rsnode update did not download the legacy asset"
 )
 
 test_menu_smoke() (
@@ -503,6 +553,8 @@ EOF
   : > "$unit_path"
 
   install_management_support "$ROOT_DIR/scripts"
+  # Pre-rename binary: old path and old "noders <ver>" version line.
+  # The manager must still find it and parse its version.
   make_fake_command "$PREFIX/lib/noders/noders" '#!/bin/sh
 printf "noders 0.1.56\naerion 0.1.0\n"'
 
@@ -537,7 +589,7 @@ esac'
       路由禁止规则 退出菜单; do
     assert_contains "$title" "$stdout_path" "menu missing item: $title"
   done
-  assert_contains "rsnode 状态：运行中" "$stdout_path" "menu status line wrong"
+  assert_contains "RsNode 状态：运行中" "$stdout_path" "menu status line wrong"
   assert_contains "是否开机自启：是" "$stdout_path" "menu autostart line wrong"
   assert_contains "https://panel.example.com" "$stdout_path" "list did not show panel api"
   assert_contains "Aerion 内核版本：0.1.0" "$stdout_path" "menu 9 did not show kernel version"
@@ -610,7 +662,7 @@ EOF2
   assert_contains "已退出菜单" "$stdout_path" "menu did not exit on EOF"
 )
 
-test_rsnode_link() (
+test_rsnode_manager_and_legacy_link() (
   local tmp_root fake_bin unit_path stdout_path stderr_path
   tmp_root="$(mktemp -d)"
   SERVICE_NAME="noders-ci-rsnode"
@@ -649,21 +701,25 @@ esac'
   stdout_path="$tmp_root/stdout"
   stderr_path="$tmp_root/stderr"
 
-  # Install creates a relative rsnode -> noders symlink next to the
-  # manager (default PREFIX: /usr/local/bin/rsnode), and noders itself
-  # keeps working.
+  # Install creates the real manager script at bin/rsnode and a
+  # relative legacy symlink bin/noders -> rsnode next to it; both
+  # names keep working.
   install_management_support "$ROOT_DIR/scripts"
-  [[ -L "$PREFIX/bin/rsnode" ]] || {
-    echo "install did not create the rsnode symlink" >&2
+  [[ -f "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" ]] || {
+    echo "install did not create the real rsnode manager script" >&2
     exit 1
   }
-  assert_equals "noders" "$(readlink "$PREFIX/bin/rsnode")" "rsnode symlink target is not the relative manager name"
+  [[ -L "$PREFIX/bin/noders" ]] || {
+    echo "install did not create the legacy noders symlink" >&2
+    exit 1
+  }
+  assert_equals "rsnode" "$(readlink "$PREFIX/bin/noders")" "noders symlink target is not the relative manager name"
   [[ -x "$PREFIX/bin/rsnode" && -x "$PREFIX/bin/noders" ]] || {
     echo "rsnode/noders manager is not executable" >&2
     exit 1
   }
-  make_fake_command "$PREFIX/lib/noders/noders" '#!/bin/sh
-printf "noders 0.1.56\naerion 0.1.0\n"'
+  make_fake_command "$PREFIX/lib/noders/rsnode" '#!/bin/sh
+printf "rsnode 0.1.56\naerion 0.1.0\n"'
   "$PREFIX/bin/noders" help >"$stdout_path" 2>"$stderr_path"
   assert_contains "noders is a legacy alias for rsnode" "$stdout_path" "noders help does not document the rsnode alias"
 
@@ -673,13 +729,13 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   printf '0\n' | PATH="$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
     NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
     "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "rsnode 管理菜单" "$stdout_path" "rsnode did not open the menu"
+  assert_contains "RsNode 管理菜单" "$stdout_path" "rsnode did not open the menu"
   assert_contains "已退出菜单" "$stdout_path" "rsnode menu did not exit cleanly"
   # Menu subcommand and PATH invocation resolve the same manager.
   printf '0\n' | PATH="$PREFIX/bin:$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
     NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
     rsnode menu >"$stdout_path" 2>"$stderr_path"
-  assert_contains "rsnode 管理菜单" "$stdout_path" "rsnode menu via PATH did not open the menu"
+  assert_contains "RsNode 管理菜单" "$stdout_path" "rsnode menu via PATH did not open the menu"
 
   # Subcommands dispatch through rsnode exactly as through noders.
   PATH="$fake_bin:$PATH" NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
@@ -692,7 +748,7 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
     exit 1
   fi
   "$PREFIX/bin/rsnode" version >"$stdout_path" 2>"$stderr_path"
-  assert_contains "noders 0.1.56" "$stdout_path" "rsnode version wrong"
+  assert_contains "rsnode 0.1.56" "$stdout_path" "rsnode version wrong"
   assert_contains "aerion 0.1.0" "$stdout_path" "rsnode version missing kernel version"
   "$PREFIX/bin/rsnode" kernel >"$stdout_path" 2>"$stderr_path"
   assert_contains "Aerion 内核版本：0.1.0" "$stdout_path" "rsnode kernel wrong"
@@ -726,21 +782,27 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   fi
   assert_contains "Unknown rsnode command: no-such-command" "$stderr_path" "rsnode unknown-command message wrong"
 
-  # Re-running install/upgrade keeps the managed link and recreates it
-  # if it was deleted.
+  # Re-running install/upgrade keeps the layout and recreates either
+  # name if it was deleted.
   install_management_support "$ROOT_DIR/scripts"
-  assert_equals "noders" "$(readlink "$PREFIX/bin/rsnode")" "re-install changed the managed rsnode link"
+  assert_equals "rsnode" "$(readlink "$PREFIX/bin/noders")" "re-install changed the legacy noders link"
+  rm -f "$PREFIX/bin/noders"
+  install_management_support "$ROOT_DIR/scripts"
+  [[ -L "$PREFIX/bin/noders" ]] || {
+    echo "re-install did not recreate a deleted noders link" >&2
+    exit 1
+  }
   rm -f "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts"
-  [[ -L "$PREFIX/bin/rsnode" ]] || {
-    echo "re-install did not recreate a deleted rsnode link" >&2
+  [[ -f "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" ]] || {
+    echo "re-install did not recreate a deleted rsnode manager" >&2
     exit 1
   }
 
-  # Uninstall removes the managed link, the manager and support files.
+  # Uninstall removes the manager, the legacy link and support files.
   remove_management_support
   [[ ! -e "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" ]] || {
-    echo "uninstall left the rsnode symlink behind" >&2
+    echo "uninstall left the rsnode manager behind" >&2
     exit 1
   }
   [[ ! -e "$PREFIX/bin/noders" && ! -e "$PREFIX/lib/noders" ]] || {
@@ -753,15 +815,23 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   install -d "$PREFIX/bin"
   printf 'user-owned\n' > "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "not managed by rsnode" "$stderr_path" "install did not warn about foreign rsnode file"
+  assert_contains "not managed by RsNode" "$stderr_path" "install did not warn about foreign rsnode file"
   assert_equals "user-owned" "$(<"$PREFIX/bin/rsnode")" "install clobbered a foreign rsnode file"
+  [[ -f "$PREFIX/bin/noders" && ! -L "$PREFIX/bin/noders" ]] || {
+    echo "install did not degrade to a noders manager next to a foreign rsnode" >&2
+    exit 1
+  }
   remove_management_support >"$stdout_path" 2>"$stderr_path"
   assert_equals "user-owned" "$(<"$PREFIX/bin/rsnode")" "uninstall deleted a foreign rsnode file"
+  [[ ! -e "$PREFIX/bin/noders" ]] || {
+    echo "uninstall left the degraded noders manager behind" >&2
+    exit 1
+  }
 
   rm -f "$PREFIX/bin/rsnode"
   ln -s /bin/true "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "not managed by rsnode" "$stderr_path" "install did not warn about foreign rsnode symlink"
+  assert_contains "not managed by RsNode" "$stderr_path" "install did not warn about foreign rsnode symlink"
   assert_equals "/bin/true" "$(readlink "$PREFIX/bin/rsnode")" "install replaced a foreign rsnode symlink"
   remove_management_support >"$stdout_path" 2>"$stderr_path"
   assert_equals "/bin/true" "$(readlink "$PREFIX/bin/rsnode")" "uninstall deleted a foreign rsnode symlink"
@@ -769,14 +839,32 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   rm -f "$PREFIX/bin/rsnode"
   install -d "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "not managed by rsnode" "$stderr_path" "install did not warn about rsnode directory"
-  [[ -d "$PREFIX/bin/rsnode" && ! -e "$PREFIX/bin/rsnode/noders" ]] || {
+  assert_contains "not managed by RsNode" "$stderr_path" "install did not warn about rsnode directory"
+  [[ -d "$PREFIX/bin/rsnode" && ! -e "$PREFIX/bin/rsnode/rsnode" ]] || {
     echo "install wrote into a foreign rsnode directory" >&2
     exit 1
   }
   remove_management_support >"$stdout_path" 2>"$stderr_path"
   [[ -d "$PREFIX/bin/rsnode" ]] || {
     echo "uninstall deleted a foreign rsnode directory" >&2
+    exit 1
+  }
+  rm -rf "$PREFIX/bin/rsnode" "$PREFIX/bin/noders"
+
+  # A foreign noders file is likewise never clobbered or deleted;
+  # the rsnode manager still installs and works.
+  printf 'user-owned-noders\n' > "$PREFIX/bin/noders"
+  install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
+  assert_contains "not managed by RsNode" "$stderr_path" "install did not warn about foreign noders file"
+  assert_equals "user-owned-noders" "$(<"$PREFIX/bin/noders")" "install clobbered a foreign noders file"
+  [[ -f "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" ]] || {
+    echo "install did not create the rsnode manager next to a foreign noders" >&2
+    exit 1
+  }
+  remove_management_support >"$stdout_path" 2>"$stderr_path"
+  assert_equals "user-owned-noders" "$(<"$PREFIX/bin/noders")" "uninstall deleted a foreign noders file"
+  [[ ! -e "$PREFIX/bin/rsnode" ]] || {
+    echo "uninstall left the rsnode manager behind next to a foreign noders" >&2
     exit 1
   }
 )
@@ -910,7 +998,7 @@ machine_id = 1
 EOF
   : > "$unit_path"
   install_management_support "$ROOT_DIR/scripts"
-  make_fake_binary_stub "$PREFIX/lib/noders/noders"
+  make_fake_binary_stub "$PREFIX/lib/noders/rsnode"
   # Stub the upgrade helper to observe alias dispatch without network.
   make_fake_command "$PREFIX/lib/noders/upgrade.sh" '#!/usr/bin/env bash
 echo "upgrade-stub $*"'
@@ -1027,7 +1115,7 @@ test_install_panel_validation_and_health_port() (
     exit 1
   fi
   assert_contains "Install aborted before changing anything" "$stderr_path" "panel validation abort message wrong"
-  [[ ! -e "$tmp_root/prefix/bin/noders" ]] || {
+  [[ ! -e "$tmp_root/prefix/bin/rsnode" ]] || {
     echo "install wrote the manager despite panel validation failure" >&2
     exit 1
   }
@@ -1129,7 +1217,7 @@ EOF
   echo "state-data" > "$STATE_DIR/state.txt"
   : > "$unit_path"
   install_management_support "$ROOT_DIR/scripts"
-  make_fake_binary_stub "$PREFIX/lib/noders/noders"
+  make_fake_binary_stub "$PREFIX/lib/noders/rsnode"
   cp "$config_path" "$tmp_root/config.before"
 
   fake_bin="$tmp_root/fake-bin"
@@ -1310,7 +1398,7 @@ EOF
 
   bundle_root="$tmp_root/bundle"
   prepare_fake_release_bundle "$bundle_root"
-  echo "# new-binary" >> "$bundle_root/noders"
+  echo "# new-binary" >> "$bundle_root/rsnode"
 
   fake_bin="$tmp_root/fake-bin"
   mkdir -p "$fake_bin"
@@ -1334,7 +1422,15 @@ esac'
     exit 1
   fi
   assert_contains "rolled back" "$stderr_path" "upgrade health rollback not reported"
-  assert_contains "# old-binary" "$PREFIX/lib/noders/noders" "upgrade did not restore previous binary"
+  # Rollback across the rename: the old binary content is restored at
+  # the new rsnode path and the unit already points there; the legacy
+  # noders binary is kept until an upgrade succeeds.
+  assert_contains "# old-binary" "$PREFIX/lib/noders/rsnode" "upgrade did not restore previous binary at the rsnode path"
+  assert_contains "ExecStart=$PREFIX/lib/noders/rsnode" "$unit_path" "refreshed unit does not ExecStart the rsnode binary"
+  [[ -e "$PREFIX/lib/noders/noders" ]] || {
+    echo "rolled-back upgrade removed the legacy noders binary" >&2
+    exit 1
+  }
   local directive
   for directive in "UMask=0077" "PrivateTmp=true" "ProtectSystem=strict" "ProtectHome=true" \
       "User=customuser" "WorkingDirectory=$STATE_DIR"; do
@@ -1348,7 +1444,11 @@ esac'
       --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --state-dir "$STATE_DIR" \
       >"$stdout_path" 2>"$stderr_path"
   assert_contains "Health check ok" "$stdout_path" "upgrade health ok not reported"
-  assert_contains "# new-binary" "$PREFIX/lib/noders/noders" "upgrade did not install new binary"
+  assert_contains "# new-binary" "$PREFIX/lib/noders/rsnode" "upgrade did not install new binary"
+  [[ ! -e "$PREFIX/lib/noders/noders" ]] || {
+    echo "healthy upgrade left the legacy noders binary behind" >&2
+    exit 1
+  }
   if grep -Fq "super-secret-machine-key" "$stdout_path" "$stderr_path"; then
     echo "upgrade output leaked the machine key" >&2
     exit 1
@@ -1372,6 +1472,8 @@ test_openrc_permissions() (
     "openrc start_pre does not enforce 0700 directories"
   assert_contains "checkpath --file --owner noders:noders --mode 0600" "$service_path" \
     "openrc start_pre does not enforce 0600 log file"
+  assert_contains "command=\"$PREFIX/lib/noders/rsnode\"" "$service_path" \
+    "openrc service does not run the rsnode binary"
 
   bundle_root="$tmp_root/bundle"
   prepare_fake_release_bundle "$bundle_root"
@@ -1466,7 +1568,7 @@ test_node_mode_bind_and_config_cli() (
   SERVICE_NAME="noders-ci-node"
   LEGACY_SERVICE_NAME="noders-anytls-ci-node"
   install_management_support "$ROOT_DIR/scripts"
-  make_fake_binary_stub "$PREFIX/lib/noders/noders"
+  make_fake_binary_stub "$PREFIX/lib/noders/rsnode"
   "$PREFIX/bin/rsnode" list --output json >"$stdout_path" 2>"$stderr_path"
   python3 -m json.tool "$stdout_path" >/dev/null
   assert_contains '"mode": "node"' "$stdout_path" "list json missing node mode"
@@ -1581,8 +1683,12 @@ test_install_only_no_binding() (
   assert_contains "仅安装二进制，未绑定面板" "$stdout_path" "install-only summary missing"
   assert_contains "选 1 绑定节点" "$stdout_path" "install-only node bind hint missing"
   assert_contains "选 2 绑定机器" "$stdout_path" "install-only machine bind hint missing"
-  [[ -x "$tmp_root/prefix/lib/noders/noders" ]] || {
+  [[ -x "$tmp_root/prefix/lib/noders/rsnode" ]] || {
     echo "install-only did not install the binary" >&2
+    exit 1
+  }
+  [[ ! -e "$tmp_root/prefix/lib/noders/noders" ]] || {
+    echo "install-only left a legacy noders binary behind" >&2
     exit 1
   }
   [[ -x "$tmp_root/prefix/bin/rsnode" && -x "$tmp_root/prefix/bin/noders" ]] || {
@@ -1597,7 +1703,7 @@ test_install_only_no_binding() (
   # Unbound menu footer mirrors xbnode: 未启动 / 否 / 关闭, never 未知.
   printf '0\n' | NODERS_MENU_FORCE=1 "$tmp_root/prefix/bin/rsnode" \
     >"$stdout_path" 2>"$stderr_path"
-  assert_contains "rsnode 状态：未启动" "$stdout_path" "unbound footer status wrong"
+  assert_contains "RsNode 状态：未启动" "$stdout_path" "unbound footer status wrong"
   assert_contains "是否开机自启：否" "$stdout_path" "unbound footer autostart wrong"
   assert_contains "去广告：关闭" "$stdout_path" "unbound footer ads toggle wrong"
   assert_contains "BT协议：关闭" "$stdout_path" "unbound footer bt toggle wrong"
@@ -1633,18 +1739,155 @@ test_install_only_no_binding() (
   fi
 )
 
+# Rename migration: an install made before the noders -> rsnode
+# rename (support/noders binary, unit ExecStart on the old path,
+# real manager at bin/noders with bin/rsnode symlinking to it) must
+# migrate cleanly via upgrade, via install-only, and via a binding
+# install (the menu bind path), ending with the rsnode binary, the
+# old binary removed, units ExecStart-ing the new path, and the
+# manager layout flipped.
+test_rename_migration_from_old_layout() (
+  local tmp_root bundle_root fake_bin stdout_path stderr_path
+  local unit1 unit2 prefix2 config2 state2 prefix3 config3 state3
+  tmp_root="$(mktemp -d)"
+  unit1="/etc/systemd/system/noders-1-123456789.service"
+  unit2="/etc/systemd/system/noders-2-987654321.service"
+  cleanup_migration_test() {
+    rm -f "$unit1" "$unit2"
+    rm -rf "$tmp_root"
+  }
+  trap cleanup_migration_test EXIT
+
+  bundle_root="$tmp_root/bundle"
+  prepare_fake_release_bundle "$bundle_root"
+  echo "# new-binary" >> "$bundle_root/rsnode"
+  fake_bin="$tmp_root/fake-bin"
+  mkdir -p "$fake_bin"
+  make_fake_command "$fake_bin/systemctl" '#!/usr/bin/env bash
+case "$1" in
+  show) echo active ;;
+  is-active) echo active ;;
+  is-enabled) echo enabled ;;
+  *) echo "systemctl $*" >> "$NODERS_FAKE_SYSTEMCTL_LOG" ;;
+esac'
+  make_fake_command "$fake_bin/id" '#!/usr/bin/env bash
+if [ "$1" = "-u" ]; then echo 0; else exit 0; fi'
+  make_fake_command "$fake_bin/chown" '#!/usr/bin/env bash
+exit 0'
+  : > "$tmp_root/systemctl.log"
+  stdout_path="$tmp_root/stdout"
+  stderr_path="$tmp_root/stderr"
+
+  make_old_layout() {
+    # $1 = prefix, $2 = config dir, $3 = instance id, $4 = unit path
+    install -d "$1/bin" "$1/lib/noders" "$2/machines" /etc/systemd/system
+    make_fake_binary_stub "$1/lib/noders/noders"
+    echo "# old-binary" >> "$1/lib/noders/noders"
+    printf '#!/usr/bin/env bash\nPROG_NAME="rsnode"\n' > "$1/bin/noders"
+    chmod 0755 "$1/bin/noders"
+    ln -sf noders "$1/bin/rsnode"
+    cat > "$2/machines/$3.toml" <<EOF
+health_port = 0
+
+[panel]
+type = "xboard"
+api = "https://panel.example.com"
+key = "bind-key"
+machine_id = ${3%%-*}
+EOF
+    chmod 600 "$2/machines/$3.toml"
+    cat > "$4" <<EOF
+[Unit]
+Description=NodeRS service
+
+[Service]
+Type=simple
+User=customuser
+Group=customuser
+ExecStart=$1/lib/noders/noders $2/machines/$3.toml
+EOF
+  }
+
+  assert_migrated() {
+    # $1 = prefix, $2 = unit path
+    assert_contains "# new-binary" "$1/lib/noders/rsnode" "migration did not install the new rsnode binary"
+    [[ ! -e "$1/lib/noders/noders" ]] || {
+      echo "migration left the legacy noders binary behind" >&2
+      exit 1
+    }
+    assert_contains "ExecStart=$1/lib/noders/rsnode" "$2" "migration did not rewrite unit ExecStart to the rsnode binary"
+    [[ -f "$1/bin/rsnode" && ! -L "$1/bin/rsnode" ]] || {
+      echo "migration did not flip bin/rsnode to the real manager script" >&2
+      exit 1
+    }
+    assert_contains "RsNode manager script" "$1/bin/rsnode" "migrated manager script missing its marker"
+    [[ -L "$1/bin/noders" && "$(readlink "$1/bin/noders")" == "rsnode" ]] || {
+      echo "migration did not flip bin/noders to the legacy symlink" >&2
+      exit 1
+    }
+  }
+
+  # Phase A: upgrade an old-layout install.
+  PREFIX="$tmp_root/prefix"
+  CONFIG_DIR="$tmp_root/config"
+  STATE_DIR="$tmp_root/state"
+  install -d "$STATE_DIR"
+  make_old_layout "$PREFIX" "$CONFIG_DIR" "1-123456789" "$unit1"
+  PATH="$fake_bin:$PATH" NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+    bash "$bundle_root/upgrade.sh" \
+      --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --state-dir "$STATE_DIR" \
+      >"$stdout_path" 2>"$stderr_path"
+  assert_migrated "$PREFIX" "$unit1"
+  assert_contains "User=customuser" "$unit1" "upgrade migration dropped the customized service user"
+  assert_contains "Upgraded RsNode" "$stdout_path" "upgrade summary missing RsNode display name"
+  assert_contains "systemctl restart noders-1-123456789" "$tmp_root/systemctl.log" "upgrade did not restart the migrated unit"
+
+  # Phase B: install-only (no binding) over an old-layout install.
+  prefix2="$tmp_root/prefix2"
+  config2="$tmp_root/config2"
+  state2="$tmp_root/state2"
+  install -d "$state2"
+  make_old_layout "$prefix2" "$config2" "2-987654321" "$unit2"
+  PATH="$fake_bin:$PATH" NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+    bash "$bundle_root/install.sh" \
+      --prefix "$prefix2" --config-dir "$config2" --state-dir "$state2" \
+      --no-service </dev/null >"$stdout_path" 2>"$stderr_path"
+  assert_migrated "$prefix2" "$unit2"
+  assert_contains "Installed RsNode" "$stdout_path" "install-only summary missing RsNode display name"
+  assert_contains "已有实例配置已保留" "$stdout_path" "install-only did not preserve the existing config"
+
+  # Phase C: binding install (menu bind path) with a second existing
+  # instance whose unit must also migrate.
+  prefix3="$tmp_root/prefix3"
+  config3="$tmp_root/config3"
+  state3="$tmp_root/state3"
+  install -d "$state3"
+  make_old_layout "$prefix3" "$config3" "1-123456789" "$unit1"
+  make_old_layout "$prefix3" "$config3" "2-987654321" "$unit2"
+  PATH="$fake_bin:$PATH" NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+    bash "$bundle_root/install.sh" \
+      --prefix "$prefix3" --config-dir "$config3" --state-dir "$state3" \
+      --api https://panel.example.com --key bind-key --machine-id 1 \
+      >"$stdout_path" 2>"$stderr_path"
+  assert_migrated "$prefix3" "$unit1"
+  assert_contains "ExecStart=$prefix3/lib/noders/rsnode" "$unit2" "bind install did not migrate the other instance unit"
+  assert_contains "Installed RsNode" "$stdout_path" "bind install summary missing RsNode display name"
+)
+
+
 main() {
   test_validate_args
   test_install_only_no_binding
+  test_rename_migration_from_old_layout
   test_install_common_defaults_service_names
   test_management_script_filters_invalid_units
   test_upgrade_migrates_legacy_layout
   test_upgrade_removes_stale_numeric_systemd_unit
   test_install_management_support_skips_self_copy
   test_upgrade_skips_binary_self_copy
-  test_noders_update_bootstraps_from_installed_support_dir
+  test_rsnode_update_bootstraps_from_installed_support_dir
   test_menu_smoke
-  test_rsnode_link
+  test_rsnode_manager_and_legacy_link
   test_validate_args_injection
   test_cli_forms
   test_install_panel_validation_and_health_port
