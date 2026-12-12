@@ -953,7 +953,7 @@ async fn build_hysteria2_config(
             congestion_control: remote.congestion_control.clone(),
             auth_timeout: hysteria_auth_timeout(remote)?,
             masquerade,
-            alpn_protocols: remote.alpn.clone(),
+            alpn_protocols: tls.alpn.clone(),
         },
     ))
 }
@@ -1302,7 +1302,7 @@ async fn build_tuic_config(
         key: identity.key,
         udp: !is_disabled(&remote.udp_relay_mode),
         congestion_control: remote.congestion_control.clone(),
-        alpn_protocols: remote.alpn.clone(),
+        alpn_protocols: tls.alpn.clone(),
         heartbeat_interval_secs: heartbeat_interval_secs(remote)?,
     }))
 }

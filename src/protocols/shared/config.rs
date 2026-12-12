@@ -322,13 +322,18 @@ fn short_name_hash(names: &[String]) -> String {
 }
 
 fn effective_alpn(remote: &NodeConfigResponse) -> Vec<String> {
-    remote
-        .alpn
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-        .collect()
+    // Panel ALPN arrives in tls_settings.alpn (xbnode reads
+    // TLSSettings["alpn"]); top-level alpn is the other spelling.
+    // Merge both so QUIC inbounds accept what subscriptions tell
+    // clients to offer.
+    let mut alpn: Vec<String> = Vec::new();
+    for value in remote.alpn.iter().chain(remote.tls_settings.alpn.iter()) {
+        let value = value.trim();
+        if !value.is_empty() && !alpn.iter().any(|v| v == value) {
+            alpn.push(value.to_string());
+        }
+    }
+    alpn
 }
 
 fn effective_acme_domains(remote: &NodeConfigResponse, cert_config: &CertConfig) -> Vec<String> {

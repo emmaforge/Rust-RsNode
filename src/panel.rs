@@ -363,6 +363,16 @@ pub struct NodeTlsSettings {
     pub allow_insecure: bool,
     #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub ech: NodeEchSettings,
+    /// Panel ALPN lives here (`tls_settings.alpn`, xbnode reads
+    /// `TLSSettings["alpn"]`), not at the top level; subscriptions
+    /// carry it into clients, so QUIC inbounds must accept it.
+    #[serde(
+        default,
+        alias = "alpnProtocols",
+        alias = "alpn_protocols",
+        deserialize_with = "deserialize_string_list_on_null"
+    )]
+    pub alpn: Vec<String>,
     #[serde(
         default,
         alias = "serverPort",

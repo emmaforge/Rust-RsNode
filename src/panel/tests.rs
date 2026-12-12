@@ -790,6 +790,18 @@ fn parses_alpn_from_string_lists() {
         config.alpn,
         vec!["h2".to_string(), "http/1.1".to_string(), "h3".to_string()]
     );
+
+    // Panel ALPN normally arrives nested in tls_settings.
+    let config: NodeConfigResponse = serde_json::from_value(serde_json::json!({
+        "protocol": "hysteria",
+        "server_port": 443,
+        "tls_settings": { "alpn": ["h2", "http/1.1"] }
+    }))
+    .expect("parse tls_settings alpn");
+    assert_eq!(
+        config.tls_settings.alpn,
+        vec!["h2".to_string(), "http/1.1".to_string()]
+    );
 }
 
 #[test]
