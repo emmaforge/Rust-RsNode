@@ -593,6 +593,7 @@ esac'
   assert_contains "是否开机自启：是" "$stdout_path" "menu autostart line wrong"
   assert_contains "https://panel.example.com" "$stdout_path" "list did not show panel api"
   assert_contains "Aerion 内核版本：0.1.0" "$stdout_path" "menu 9 did not show kernel version"
+  assert_contains "RsNode 版本：0.1.56" "$stdout_path" "menu 9 did not show backend version"
   assert_contains "1. 1-123456789（机器，面板 https://panel.example.com，machine_id 1）" "$stdout_path" "instance picker not numbered"
   assert_contains "0. 全部实例" "$stdout_path" "instance picker missing all option"
   assert_contains "去广告：开启" "$stdout_path" "menu 15 did not toggle ads on"

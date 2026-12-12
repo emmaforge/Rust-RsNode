@@ -2047,6 +2047,7 @@ show_kernel_version() {
   else
     echo "Aerion 内核版本：未知（当前二进制未提供，更新 RsNode 后可见）"
   fi
+  echo "RsNode 版本：${rsnode_version:-未知}"
 }
 
 menu_uninstall() {
