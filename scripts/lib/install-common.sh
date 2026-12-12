@@ -723,7 +723,7 @@ Commands:
 
 Environment:
   NODERS_REPOSITORY
-      Override the release repository used by update/install (default: emmaforge/Rust-RsNode).
+      Override the release repository used by update/install (default: MoeclubM/NodeRS).
 
 Selectors:
   - Full service name, for example: noders-1-123456789
