@@ -537,7 +537,7 @@ esac'
       路由禁止规则 退出菜单; do
     assert_contains "$title" "$stdout_path" "menu missing item: $title"
   done
-  assert_contains "noders 状态：已运行" "$stdout_path" "menu status line wrong"
+  assert_contains "rsnode 状态：运行中" "$stdout_path" "menu status line wrong"
   assert_contains "是否开机自启：是" "$stdout_path" "menu autostart line wrong"
   assert_contains "https://panel.example.com" "$stdout_path" "list did not show panel api"
   assert_contains "noders 0.1.56" "$stdout_path" "version item did not show version"
@@ -545,7 +545,7 @@ esac'
   assert_contains "rsnode 版本：0.1.56" "$stdout_path" "menu 10 did not show rsnode version"
   assert_contains "1. 1-123456789（机器，面板 https://panel.example.com，machine_id 1）" "$stdout_path" "instance picker not numbered"
   assert_contains "0. 全部实例" "$stdout_path" "instance picker missing all option"
-  assert_contains "去广告：已开启" "$stdout_path" "menu 16 did not toggle ads on"
+  assert_contains "去广告：开启" "$stdout_path" "menu 16 did not toggle ads on"
   assert_contains "block_ads = true" "$CONFIG_DIR/machines/1-123456789.toml" "ads toggle not persisted"
   assert_contains "systemctl restart" "$tmp_root/systemctl.log" "ads toggle did not restart service"
   assert_contains "无效的选择，请输入 0-18 的编号" "$stdout_path" "invalid choice not reported"
@@ -1577,6 +1577,18 @@ test_install_only_no_binding() (
   }
   if compgen -G "$tmp_root/config/machines/*.toml" >/dev/null; then
     echo "install-only wrote an instance config without a binding" >&2
+    exit 1
+  fi
+
+  # Unbound menu footer mirrors xbnode: 未启动 / 否 / 关闭, never 未知.
+  printf '0\n' | NODERS_MENU_FORCE=1 "$tmp_root/prefix/bin/rsnode" \
+    >"$stdout_path" 2>"$stderr_path"
+  assert_contains "rsnode 状态：未启动" "$stdout_path" "unbound footer status wrong"
+  assert_contains "是否开机自启：否" "$stdout_path" "unbound footer autostart wrong"
+  assert_contains "去广告：关闭" "$stdout_path" "unbound footer ads toggle wrong"
+  assert_contains "BT协议：关闭" "$stdout_path" "unbound footer bt toggle wrong"
+  if grep -Fq "未知" "$stdout_path"; then
+    echo "unbound menu footer still shows 未知" >&2
     exit 1
   fi
 

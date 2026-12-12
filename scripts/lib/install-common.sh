@@ -1239,47 +1239,46 @@ colorize_status() {
 # Bottom-of-menu status block, same position as xbnode's. Block-rule
 # lines report the persisted [routing] toggles across instances.
 print_menu_status_lines() {
-  local unit state any_active=0 any_known=0 any_enabled=0 status autostart
+  local unit state any_active=0 any_enabled=0 status autostart
   discover_units
   for unit in "${DISCOVERED_UNITS[@]}"; do
     state="$(unit_active_state "$unit")"
     case "$state" in
-      active|activating) any_active=1; any_known=1 ;;
-      unknown) ;;
-      *) any_known=1 ;;
+      active|activating) any_active=1 ;;
     esac
     if [[ "$(unit_enabled_state "$unit")" == "enabled" ]]; then
       any_enabled=1
     fi
   done
-  if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
-    status="未知（未发现已绑定的实例）"
-    autostart="未知"
-  elif [[ "$any_active" -eq 1 ]]; then
-    status="已运行"
-    autostart="否"
-    if [[ "$any_enabled" -eq 1 ]]; then autostart="是"; fi
-  elif [[ "$any_known" -eq 1 ]]; then
-    status="未运行"
-    autostart="否"
-    if [[ "$any_enabled" -eq 1 ]]; then autostart="是"; fi
+  # Mirror xbnode's footer: no bound instance = 未启动 (not 未知),
+  # autostart is always 是/否, bound-but-down = 停止, up = 运行中.
+  autostart="否"
+  if [[ "$any_enabled" -eq 1 ]]; then autostart="是"; fi
+  if [[ "$any_active" -eq 1 ]]; then
+    status="运行中"
+  elif [[ ${#DISCOVERED_UNITS[@]} -gt 0 || -n "$(select_instance_configs 2>/dev/null)" ]]; then
+    status="停止"
   else
-    status="未知"
-    autostart="未知"
+    status="未启动"
   fi
   case "$status" in
-    已运行) status="$(colorize_status "$status" green)" ;;
-    未运行) status="$(colorize_status "$status" red)" ;;
+    运行中) status="$(colorize_status "$status" green)" ;;
+    *) status="$(colorize_status "$status" red)" ;;
   esac
   case "$autostart" in
     是) autostart="$(colorize_status "$autostart" green)" ;;
     否) autostart="$(colorize_status "$autostart" red)" ;;
   esac
-  echo "noders 状态：$status"
+  echo "rsnode 状态：$status"
   echo "是否开机自启：$autostart"
-  local rule
+  local rule rule_state
   for rule in ads bt-proto pt-tracker smtp antivirus competitor abuse; do
-    printf '%s：%s\n' "$(block_rule_label "$rule")" "$(block_rule_aggregate_state "$rule")"
+    rule_state="$(block_rule_aggregate_state "$rule")"
+    case "$rule_state" in
+      开启) rule_state="$(colorize_status "$rule_state" green)" ;;
+      *) rule_state="$(colorize_status "$rule_state" red)" ;;
+    esac
+    printf '%s：%s\n' "$(block_rule_label "$rule")" "$rule_state"
   done
 }
 
@@ -2145,14 +2144,14 @@ block_rule_aggregate_state() {
       off=1
     fi
   done < <(select_instance_configs "$selector")
+  # xbnode wording: 开启/关闭. No instance yet = the persisted
+  # default (all toggles default off), not 未知.
   if [[ "$on" -eq 1 && "$off" -eq 1 ]]; then
     echo "部分开启"
   elif [[ "$on" -eq 1 ]]; then
-    echo "已开启"
-  elif [[ "$off" -eq 1 ]]; then
-    echo "已关闭"
+    echo "开启"
   else
-    echo "未知（无实例）"
+    echo "关闭"
   fi
 }
 
