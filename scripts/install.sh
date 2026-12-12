@@ -267,7 +267,14 @@ bootstrap_release() {
     echo "Checksum file missing for ${package_name}.tar.gz; refusing to install unverified package" >&2
     exit 1
   }
-  (cd "$TMP_ROOT" && sha256sum -c "${package_name}.tar.gz.sha256") || {
+  # Compare hashes directly, ignoring the path recorded in the
+  # .sha256 file: release packaging wrote it with a dist/ prefix,
+  # which does not exist in the download temp dir, so
+  # `sha256sum -c` failed with "No such file or directory".
+  local expected_sha256 actual_sha256
+  expected_sha256="$(awk 'NR == 1 {print $1}' "${archive_path}.sha256")"
+  actual_sha256="$(sha256sum "$archive_path" | awk '{print $1}')"
+  [[ "$expected_sha256" =~ ^[0-9a-fA-F]{64}$ && "${expected_sha256,,}" == "$actual_sha256" ]] || {
     echo "Checksum verification FAILED for ${package_name}.tar.gz; refusing to install" >&2
     exit 1
   }
