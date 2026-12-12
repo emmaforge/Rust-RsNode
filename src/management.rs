@@ -82,7 +82,7 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let signal = shutdown_signal();
     tokio::pin!(signal);
-    info!("NodeRS is running; managed configuration sync is active");
+    info!("RsNode is running; managed configuration sync is active");
 
     loop {
         tokio::select! {
@@ -187,7 +187,7 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
                 }
                 (
                     "failed",
-                    "configuration could not be applied; previous configuration retained; inspect NodeRS logs",
+                    "configuration could not be applied; previous configuration retained; inspect RsNode logs",
                 )
             }
         };
@@ -359,7 +359,7 @@ pub async fn migrate_file(current: &Path, target: &Path) -> anyhow::Result<()> {
         backup_path.display()
     );
     println!(
-        "A running NodeRS with managed configuration support reloads within 30 seconds. Otherwise restart the existing service."
+        "A running RsNode with managed configuration support reloads within 30 seconds. Otherwise restart the existing service."
     );
     Ok(())
 }

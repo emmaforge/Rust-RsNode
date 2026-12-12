@@ -43,7 +43,7 @@ async fn identical_config_replay_preserves_live_sudoku_connection() -> anyhow::R
             block_private: false,
             ..Default::default()
         },
-        std::env::temp_dir().join("noders-runtime-test-geo"),
+        std::env::temp_dir().join("rsnode-runtime-test-geo"),
         Arc::new(WsState::default()),
         None,
         60,

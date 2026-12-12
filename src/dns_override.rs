@@ -2,7 +2,7 @@
 //! (xbnode deep-merge: custom dns replaces the generated one).
 //!
 //! Aerion's router resolves direct destinations with the system
-//! resolver and exposes no DNS hook, so NodeRS implements the
+//! resolver and exposes no DNS hook, so RsNode implements the
 //! override itself: when a custom DNS section is present, routing
 //! compilation rewrites `Direct` decisions to an internal loopback
 //! SOCKS outbound served here, which resolves names through the

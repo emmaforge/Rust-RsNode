@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPOSITORY="${NODERS_REPOSITORY:-emmaforge/Rust-RsNode}"
+# Pre-rename name, kept only to migrate/uninstall old installs
+# and to fetch legacy release assets; everything canonical is
+# rsnode / RSNODE_*.
+OLD_NAME="noders"
+OLD_ENV_PREFIX="$(printf '%s' "$OLD_NAME" | tr '[:lower:]' '[:upper:]')"
+_legacy_repository_var="${OLD_ENV_PREFIX}_REPOSITORY"
+REPOSITORY="${RSNODE_REPOSITORY:-${!_legacy_repository_var:-emmaforge/Rust-RsNode}}"
+unset _legacy_repository_var
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 COMMON_LIB_PATH="$SCRIPT_DIR/lib/install-common.sh"
 PREFIX="/usr/local"
-CONFIG_DIR="/etc/noders/anytls"
-STATE_DIR="/var/lib/noders/anytls"
+CONFIG_DIR="/etc/rsnode/anytls"
+STATE_DIR="/var/lib/rsnode/anytls"
 OPENRC_DIR="/etc/init.d"
-RUN_DIR="/run/noders"
-LOG_DIR="/var/log/noders"
-SERVICE_NAME="noders"
+RUN_DIR="/run/rsnode"
+LOG_DIR="/var/log/rsnode"
+SERVICE_NAME="rsnode"
 LEGACY_SERVICE_NAME="${SERVICE_NAME}-anytls"
 VERSION="latest"
 NO_RESTART=0
@@ -18,8 +25,8 @@ TMP_ROOT=""
 BACKUP_BINARY=""
 RESTART_STATE="pending"
 SERVICE_MANAGER="none"
-OPENRC_SERVICE_USER="noders"
-OPENRC_SERVICE_GROUP="noders"
+OPENRC_SERVICE_USER="rsnode"
+OPENRC_SERVICE_GROUP="rsnode"
 declare -a DISCOVERED_UNITS=()
 declare -a ACTIVE_UNITS=()
 declare -a RESTART_TARGET_UNITS=()
@@ -47,16 +54,16 @@ Existing machine configs, certificates, ACME account files, and state are preser
 Options:
   --version <tag>       Release tag to install, default: latest
   --prefix <path>       Binary prefix, default: /usr/local
-  --config-dir <path>   Config directory, default: /etc/noders/anytls
-  --state-dir <path>    Working/state directory, default: /var/lib/noders/anytls
-  --log-dir <path>      Log directory (OpenRC), default: /var/log/noders
-  --run-dir <path>      Run/pid directory (OpenRC), default: /run/noders
+  --config-dir <path>   Config directory, default: /etc/rsnode/anytls
+  --state-dir <path>    Working/state directory, default: /var/lib/rsnode/anytls
+  --log-dir <path>      Log directory (OpenRC), default: /var/log/rsnode
+  --run-dir <path>      Run/pid directory (OpenRC), default: /run/rsnode
   --openrc-dir <path>   OpenRC service directory, default: /etc/init.d
   --no-restart          Replace the binary but do not restart services
   -h, --help            Show this help message
 
 Environment:
-  NODERS_REPOSITORY     Release repository, default: emmaforge/Rust-RsNode
+  RSNODE_REPOSITORY     Release repository, default: emmaforge/Rust-RsNode
 
 Examples:
   bash upgrade.sh
@@ -213,7 +220,7 @@ parse_args() {
 }
 
 release_layout_present() {
-  [[ -f "$SCRIPT_DIR/rsnode" || -f "$SCRIPT_DIR/noders" ]] &&
+  [[ -f "$SCRIPT_DIR/rsnode" || -f "$SCRIPT_DIR/${OLD_NAME}" ]] &&
   [[ -f "$SCRIPT_DIR/config.example.toml" ]] &&
   [[ -f "$COMMON_LIB_PATH" ]] &&
   [[ ! -f "$SCRIPT_DIR/install.env" ]]
@@ -244,13 +251,13 @@ bootstrap_release() {
   tag="$(resolve_release_tag)"
   asset_suffix="$(detect_asset_suffix)"
   TMP_ROOT="$(mktemp -d)"
-  # Current asset name is rsnode-<tag>-<suffix>; releases from before
-  # the rename (and the legacy alias asset) use noders-<tag>-<suffix>.
+  # Current asset name is rsnode-<tag>-<suffix>; releases from
+  # before the rename use the pre-rename asset name.
   package_name="rsnode-${tag}-${asset_suffix}"
   archive_path="$TMP_ROOT/${package_name}.tar.gz"
   echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag}"
   if ! curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz"; then
-    package_name="noders-${tag}-${asset_suffix}"
+    package_name="${OLD_NAME}-${tag}-${asset_suffix}"
     archive_path="$TMP_ROOT/${package_name}.tar.gz"
     echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag} (legacy asset name)"
     curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz" || {
@@ -290,11 +297,13 @@ bootstrap_release() {
 }
 
 ensure_existing_installation() {
-  [[ -x "$(runtime_binary_path)" || -x "$(legacy_runtime_binary_path)" || -x "$PREFIX/bin/${SERVICE_NAME}-anytls" ]] || {
-    echo "Existing installation not found at $(runtime_binary_path) (or legacy $(legacy_runtime_binary_path))" >&2
+  local installed_binary
+  installed_binary="$(installed_runtime_binary_path)"
+  if [[ ! -x "$installed_binary" && "$MIGRATION_NEEDED" -ne 1 ]]; then
+    echo "Existing installation not found at $(runtime_binary_path) (or a pre-rename path)" >&2
     echo "Use scripts/install.sh for first-time installation." >&2
     exit 1
-  }
+  fi
   [[ -d "$CONFIG_DIR" ]] || {
     echo "Config directory $CONFIG_DIR was not found." >&2
     echo "Use scripts/install.sh for first-time installation." >&2
@@ -302,182 +311,24 @@ ensure_existing_installation() {
   }
 }
 
-legacy_layout_detected() {
-  legacy_config_or_binary_detected || legacy_service_units_detected
-}
-
-legacy_service_units_detected() {
-  local unit_path unit_name
-
-  shopt -s nullglob
-  for unit_path in \
-    /etc/systemd/system/${LEGACY_SERVICE_NAME}.service \
-    /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service \
-    /etc/systemd/system/${SERVICE_NAME}-*.service; do
-    [[ -e "$unit_path" ]] || continue
-    unit_name="$(basename "$unit_path" .service)"
-    if [[ "$unit_name" == "$LEGACY_SERVICE_NAME" || "$unit_name" == "$LEGACY_SERVICE_NAME"-* || "$unit_name" =~ ^${SERVICE_NAME}-[0-9]+$ ]]; then
-      shopt -u nullglob
-      return 0
-    fi
-  done
-  shopt -u nullglob
-
-  shopt -s nullglob
-  for unit_path in \
-    "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}" \
-    "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}-"* \
-    "${OPENRC_DIR%/}/${SERVICE_NAME}-"*; do
-    [[ -e "$unit_path" ]] || continue
-    unit_name="$(basename "$unit_path")"
-    if [[ "$unit_name" == "$LEGACY_SERVICE_NAME" || "$unit_name" == "$LEGACY_SERVICE_NAME"-* || "$unit_name" =~ ^${SERVICE_NAME}-[0-9]+$ ]]; then
-      shopt -u nullglob
-      return 0
-    fi
-  done
-  shopt -u nullglob
-
-  return 1
-}
-
-legacy_config_or_binary_detected() {
-  local config_path
-
-  if [[ -x "$PREFIX/bin/${SERVICE_NAME}-anytls" && ! -x "$(runtime_binary_path)" && ! -x "$(legacy_runtime_binary_path)" ]]; then
-    return 0
+# Validate the bundle binary before touching the installed layout:
+# it must run here and accept every existing instance config.
+validate_staging_binary() {
+  local staging_dir="$1" staging_binary config_path
+  staging_binary="$(staging_binary_path "$staging_dir")"
+  if ! "$staging_binary" --version >/dev/null 2>&1; then
+    echo "Downloaded RsNode binary does not run on this host; upgrade aborted, existing installation untouched." >&2
+    exit 1
   fi
-
-  if [[ -d "${CONFIG_DIR%/}/machines" ]]; then
-    shopt -s nullglob
-    for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
-      [[ -f "$config_path" ]] || continue
-      if [[ "$(basename "$config_path")" =~ ^[0-9]+\.toml$ ]]; then
-        shopt -u nullglob
-        return 0
-      fi
-    done
-    shopt -u nullglob
-  fi
-
-  return 1
-}
-
-read_legacy_config_value() {
-  local config_path field
-  config_path="$1"
-  field="$2"
-  sed -n "s/^[[:space:]]*${field}[[:space:]]*=[[:space:]]*\"\\(.*\\)\"[[:space:]]*$/\\1/p" "$config_path" | head -n1
-}
-
-read_legacy_config_machine_id() {
-  local config_path
-  config_path="$1"
-  sed -n 's/^[[:space:]]*machine_id[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$config_path" | head -n1
-}
-
-migrate_legacy_configs() {
-  MIGRATED_LEGACY_INSTANCES=()
-
-  local config_path file_name machine_id panel_api instance_id target_path
-  [[ -d "${CONFIG_DIR%/}/machines" ]] || return 0
-
   shopt -s nullglob
   for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
-    [[ -f "$config_path" ]] || continue
-    file_name="$(basename "$config_path")"
-    [[ "$file_name" =~ ^[0-9]+\.toml$ ]] || continue
-    machine_id="${file_name%.toml}"
-    panel_api="$(read_legacy_config_value "$config_path" api)"
-    [[ -n "$panel_api" ]] || {
-      echo "Legacy config $config_path does not contain panel.api; cannot migrate automatically." >&2
-      exit 1
-    }
-    if [[ -z "$(read_legacy_config_machine_id "$config_path")" ]]; then
-      echo "Legacy config $config_path does not contain panel.machine_id; cannot migrate automatically." >&2
+    if ! "$staging_binary" config-check "$config_path" >/dev/null; then
+      shopt -u nullglob
+      echo "Downloaded RsNode binary rejects existing config $config_path; upgrade aborted, existing installation untouched." >&2
       exit 1
     fi
-    instance_id="$(machine_instance_id "$panel_api" "$machine_id")"
-    target_path="$(node_config_path "$instance_id")"
-    if [[ "$target_path" != "$config_path" ]]; then
-      if [[ -e "$target_path" ]]; then
-        rm -f "$config_path"
-      else
-        mv "$config_path" "$target_path"
-      fi
-    fi
-    MIGRATED_LEGACY_INSTANCES+=("$instance_id")
   done
   shopt -u nullglob
-}
-
-migrate_legacy_systemd_units() {
-  [[ "$(id -u)" -eq 0 ]] || return 0
-  command -v systemctl >/dev/null 2>&1 || return 0
-  compgen -G "/etc/systemd/system/${LEGACY_SERVICE_NAME}*.service" >/dev/null || compgen -G "/etc/systemd/system/${SERVICE_NAME}-[0-9]*.service" >/dev/null || return 0
-
-  local instance_id unit_path config_path unit_name legacy_path
-  for instance_id in "${MIGRATED_LEGACY_INSTANCES[@]}"; do
-    config_path="$(node_config_path "$instance_id")"
-    [[ -f "$config_path" ]] || continue
-    unit_path="/etc/systemd/system/${SERVICE_NAME}-${instance_id}.service"
-    render_systemd_service_file "$unit_path" "$config_path" "$SCRIPT_DIR/packaging/systemd/noders.service"
-  done
-
-  shopt -s nullglob
-  for legacy_path in \
-    /etc/systemd/system/${LEGACY_SERVICE_NAME}.service \
-    /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service \
-    /etc/systemd/system/${SERVICE_NAME}-[0-9]*.service; do
-    [[ -f "$legacy_path" ]] || continue
-    unit_name="$(basename "$legacy_path" .service)"
-    if [[ "$unit_name" == "$LEGACY_SERVICE_NAME" || "$unit_name" == "$LEGACY_SERVICE_NAME"-* || "$unit_name" =~ ^${SERVICE_NAME}-[0-9]+$ ]]; then
-      systemctl disable --now "$unit_name" >/dev/null 2>&1 || true
-      rm -f "$legacy_path"
-    fi
-  done
-  shopt -u nullglob
-  systemctl daemon-reload >/dev/null 2>&1 || true
-}
-
-migrate_legacy_openrc_units() {
-  [[ "$(id -u)" -eq 0 ]] || return 0
-  command -v rc-service >/dev/null 2>&1 || return 0
-  compgen -G "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}*" >/dev/null || compgen -G "${OPENRC_DIR%/}/${SERVICE_NAME}-[0-9]*" >/dev/null || return 0
-
-  discover_openrc_service_account
-
-  local instance_id config_path service_path legacy_path unit_name
-  for instance_id in "${MIGRATED_LEGACY_INSTANCES[@]}"; do
-    config_path="$(node_config_path "$instance_id")"
-    [[ -f "$config_path" ]] || continue
-    service_path="${OPENRC_DIR%/}/${SERVICE_NAME}-${instance_id}"
-    render_openrc_service_file "$service_path" "$instance_id" "$config_path" "$OPENRC_SERVICE_USER" "$OPENRC_SERVICE_GROUP"
-    rc-update add "${SERVICE_NAME}-${instance_id}" default >/dev/null 2>&1 || true
-  done
-
-  shopt -s nullglob
-  for legacy_path in \
-    "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}" \
-    "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}-"* \
-    "${OPENRC_DIR%/}/${SERVICE_NAME}-"[0-9]*; do
-    [[ -f "$legacy_path" ]] || continue
-    unit_name="$(basename "$legacy_path")"
-    if [[ "$unit_name" == "$LEGACY_SERVICE_NAME" || "$unit_name" == "$LEGACY_SERVICE_NAME"-* || "$unit_name" =~ ^${SERVICE_NAME}-[0-9]+$ ]]; then
-      rc-service "$unit_name" stop >/dev/null 2>&1 || true
-      rc-update del "$unit_name" default >/dev/null 2>&1 || true
-      rm -f "$legacy_path"
-    fi
-  done
-  shopt -u nullglob
-}
-
-migrate_legacy_layout() {
-  migrate_legacy_configs
-  if legacy_config_or_binary_detected || [[ ${#MIGRATED_LEGACY_INSTANCES[@]} -gt 0 ]] || legacy_service_units_detected; then
-    echo "Migrating legacy noders-anytls layout to current RsNode runtime layout."
-  fi
-  migrate_legacy_systemd_units
-  migrate_legacy_openrc_units
 }
 
 discover_units() {
@@ -492,7 +343,11 @@ discover_units() {
       /etc/systemd/system/${SERVICE_NAME}.service \
       /etc/systemd/system/${SERVICE_NAME}-*.service \
       /etc/systemd/system/${LEGACY_SERVICE_NAME}.service \
-      /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service; do
+      /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service \
+      /etc/systemd/system/${OLD_SERVICE_NAME}.service \
+      /etc/systemd/system/${OLD_SERVICE_NAME}-*.service \
+      /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}.service \
+      /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}-*.service; do
       [[ -f "$unit_path" ]] || continue
       unit_name="$(basename "$unit_path" .service)"
       append_unique_service_unit "$unit_name"
@@ -510,7 +365,11 @@ discover_units() {
       "${OPENRC_DIR%/}/${SERVICE_NAME}" \
       "${OPENRC_DIR%/}/${SERVICE_NAME}"-* \
       "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}" \
-      "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}"-*; do
+      "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}"-* \
+      "${OPENRC_DIR%/}/${OLD_SERVICE_NAME}" \
+      "${OPENRC_DIR%/}/${OLD_SERVICE_NAME}"-* \
+      "${OPENRC_DIR%/}/${OLD_LEGACY_SERVICE_NAME}" \
+      "${OPENRC_DIR%/}/${OLD_LEGACY_SERVICE_NAME}"-*; do
       [[ -f "$service_path" ]] || continue
       unit_name="$(basename "$service_path")"
       append_unique_service_unit "$unit_name"
@@ -545,6 +404,24 @@ openrc_unit_enabled() {
   [[ -e "/etc/runlevels/default/$1" ]]
 }
 
+# True when a unit is handled by the pre-rename migration (old
+# name, its rsnode replacement, or a stale legacy unit), so the
+# generic restart path must not also restart it.
+unit_is_migration_handled() {
+  local candidate="$1" i
+  for i in "${!MIGRATION_OLD_UNITS[@]}"; do
+    if [[ "$candidate" == "${MIGRATION_OLD_UNITS[$i]}" || "$candidate" == "${MIGRATION_NEW_UNITS[$i]}" ]]; then
+      return 0
+    fi
+  done
+  for i in "${!MIGRATION_STALE_UNITS[@]}"; do
+    if [[ "$candidate" == "${MIGRATION_STALE_UNITS[$i]}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 discover_restart_targets() {
   RESTART_TARGET_UNITS=()
 
@@ -552,6 +429,7 @@ discover_restart_targets() {
   case "$SERVICE_MANAGER" in
     systemd)
       for unit_name in "${DISCOVERED_UNITS[@]}"; do
+        unit_is_migration_handled "$unit_name" && continue
         case "$(systemctl show -p ActiveState --value "$unit_name" 2>/dev/null || true)" in
           active|activating|reloading|failed)
             RESTART_TARGET_UNITS+=("$unit_name")
@@ -561,6 +439,7 @@ discover_restart_targets() {
       ;;
     openrc)
       for unit_name in "${DISCOVERED_UNITS[@]}"; do
+        unit_is_migration_handled "$unit_name" && continue
         if rc-service "$unit_name" status >/dev/null 2>&1 || openrc_unit_enabled "$unit_name"; then
           RESTART_TARGET_UNITS+=("$unit_name")
         fi
@@ -577,11 +456,6 @@ backup_current_binary() {
     TMP_ROOT="${TMP_ROOT:-$(mktemp -d)}"
     BACKUP_BINARY="$TMP_ROOT/rsnode.previous"
     cp "$current_binary" "$BACKUP_BINARY"
-  elif [[ -x "$PREFIX/bin/${SERVICE_NAME}-anytls" ]]; then
-    need_cmd mktemp
-    TMP_ROOT="${TMP_ROOT:-$(mktemp -d)}"
-    BACKUP_BINARY="$TMP_ROOT/rsnode.previous"
-    cp "$PREFIX/bin/${SERVICE_NAME}-anytls" "$BACKUP_BINARY"
   else
     BACKUP_BINARY=""
   fi
@@ -593,8 +467,8 @@ restore_previous_binary() {
 }
 
 discover_openrc_service_account() {
-  OPENRC_SERVICE_USER="noders"
-  OPENRC_SERVICE_GROUP="noders"
+  OPENRC_SERVICE_USER="rsnode"
+  OPENRC_SERVICE_GROUP="rsnode"
 
   local unit_path command_user
   shopt -s nullglob
@@ -602,13 +476,17 @@ discover_openrc_service_account() {
     "${OPENRC_DIR%/}/${SERVICE_NAME}" \
     "${OPENRC_DIR%/}/${SERVICE_NAME}"-* \
     "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}" \
-    "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}"-*; do
+    "${OPENRC_DIR%/}/${LEGACY_SERVICE_NAME}"-* \
+    "${OPENRC_DIR%/}/${OLD_SERVICE_NAME}" \
+    "${OPENRC_DIR%/}/${OLD_SERVICE_NAME}"-* \
+    "${OPENRC_DIR%/}/${OLD_LEGACY_SERVICE_NAME}" \
+    "${OPENRC_DIR%/}/${OLD_LEGACY_SERVICE_NAME}"-*; do
     [[ -f "$unit_path" ]] || continue
     command_user="$(sed -n 's/^command_user="\([^"]*\)"$/\1/p' "$unit_path" | head -n1)"
     if [[ -n "$command_user" ]]; then
       IFS=':' read -r OPENRC_SERVICE_USER OPENRC_SERVICE_GROUP <<<"$command_user"
-      [[ -n "$OPENRC_SERVICE_USER" ]] || OPENRC_SERVICE_USER="noders"
-      [[ -n "$OPENRC_SERVICE_GROUP" ]] || OPENRC_SERVICE_GROUP="$OPENRC_SERVICE_USER"
+      OPENRC_SERVICE_USER="$(mapped_service_account "$OPENRC_SERVICE_USER")"
+      OPENRC_SERVICE_GROUP="$(mapped_service_account "${OPENRC_SERVICE_GROUP:-$OPENRC_SERVICE_USER}")"
       break
     fi
   done
@@ -620,11 +498,14 @@ repair_openrc_permissions() {
   [[ "$(id -u)" -eq 0 ]] || return 0
 
   discover_openrc_service_account
+  ensure_service_account "$OPENRC_SERVICE_USER" "$OPENRC_SERVICE_GROUP"
 
   local path log_path
   for path in "$STATE_DIR" "$CONFIG_DIR" "$CONFIG_DIR/machines" "$LOG_DIR" "$RUN_DIR"; do
     [[ -e "$path" ]] || continue
-    chown -R "$OPENRC_SERVICE_USER":"$OPENRC_SERVICE_GROUP" "$path"
+    if id "$OPENRC_SERVICE_USER" >/dev/null 2>&1; then
+      chown -R "$OPENRC_SERVICE_USER":"$OPENRC_SERVICE_GROUP" "$path"
+    fi
     chmod 700 "$path"
   done
   shopt -s nullglob
@@ -636,7 +517,7 @@ repair_openrc_permissions() {
 
 refresh_systemd_unit_files() {
   [[ "$SERVICE_MANAGER" == "systemd" ]] || return 0
-  refresh_existing_systemd_units "$SCRIPT_DIR/packaging/systemd/noders.service"
+  refresh_existing_systemd_units "$(systemd_template_path "$SCRIPT_DIR")"
 }
 
 refresh_openrc_unit_scripts() {
@@ -645,37 +526,39 @@ refresh_openrc_unit_scripts() {
 }
 
 install_from_bundle() {
-  local staging_dir staging_binary runtime_binary config_path
+  local staging_dir staging_binary runtime_binary
   staging_dir="$1"
   validate_bundle_panels "$staging_dir"
   staging_binary="$(staging_binary_path "$staging_dir")"
   runtime_binary="$(runtime_binary_path)"
 
-  if ! "$staging_binary" --version >/dev/null 2>&1; then
-    echo "Downloaded RsNode binary does not run on this host; upgrade aborted, existing installation untouched." >&2
-    exit 1
-  fi
-  shopt -s nullglob
-  for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
-    if ! "$staging_binary" config-check "$config_path" >/dev/null; then
-      shopt -u nullglob
-      echo "Downloaded RsNode binary rejects existing config $config_path; upgrade aborted, existing installation untouched." >&2
-      exit 1
-    fi
-  done
-  shopt -u nullglob
-
-  install -d "$PREFIX/bin"
+  install -d "$PREFIX/bin" "$CONFIG_DIR/machines" "$STATE_DIR"
   install_management_support "$staging_dir"
   if [[ -e "$runtime_binary" && "$staging_binary" -ef "$runtime_binary" ]]; then
     :
   else
     install -m 0755 "$staging_binary" "$runtime_binary"
   fi
-  rm -f "$PREFIX/bin/${SERVICE_NAME}-anytls"
-  # The pre-rename binary is removed by main() only after services
-  # restart healthy on the new binary, so a rollback still has both
-  # the backup and the old path available.
+  # Pre-rename binaries/directories are removed by
+  # finalize_legacy_migration only after services restart
+  # healthy, so a rollback still has the old layout available.
+}
+
+# Roll the whole upgrade back: previous binary at the canonical
+# path, pre-rename units restored and restarted, generic units
+# restarted on the previous binary.
+rollback_upgrade() {
+  restore_previous_binary
+  rollback_legacy_migration
+  local unit_name
+  for unit_name in "${RESTART_TARGET_UNITS[@]:-}"; do
+    [[ -n "$unit_name" ]] || continue
+    if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
+      systemctl restart "$unit_name" >/dev/null 2>&1 || true
+    elif [[ "$SERVICE_MANAGER" == "openrc" ]]; then
+      rc-service "$unit_name" restart >/dev/null 2>&1 || rc-service "$unit_name" start >/dev/null 2>&1 || true
+    fi
+  done
 }
 
 restart_active_units() {
@@ -687,7 +570,7 @@ restart_active_units() {
     return 0
   }
 
-  if [[ "$SERVICE_MANAGER" == "none" ]]; then
+  if [[ "$SERVICE_MANAGER" == "none" && ${#MIGRATION_OLD_UNITS[@]} -eq 0 ]]; then
     RESTART_STATE="skipped-no-service-manager"
     echo "Binary upgraded; no supported service manager was detected, so services were not restarted."
     return 0
@@ -699,46 +582,60 @@ restart_active_units() {
     return 0
   fi
 
-  if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
-    RESTART_STATE="no-services"
-    echo "Binary upgraded; no RsNode ${SERVICE_MANAGER} units were found."
-    return 0
-  fi
-
   if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
     systemctl daemon-reload
   fi
 
-  if [[ ${#RESTART_TARGET_UNITS[@]} -eq 0 ]]; then
-    RESTART_STATE="no-active-services"
-    if [[ "$SERVICE_MANAGER" == "openrc" ]]; then
-      echo "Binary upgraded; no enabled or running RsNode services needed a restart."
+  local migrated_targets=0 i
+  for i in "${!MIGRATION_OLD_UNITS[@]}"; do
+    if [[ "${MIGRATION_UNIT_WAS_ACTIVE[$i]}" -eq 1 ]] \
+        || { [[ "${MIGRATION_UNIT_MANAGERS[$i]}" == "openrc" ]] && [[ "${MIGRATION_UNIT_WAS_ENABLED[$i]}" -eq 1 ]]; }; then
+      migrated_targets=$((migrated_targets + 1))
+    fi
+  done
+
+  if [[ ${#RESTART_TARGET_UNITS[@]} -eq 0 && "$migrated_targets" -eq 0 ]]; then
+    if [[ ${#DISCOVERED_UNITS[@]} -eq 0 && ${#MIGRATION_OLD_UNITS[@]} -eq 0 ]]; then
+      RESTART_STATE="no-services"
+      echo "Binary upgraded; no RsNode units were found."
     else
+      RESTART_STATE="no-active-services"
       echo "Binary upgraded; no active RsNode services needed a restart."
     fi
     return 0
   fi
+
+  # Migrated units first: stop the pre-rename unit, start its
+  # rsnode replacement on the new binary and migrated paths.
+  local include_enabled=0
+  if [[ "$SERVICE_MANAGER" == "openrc" ]]; then
+    include_enabled=1
+  fi
+  if ! restart_migrated_units "$include_enabled"; then
+    echo "Restart failed for a migrated unit; rolling upgrade back." >&2
+    rollback_upgrade
+    exit 1
+  fi
+  for i in "${!MIGRATION_OLD_UNITS[@]}"; do
+    if [[ "${MIGRATION_UNIT_WAS_ACTIVE[$i]}" -eq 1 ]] \
+        || { [[ "$include_enabled" -eq 1 ]] && [[ "${MIGRATION_UNIT_WAS_ENABLED[$i]}" -eq 1 ]]; }; then
+      RESTARTED_UNITS+=("${MIGRATION_NEW_UNITS[$i]}")
+    fi
+  done
 
   local unit_name
   for unit_name in "${RESTART_TARGET_UNITS[@]}"; do
     echo "Restarting $unit_name"
     if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
       if ! systemctl restart "$unit_name"; then
-        echo "Restart failed for $unit_name; rolling binary back." >&2
-        restore_previous_binary
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        for unit_name in "${RESTART_TARGET_UNITS[@]}"; do
-          systemctl restart "$unit_name" >/dev/null 2>&1 || true
-        done
+        echo "Restart failed for $unit_name; rolling upgrade back." >&2
+        rollback_upgrade
         exit 1
       fi
     else
       if ! rc-service "$unit_name" restart >/dev/null 2>&1 && ! rc-service "$unit_name" start >/dev/null 2>&1; then
-        echo "Restart failed for $unit_name; rolling binary back." >&2
-        restore_previous_binary
-        for unit_name in "${RESTART_TARGET_UNITS[@]}"; do
-          rc-service "$unit_name" restart >/dev/null 2>&1 || rc-service "$unit_name" start >/dev/null 2>&1 || true
-        done
+        echo "Restart failed for $unit_name; rolling upgrade back." >&2
+        rollback_upgrade
         exit 1
       fi
     fi
@@ -746,28 +643,23 @@ restart_active_units() {
   done
 
   # xbnode parity: a restart that comes up unhealthy rolls the
-  # binary back instead of leaving a crash-looping new version.
+  # upgrade back instead of leaving a crash-looping new version.
+  if ! migrated_units_health_ok; then
+    echo "Upgraded migrated service is unhealthy; rolling upgrade back." >&2
+    rollback_upgrade
+    echo "Upgrade failed health check and was rolled back to the previous binary and layout." >&2
+    exit 1
+  fi
   local instance_id config_path port
-  for unit_name in "${RESTARTED_UNITS[@]}"; do
-    instance_id="${unit_name#${SERVICE_NAME}-}"
-    instance_id="${instance_id#${LEGACY_SERVICE_NAME}-}"
+  for unit_name in "${RESTART_TARGET_UNITS[@]}"; do
+    instance_id="$(unit_instance_id "$unit_name")"
     config_path="$(node_config_path "$instance_id")"
     [[ -f "$config_path" ]] || continue
     port="$(health_port_for_config "$config_path")"
     if ! wait_for_health_port "$port" "unit $unit_name"; then
-      echo "Upgraded service $unit_name is unhealthy; rolling binary back." >&2
-      restore_previous_binary
-      if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-      fi
-      for unit_name in "${RESTART_TARGET_UNITS[@]}"; do
-        if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
-          systemctl restart "$unit_name" >/dev/null 2>&1 || true
-        else
-          rc-service "$unit_name" restart >/dev/null 2>&1 || rc-service "$unit_name" start >/dev/null 2>&1 || true
-        fi
-      done
-      echo "Upgrade failed health check and was rolled back to the previous binary." >&2
+      echo "Upgraded service $unit_name is unhealthy; rolling upgrade back." >&2
+      rollback_upgrade
+      echo "Upgrade failed health check and was rolled back to the previous binary and layout." >&2
       exit 1
     fi
     if [[ "$port" -gt 0 ]]; then
@@ -785,9 +677,6 @@ Upgraded RsNode
   Manager: ${MANAGER_SCRIPT_PATH:-$PREFIX/bin/rsnode}
   Config: $CONFIG_DIR
 EOF
-  if noders_link_is_managed; then
-    echo "  Legacy alias: $PREFIX/bin/noders"
-  fi
 
   case "$RESTART_STATE" in
     skipped-no-restart)
@@ -825,23 +714,32 @@ main() {
     return
   fi
 
-  # Seed the renamed binary path with the current binary before any
-  # unit is rewritten to point at it (rename migration).
-  preseed_runtime_binary
-  if legacy_layout_detected; then
-    migrate_legacy_layout
-  else
-    ensure_existing_installation
-  fi
+  # Validate the new binary against the existing configs before
+  # migrating anything, then copy any pre-rename layout to rsnode
+  # paths/units/user (old files kept for rollback), refresh unit
+  # files, swap the binary, restart, and only then clean up the
+  # old layout. With --no-restart / non-root / no service manager
+  # the old layout is kept for the still-running processes and
+  # the next upgrade finishes the cleanup.
+  validate_staging_binary "$SCRIPT_DIR"
+  migrate_legacy_layout_dirs
+  ensure_existing_installation
+  validate_staging_binary "$SCRIPT_DIR"
   discover_units
-  refresh_systemd_unit_files
+  refresh_existing_systemd_units "$(systemd_template_path "$SCRIPT_DIR")"
   repair_openrc_permissions
-  refresh_openrc_unit_scripts
+  refresh_existing_openrc_units
   discover_active_units
   discover_restart_targets
   backup_current_binary
   install_from_bundle "$SCRIPT_DIR"
   restart_active_units
+  case "$RESTART_STATE" in
+    skipped-no-restart|skipped-non-root|skipped-no-service-manager)
+      MIGRATION_DIRS_DEFERRED=1
+      ;;
+  esac
+  finalize_legacy_migration
   remove_legacy_runtime_binary
   print_summary
 }

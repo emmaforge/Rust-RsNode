@@ -3,9 +3,9 @@
 
 For each protocol, this script:
 1. Starts a simulated Xboard panel serving that protocol's config
-2. Starts NodeRS connected to the panel
-3. Waits for NodeRS to pull config and start the Aerion protocol server
-4. Generates a mihomo YAML config with a proxy pointing at the NodeRS server
+2. Starts RsNode connected to the panel
+3. Waits for RsNode to pull config and start the Aerion protocol server
+4. Generates a mihomo YAML config with a proxy pointing at the RsNode server
 5. Starts mihomo with the generated config
 6. Runs TCP echo and (where supported) UDP echo tests through mihomo's SOCKS5 port
 
@@ -36,7 +36,7 @@ MACHINE_ID = 1
 NODE_ID = 42
 PANEL_PORT_BASE = 18080
 PORT_BASE = 22000
-PANEL_TOKEN = "test-token-noders-e2e"
+PANEL_TOKEN = "test-token-rsnode-e2e"
 
 PROTOCOLS = [
     "shadowsocks", "hysteria2", "mieru",
@@ -388,14 +388,14 @@ def generate_mihomo_config(protocol, server_port, password, uuid_val, mixed_port
 
 
 class MihomoProtocolTester:
-    def __init__(self, protocol, aerion_bin, noders_bin, mihomo_bin, verbose):
+    def __init__(self, protocol, aerion_bin, rsnode_bin, mihomo_bin, verbose):
         self.protocol = protocol
         self.aerion_bin = aerion_bin
-        self.noders_bin = noders_bin
+        self.rsnode_bin = rsnode_bin
         self.mihomo_bin = mihomo_bin
         self.verbose = verbose
         self.panel_proc = None
-        self.noders_proc = None
+        self.rsnode_proc = None
         self.mihomo_proc = None
         self.tcp_echo = TcpEchoServer()
         self.udp_echo = UdpEchoServer()
@@ -429,26 +429,26 @@ class MihomoProtocolTester:
                 stderr = self.panel_proc.stderr.read() if self.panel_proc.stderr else ""
                 return False, f"panel died: {stderr}"
 
-            # 2. Create NodeRS config
-            self.workdir = tempfile.mkdtemp(prefix=f"noders-mihomo-{self.protocol}-")
+            # 2. Create RsNode config
+            self.workdir = tempfile.mkdtemp(prefix=f"rsnode-mihomo-{self.protocol}-")
             config_path = os.path.join(self.workdir, "config.toml")
             with open(config_path, "w") as f:
                 f.write(f'[panel]\napi = "http://127.0.0.1:{panel_port}"\n')
                 f.write(f'key = "{PANEL_TOKEN}"\n')
                 f.write(f"machine_id = {MACHINE_ID}\n")
 
-            # 3. Start NodeRS
-            self.noders_proc = run_in_background(
-                [str(self.noders_bin), config_path], cwd=self.workdir)
+            # 3. Start RsNode
+            self.rsnode_proc = run_in_background(
+                [str(self.rsnode_bin), config_path], cwd=self.workdir)
 
             # 4. Wait for protocol runtime
             marker = "server listening on"
-            found, log_out = wait_for_log(self.noders_proc, marker, timeout=90)
+            found, log_out = wait_for_log(self.rsnode_proc, marker, timeout=90)
             if not found:
                 self._dump_logs(log_out)
-                rc = self.noders_proc.poll()
+                rc = self.rsnode_proc.poll()
                 if rc is not None:
-                    return False, f"NodeRS exited {rc}: {log_out[-400:]}"
+                    return False, f"RsNode exited {rc}: {log_out[-400:]}"
                 return False, f"server did not start: {log_out[-300:]}"
 
             # 5. Extract server port
@@ -546,7 +546,7 @@ class MihomoProtocolTester:
             tcp_ok, tcp_msg = self._socks_echo_test(
                 self.mixed_port, tcp_echo_port, b"tcp")
             if not tcp_ok:
-                for name, proc in [("noders", self.noders_proc), ("mihomo", self.mihomo_proc)]:
+                for name, proc in [("rsnode", self.rsnode_proc), ("mihomo", self.mihomo_proc)]:
                     logs = drain_proc_output(proc, timeout=2.0)
                     for line in logs[-3000:].strip().split("\n"):
                         self.log(f"  [{name}] {line}")
@@ -562,11 +562,11 @@ class MihomoProtocolTester:
                     self.log("UDP PASS")
                 else:
                     self.log(f"UDP FAIL ({udp_msg})")
-                    noders_logs = drain_proc_output(self.noders_proc, timeout=2.0)
+                    rsnode_logs = drain_proc_output(self.rsnode_proc, timeout=2.0)
                     mihomo_logs = drain_proc_output(self.mihomo_proc, timeout=2.0)
-                    if noders_logs:
-                        for line in noders_logs[-3000:].strip().split("\n"):
-                            self.log(f"  [noders] {line}")
+                    if rsnode_logs:
+                        for line in rsnode_logs[-3000:].strip().split("\n"):
+                            self.log(f"  [rsnode] {line}")
                     if mihomo_logs:
                         for line in mihomo_logs[-3000:].strip().split("\n"):
                             self.log(f"  [mihomo] {line}")
@@ -704,13 +704,13 @@ class MihomoProtocolTester:
     def _dump_logs(self, log_output):
         if not self.workdir:
             return
-        log_path = os.path.join(self.workdir, "noders.log")
+        log_path = os.path.join(self.workdir, "rsnode.log")
         with open(log_path, "w") as f:
             f.write(log_output)
 
     def cleanup(self):
         kill_process(self.mihomo_proc, "mihomo")
-        kill_process(self.noders_proc, "noders")
+        kill_process(self.rsnode_proc, "rsnode")
         kill_process(self.panel_proc, "panel")
         self.tcp_echo.stop()
         self.udp_echo.stop()
@@ -724,20 +724,20 @@ class MihomoProtocolTester:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="NodeRS + Aerion -> mihomo E2E protocol test")
+        description="RsNode + Aerion -> mihomo E2E protocol test")
     parser.add_argument("--protocol", help="Test a single protocol")
     parser.add_argument("--only-protocols", help="Comma-separated protocols")
     parser.add_argument("--aerion-bin", help="Path to aerion binary")
-    parser.add_argument("--rsnode-bin", "--noders-bin", dest="rsnode_bin", help="Path to rsnode binary")
+    parser.add_argument("--rsnode-bin", "--rsnode-bin", dest="rsnode_bin", help="Path to rsnode binary")
     parser.add_argument("--mihomo-bin", help="Path to mihomo binary")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args()
 
     aerion_bin = args.aerion_bin or str(AERION_DIR / "target" / "debug" / f"aerion{BIN_SUFFIX}")
-    noders_bin = args.rsnode_bin or str(ROOT / "target" / "debug" / f"rsnode{BIN_SUFFIX}")
+    rsnode_bin = args.rsnode_bin or str(ROOT / "target" / "debug" / f"rsnode{BIN_SUFFIX}")
     mihomo_bin = args.mihomo_bin or os.path.join(os.environ.get("TEMP", "/tmp"), f"mihomo{BIN_SUFFIX}")
 
-    for name, path in [("aerion", aerion_bin), ("noders", noders_bin), ("mihomo", mihomo_bin)]:
+    for name, path in [("aerion", aerion_bin), ("rsnode", rsnode_bin), ("mihomo", mihomo_bin)]:
         if not os.path.exists(path):
             print(f"ERROR: {name} binary not found: {path}")
             return 1
@@ -750,9 +750,9 @@ def main():
         protocols = PROTOCOLS
 
     print("=" * 70)
-    print("NodeRS + Aerion -> mihomo Protocol Integration Test")
+    print("RsNode + Aerion -> mihomo Protocol Integration Test")
     print(f"  aerion: {aerion_bin}")
-    print(f"  rsnode: {noders_bin}")
+    print(f"  rsnode: {rsnode_bin}")
     print(f"  mihomo: {mihomo_bin}")
     print(f"  protocols: {protocols}")
     print("=" * 70)
@@ -762,7 +762,7 @@ def main():
     for proto in protocols:
         print(f"\n--- {proto} (mihomo) ---")
         tester = MihomoProtocolTester(
-            proto, aerion_bin, noders_bin, mihomo_bin, args.verbose)
+            proto, aerion_bin, rsnode_bin, mihomo_bin, args.verbose)
         ok, msg = tester.run()
         status = "PASS" if ok else "FAIL"
         print(f"  [{proto}] => {status}: {msg}")

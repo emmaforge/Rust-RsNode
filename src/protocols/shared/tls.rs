@@ -186,7 +186,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("noders-tls-test-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rsnode-tls-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

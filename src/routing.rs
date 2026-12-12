@@ -311,7 +311,7 @@ async fn download_geo(spec: &GeoSpec) -> anyhow::Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("noders-geo/1")
+        .user_agent("rsnode-geo/1")
         .build()
         .context("build geo download client")?;
     let mut response = client
@@ -1639,7 +1639,7 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
 // ---------------------------------------------------------------------
 
 /// Internal outbound tag for the custom DNS override direct path.
-const DNS_DIRECT_TAG: &str = "noders-dns-direct";
+const DNS_DIRECT_TAG: &str = "rsnode-dns-direct";
 
 #[derive(Default)]
 struct CustomSections {
@@ -1692,7 +1692,7 @@ pub(crate) async fn load_custom_config(path: &Path) -> anyhow::Result<Option<Val
     Ok(Some(value))
 }
 
-/// Split a custom config document into the sections NodeRS merges.
+/// Split a custom config document into the sections RsNode merges.
 /// Unknown/unsupported sections fail by name (xbnode silently
 /// drops several; failing loud is the fork's documented policy).
 async fn parse_custom_sections(
@@ -2547,7 +2547,7 @@ pub fn default_geo_dir(config_path: &Path) -> PathBuf {
     let stem = config_path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .unwrap_or("noders");
+        .unwrap_or("rsnode");
     parent.join(format!("{stem}.geo"))
 }
 

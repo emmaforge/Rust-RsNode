@@ -147,7 +147,7 @@ fn parse_args(arguments: &[String]) -> anyhow::Result<InitArgs> {
             "--output" | "--config" => args.output = PathBuf::from(take(&mut index)?),
             "--force" => args.force = true,
             "--kernel" => {
-                // xbnode accepts --kernel singbox|xray; NodeRS is a
+                // xbnode accepts --kernel singbox|xray; RsNode is a
                 // single Aerion kernel, so accept and note it.
                 let kernel = take(&mut index)?;
                 ensure!(
@@ -314,7 +314,7 @@ pub(crate) async fn run_config_init(arguments: &[String]) -> anyhow::Result<()> 
             Ok(_) => {}
             Err(_) if !args.force => {
                 bail!(
-                    "{} exists but is not a valid NodeRS config; refusing to overwrite without --force",
+                    "{} exists but is not a valid RsNode config; refusing to overwrite without --force",
                     output.display()
                 );
             }

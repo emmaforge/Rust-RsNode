@@ -2,7 +2,7 @@
 
 [简体中文](../zh/install.md) | [English](../en/install.md)
 
-NodeRS 只在 Linux 上运行。安装脚本会识别 `x86_64` / `aarch64` 以及 `glibc`（2.36+）/ `musl`，并自动选择对应的 Release 包。有 systemd 用 `install.sh`，只有 OpenRC（如 Alpine）用 `install-openrc.sh`。
+RsNode 只在 Linux 上运行。安装脚本会识别 `x86_64` / `aarch64` 以及 `glibc`（2.36+）/ `musl`，并自动选择对应的 Release 包。有 systemd 用 `install.sh`，只有 OpenRC（如 Alpine）用 `install-openrc.sh`。
 
 默认对接 Xboard。对接 PxBoard 时增加 `--panel-type pxboard`，并使用支持 PxBoard 的安装包，详见 [PxBoard 接入](pxboard.md)。
 
@@ -47,8 +47,8 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 | --- | --- |
 | `--version <tag>` | 安装指定的 Release 标签，默认 `latest` |
 | `--prefix <path>` | 二进制安装前缀，默认 `/usr/local` |
-| `--config-dir <path>` | 配置目录，默认 `/etc/noders/anytls` |
-| `--state-dir <path>` | 工作目录，默认 `/var/lib/noders/anytls` |
+| `--config-dir <path>` | 配置目录，默认 `/etc/rsnode/anytls` |
+| `--state-dir <path>` | 工作目录，默认 `/var/lib/rsnode/anytls` |
 | `--panel-type <type>` | 对接类型：`xboard`（默认）或 `pxboard` |
 | `--api <url>` | 所选面板的根地址 |
 | `--key <token>` | 所选面板的机器密钥 |
@@ -61,29 +61,25 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 
 脚本直接从仓库或 raw URL 运行时会自动下载 Release 包；如果已经在解压好的 Release 包内运行，则直接使用本地文件，不再下载。
 
-安装和升级默认从 `emmaforge/Rust-RsNode` 获取发布包，可用环境变量 `NODERS_REPOSITORY` 为本次命令指定其他 `owner/repo`。例如：
+安装和升级默认从 `emmaforge/Rust-RsNode` 获取发布包，可用环境变量 `RSNODE_REPOSITORY` 为本次命令指定其他 `owner/repo`。例如：
 
 ```bash
-NODERS_REPOSITORY=owner/NodeRS bash scripts/install.sh --version v0.1.50 \
+RSNODE_REPOSITORY=owner/Rust-RsNode bash scripts/install.sh --version v0.1.50 \
   --panel-type pxboard --api https://panel.example.com --key 机器密钥 --machine-id 1
-NODERS_REPOSITORY=owner/NodeRS noders update --version v0.1.50
+RSNODE_REPOSITORY=owner/Rust-RsNode rsnode update --version v0.1.50
 ```
 
 覆盖发布源只影响本次命令，不修改对接类型。安装或升级后，管理脚本使用新包中的默认发布源；PxBoard 实例仍要求下载的程序支持 PxBoard。
 
-### 从组织适配版升级
+### 从更名前的安装升级
 
-此前从 `MoeClub-Open/NodeRS` 安装的 `v0.1.49-pxboard.1` 或 `.2`，使用原仓库完成一次升级：
+更名前安装的旧默认目录、服务名、支持目录和服务用户，会在下一次安装或升级时自动迁移：照常执行 `rsnode update` 或安装脚本即可。配置、状态、证书和日志复制到 `/etc/rsnode/anytls`、`/var/lib/rsnode/anytls`、`/var/log/rsnode`、`/run/rsnode`，支持文件移到 `$PREFIX/lib/rsnode`，服务名变为 `rsnode-<实例>`，服务用户变为 `rsnode`（自定义的服务用户会保留）。实例配置里的绝对路径也会改写为新目录。
 
-```bash
-NODERS_REPOSITORY=emmaforge/Rust-RsNode noders update --version v0.1.50
-```
-
-升级保留面板连接配置、证书和流量队列，并将后续更新切回原仓库。之后直接执行 `noders update` 即可。
+旧文件会保留到迁移后的服务健康重启为止，升级失败可回滚到旧服务与旧二进制；旧服务文件与安装元数据的备份留在新状态目录下的 `.pre-rename-backup-*`。使用 `--no-service`、`--no-restart` 或非 root 运行时，旧布局会为仍在运行的进程保留，脚本会明确提示；再次以重启服务方式运行安装/升级即可完成清理。旧服务账号为回滚保留，彻底卸载（purge）时删除。环境变量现为 `RSNODE_*` 拼写，旧拼写仍可作为回退读取。
 
 ## 本地配置文件
 
-每个实例有一份本地 TOML 配置，路径为 `/etc/noders/anytls/machines/<machine_id>-<api_hash>.toml`，由安装脚本生成，内容只有面板连接信息（`config.example.toml`）：
+每个实例有一份本地 TOML 配置，路径为 `/etc/rsnode/anytls/machines/<machine_id>-<api_hash>.toml`，由安装脚本生成，内容只有面板连接信息（`config.example.toml`）：
 
 ```toml
 [panel]
@@ -93,11 +89,11 @@ key = "replace-me"
 machine_id = 1
 ```
 
-`key` 必须是该机器的机器密钥。节点、用户、监听地址、端口和证书全部由面板下发（`api`/`key` 也接受别名 `url`/`token`）。手动改这个文件后需要 `noders restart` 生效。
+`key` 必须是该机器的机器密钥。节点、用户、监听地址、端口和证书全部由面板下发（`api`/`key` 也接受别名 `url`/`token`）。手动改这个文件后需要 `rsnode restart` 生效。
 
 `type` 省略时为 `xboard`。PxBoard 实例配置与服务名增加 `pxboard-` 前缀，接口和运行数据说明见 [PxBoard 接入](pxboard.md)。
 
-守护进程的启动方式是 `noders <配置文件路径>`（省略时使用工作目录下的 `config.toml`）；安装好的服务已带好该参数，一般不需要手动运行。
+守护进程的启动方式是 `rsnode <配置文件路径>`（省略时使用工作目录下的 `config.toml`）；安装好的服务已带好该参数，一般不需要手动运行。
 
 ## 从源码编译
 
@@ -105,24 +101,24 @@ machine_id = 1
 
 ```bash
 git clone https://github.com/emmaforge/Rust-RsNode.git
-cd NodeRS
+cd Rust-RsNode
 cargo build --release
 ```
 
-构建产物在 `target/release/noders`。仓库中的 `scripts/verify-pure-rust.sh` 用于校验依赖的纯 Rust 情况，打包脚本 `scripts/package-release-bundle.sh` 用于组装 Release 包结构。
+构建产物在 `target/release/rsnode`。仓库中的 `scripts/verify-pure-rust.sh` 用于校验依赖的纯 Rust 情况，打包脚本 `scripts/package-release-bundle.sh` 用于组装 Release 包结构。
 
 ## 升级
 
 管理命令升级到最新 Release：
 
 ```bash
-noders update
+rsnode update
 # 指定版本 / 升级后不重启
-noders update --version v0.1.50
-noders update --no-restart
+rsnode update --version v0.1.50
+rsnode update --no-restart
 ```
 
-或使用脚本（会保留机器配置、证书、ACME 账号和状态；旧的 `noders-anytls`、`noders-<machine_id>` 命名会先迁移到当前实例名再换二进制）：
+或使用脚本（会保留机器配置、证书、ACME 账号和状态；旧的 `rsnode-anytls`、`rsnode-<machine_id>` 命名会先迁移到当前实例名再换二进制）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/upgrade.sh | bash -s --
@@ -146,7 +142,7 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
   --machine https://api.example.com 机器密钥 1
 ```
 
-清空本机 NodeRS：
+清空本机 RsNode：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \

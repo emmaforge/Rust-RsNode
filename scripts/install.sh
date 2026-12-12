@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPOSITORY="${NODERS_REPOSITORY:-emmaforge/Rust-RsNode}"
+# Pre-rename name, kept only to migrate/uninstall old installs
+# and to fetch legacy release assets; everything canonical is
+# rsnode / RSNODE_*.
+OLD_NAME="noders"
+OLD_ENV_PREFIX="$(printf '%s' "$OLD_NAME" | tr '[:lower:]' '[:upper:]')"
+_legacy_repository_var="${OLD_ENV_PREFIX}_REPOSITORY"
+REPOSITORY="${RSNODE_REPOSITORY:-${!_legacy_repository_var:-emmaforge/Rust-RsNode}}"
+unset _legacy_repository_var
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 COMMON_LIB_PATH="$SCRIPT_DIR/lib/install-common.sh"
 PREFIX="/usr/local"
-CONFIG_DIR="/etc/noders/anytls"
-STATE_DIR="/var/lib/noders/anytls"
-SERVICE_NAME="noders"
+CONFIG_DIR="/etc/rsnode/anytls"
+STATE_DIR="/var/lib/rsnode/anytls"
+SERVICE_NAME="rsnode"
 LEGACY_SERVICE_NAME="${SERVICE_NAME}-anytls"
-SERVICE_USER="noders"
+SERVICE_USER="rsnode"
 VERSION="latest"
 NO_SERVICE=0
 UNINSTALL=0
@@ -68,8 +75,8 @@ Uninstall mode:
 Options:
   --version <tag>             Release tag to install, default: latest
   --prefix <path>             Binary installation prefix, default: /usr/local
-  --config-dir <path>         Config directory, default: /etc/noders/anytls
-  --state-dir <path>          Working directory, default: /var/lib/noders/anytls
+  --config-dir <path>         Config directory, default: /etc/rsnode/anytls
+  --state-dir <path>          Working directory, default: /var/lib/rsnode/anytls
   --panel-type <type>         Panel type: xboard (default) or pxboard
   --api <url>                 Panel API address
   --key <token>               Panel machine key
@@ -82,8 +89,8 @@ Options:
   --health-port <port>        Local /healthz port written to instance configs (default: 65530, next free port for extra instances; 0 disables)
   --skip-panel-check          Do not validate panel reachability/machine key before installing (offline installs)
   --allow-insecure-panel      Allow http:// panel addresses (local testing only)
-  --log-dir <path>            Log directory (OpenRC), default: /var/log/noders
-  --run-dir <path>            Run/pid directory (OpenRC), default: /run/noders
+  --log-dir <path>            Log directory (OpenRC), default: /var/log/rsnode
+  --run-dir <path>            Run/pid directory (OpenRC), default: /run/rsnode
   --openrc-dir <path>         OpenRC service directory, default: /etc/init.d
   --uninstall                 Remove installed service(s), binary, and related files
   --all                       Used with --uninstall to remove all instances
@@ -93,7 +100,7 @@ Options:
   -h, --help                  Show this help message
 
 Environment:
-  NODERS_REPOSITORY           Release repository, default: emmaforge/Rust-RsNode
+  RSNODE_REPOSITORY           Release repository, default: emmaforge/Rust-RsNode
 
 Examples:
   bash install.sh --api https://api.example.com --key token --machine-id 1
@@ -204,9 +211,9 @@ detect_asset_suffix() {
 }
 
 release_layout_present() {
-  [[ -f "$SCRIPT_DIR/rsnode" || -f "$SCRIPT_DIR/noders" ]] &&
+  [[ -f "$SCRIPT_DIR/rsnode" || -f "$SCRIPT_DIR/${OLD_NAME}" ]] &&
   [[ -f "$SCRIPT_DIR/config.example.toml" ]] &&
-  [[ -f "$SCRIPT_DIR/packaging/systemd/noders.service" ]] &&
+  [[ -f "$SCRIPT_DIR/packaging/systemd/rsnode.service" || -f "$SCRIPT_DIR/packaging/systemd/${OLD_NAME}.service" ]] &&
   [[ -f "$COMMON_LIB_PATH" ]]
 }
 
@@ -256,13 +263,13 @@ bootstrap_release() {
   tag="$(resolve_release_tag)"
   asset_suffix="$(detect_asset_suffix)"
   TMP_ROOT="$(mktemp -d)"
-  # Current asset name is rsnode-<tag>-<suffix>; releases from before
-  # the rename (and the legacy alias asset) use noders-<tag>-<suffix>.
+  # Current asset name is rsnode-<tag>-<suffix>; releases from
+  # before the rename use the pre-rename asset name.
   package_name="rsnode-${tag}-${asset_suffix}"
   archive_path="$TMP_ROOT/${package_name}.tar.gz"
   echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag}"
   if ! curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz"; then
-    package_name="noders-${tag}-${asset_suffix}"
+    package_name="${OLD_NAME}-${tag}-${asset_suffix}"
     archive_path="$TMP_ROOT/${package_name}.tar.gz"
     echo "Downloading ${package_name}.tar.gz from GitHub Release ${tag} (legacy asset name)"
     curl -fL -o "$archive_path" "https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz" || {
@@ -344,7 +351,7 @@ render_service_file() {
   staging_dir="$1"
   target="$2"
   config_path="$3"
-  render_systemd_service_file "$target" "$config_path" "$staging_dir/packaging/systemd/noders.service"
+  render_systemd_service_file "$target" "$config_path" "$(systemd_template_path "$staging_dir")"
 }
 
 install_service() {
@@ -359,23 +366,30 @@ install_service() {
     echo "systemd not detected; service installation skipped."
     return 0
   fi
-  if ! id "$SERVICE_USER" >/dev/null 2>&1; then
-    useradd --system --home "$STATE_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null || \
-      useradd --system --home "$STATE_DIR" --shell /sbin/nologin "$SERVICE_USER"
+  ensure_service_account "$SERVICE_USER" "${SERVICE_GROUP:-$SERVICE_USER}"
+  if id "$SERVICE_USER" >/dev/null 2>&1; then
+    chown -R "$SERVICE_USER":"${SERVICE_GROUP:-$SERVICE_USER}" "$STATE_DIR" "$CONFIG_DIR"
   fi
-  chown -R "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR" "$CONFIG_DIR"
 
   for spec in "${XBOARD_SPECS[@]}"; do
     IFS='|' read -r panel_api _ machine_id spec_panel_type spec_mode _ <<<"$spec"
     instance_id="$(binding_instance_id "$panel_api" "$machine_id" "${spec_panel_type:-xboard}" "${spec_mode:-machine}")"
     config_path="$(node_config_path "$instance_id")"
     service_unit="${SERVICE_NAME}-${instance_id}"
+    MIGRATION_SKIP_INSTANCES+=("$instance_id")
     if [[ "${spec_panel_type:-xboard}" == "xboard" && "${spec_mode:-machine}" == "machine" ]]; then
-      stop_disable_unit "${SERVICE_NAME}-${machine_id}"
-      if [[ "$LEGACY_SERVICE_NAME" != "$SERVICE_NAME" ]]; then
-        stop_disable_unit "${LEGACY_SERVICE_NAME}-${machine_id}"
-        stop_disable_unit "${LEGACY_SERVICE_NAME}-${instance_id}"
-      fi
+      # Stop superseded unit names for this instance; their files
+      # stay until finalize so a failed install can roll back.
+      stop_unit_quietly systemd "${SERVICE_NAME}-${machine_id}"
+      stop_unit_quietly systemd "${LEGACY_SERVICE_NAME}-${machine_id}"
+      stop_unit_quietly systemd "${LEGACY_SERVICE_NAME}-${instance_id}"
+      stop_unit_quietly systemd "${OLD_SERVICE_NAME}-${machine_id}"
+      stop_unit_quietly systemd "${OLD_SERVICE_NAME}-${instance_id}"
+      stop_unit_quietly systemd "${OLD_LEGACY_SERVICE_NAME}-${machine_id}"
+      stop_unit_quietly systemd "${OLD_LEGACY_SERVICE_NAME}-${instance_id}"
+    else
+      stop_unit_quietly systemd "${OLD_SERVICE_NAME}-${instance_id}"
+      stop_unit_quietly systemd "${OLD_LEGACY_SERVICE_NAME}-${instance_id}"
     fi
     unit_path="/etc/systemd/system/${service_unit}.service"
     render_service_file "$staging_dir" "$unit_path" "$config_path"
@@ -403,6 +417,7 @@ rollback_failed_install() {
     [[ -n "$service_unit" ]] || continue
     stop_disable_unit "$service_unit"
   done
+  rollback_legacy_migration
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
@@ -426,15 +441,23 @@ remove_single_node() {
   config_path="$(node_config_path "$instance_id")"
 
   stop_disable_unit "${SERVICE_NAME}-${instance_id}"
+  stop_disable_unit "${LEGACY_SERVICE_NAME}-${instance_id}"
+  stop_disable_unit "${OLD_SERVICE_NAME}-${instance_id}"
+  stop_disable_unit "${OLD_LEGACY_SERVICE_NAME}-${instance_id}"
   if [[ -n "$machine_id" && "$instance_id" != pxboard-* && "$instance_id" != node-* ]]; then
     stop_disable_unit "${SERVICE_NAME}-${machine_id}"
-    if [[ "$LEGACY_SERVICE_NAME" != "$SERVICE_NAME" ]]; then
-      stop_disable_unit "${LEGACY_SERVICE_NAME}-${machine_id}"
-      stop_disable_unit "${LEGACY_SERVICE_NAME}-${instance_id}"
-    fi
+    stop_disable_unit "${LEGACY_SERVICE_NAME}-${machine_id}"
+    stop_disable_unit "${OLD_SERVICE_NAME}-${machine_id}"
+    stop_disable_unit "${OLD_LEGACY_SERVICE_NAME}-${machine_id}"
     rm -f "$(legacy_node_config_path "$machine_id")"
+    if [[ -n "${MIGRATION_OLD_CONFIG_DIR:-}" ]]; then
+      rm -f "${MIGRATION_OLD_CONFIG_DIR%/}/machines/${machine_id}.toml"
+    fi
   fi
   rm -f "$config_path"
+  if [[ -n "${MIGRATION_OLD_CONFIG_DIR:-}" ]]; then
+    rm -f "${MIGRATION_OLD_CONFIG_DIR%/}/machines/${instance_id}.toml"
+  fi
 }
 
 remove_machine_instances() {
@@ -448,7 +471,11 @@ remove_machine_instances() {
       /etc/systemd/system/${SERVICE_NAME}-${machine_id}.service \
       /etc/systemd/system/${SERVICE_NAME}-${machine_id}-*.service \
       /etc/systemd/system/${LEGACY_SERVICE_NAME}-${machine_id}.service \
-      /etc/systemd/system/${LEGACY_SERVICE_NAME}-${machine_id}-*.service; do
+      /etc/systemd/system/${LEGACY_SERVICE_NAME}-${machine_id}-*.service \
+      /etc/systemd/system/${OLD_SERVICE_NAME}-${machine_id}.service \
+      /etc/systemd/system/${OLD_SERVICE_NAME}-${machine_id}-*.service \
+      /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}-${machine_id}.service \
+      /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}-${machine_id}-*.service; do
       [[ -e "$unit_path" ]] || continue
       unit_name="$(basename "$unit_path" .service)"
       stop_disable_unit "$unit_name"
@@ -458,10 +485,14 @@ remove_machine_instances() {
 
   rm -f "$(legacy_node_config_path "$machine_id")"
   shopt -s nullglob
-  for config_path in "${CONFIG_DIR%/}/machines/${machine_id}-"*.toml; do
+  for config_path in "${CONFIG_DIR%/}/machines/${machine_id}-"*.toml \
+      "${MIGRATION_OLD_CONFIG_DIR:-/nonexistent}/machines/${machine_id}-"*.toml; do
     rm -f "$config_path"
   done
   shopt -u nullglob
+  if [[ -n "${MIGRATION_OLD_CONFIG_DIR:-}" ]]; then
+    rm -f "${MIGRATION_OLD_CONFIG_DIR%/}/machines/${machine_id}.toml"
+  fi
 }
 
 # Node-mode instances live under node-<node_id>-<hash>; the same
@@ -477,7 +508,11 @@ remove_all_nodes() {
       /etc/systemd/system/${SERVICE_NAME}.service \
       /etc/systemd/system/${SERVICE_NAME}-*.service \
       /etc/systemd/system/${LEGACY_SERVICE_NAME}.service \
-      /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service; do
+      /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service \
+      /etc/systemd/system/${OLD_SERVICE_NAME}.service \
+      /etc/systemd/system/${OLD_SERVICE_NAME}-*.service \
+      /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}.service \
+      /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}-*.service; do
       [[ -e "$unit_path" ]] || continue
       unit_name="$(basename "$unit_path" .service)"
       systemctl disable --now "$unit_name" >/dev/null 2>&1 || true
@@ -486,19 +521,36 @@ remove_all_nodes() {
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
 
-  rm -f "$(runtime_binary_path)" "$(legacy_runtime_binary_path)" "$PREFIX/bin/${SERVICE_NAME}-anytls"
+  rm -f "$(runtime_binary_path)" "$(legacy_runtime_binary_path)" \
+    "$PREFIX/bin/${SERVICE_NAME}-anytls" "$PREFIX/bin/${OLD_LEGACY_SERVICE_NAME}"
   remove_management_support
   if [[ "${PURGE:-0}" -eq 1 ]]; then
-    rm -rf "$CONFIG_DIR" "$STATE_DIR"
-    if id "$SERVICE_USER" >/dev/null 2>&1; then
-      userdel "$SERVICE_USER" >/dev/null 2>&1 || true
+    remove_dir_and_empty_parent "$CONFIG_DIR"
+    remove_dir_and_empty_parent "$STATE_DIR"
+    remove_dir_and_empty_parent "${MIGRATION_OLD_CONFIG_DIR:-}"
+    remove_dir_and_empty_parent "${MIGRATION_OLD_STATE_DIR:-}"
+    remove_dir_and_empty_parent "${MIGRATION_OLD_LOG_DIR:-}"
+    remove_dir_and_empty_parent "${MIGRATION_OLD_RUN_DIR:-}"
+    local purge_user
+    for purge_user in "$SERVICE_USER" "$OLD_SERVICE_USER"; do
+      if id "$purge_user" >/dev/null 2>&1; then
+        userdel "$purge_user" >/dev/null 2>&1 || true
+      fi
+    done
+    if command -v groupdel >/dev/null 2>&1; then
+      groupdel rsnode >/dev/null 2>&1 || true
+      groupdel "$OLD_SERVICE_USER" >/dev/null 2>&1 || true
     fi
   else
-    # Preserve-config uninstall (xbnode semantics): units, binary,
-    # manager and rsnode link are gone, but configs (with keys),
-    # state and the service account stay so a reinstall reuses them.
+    # Preserve-config uninstall (xbnode semantics): units, binary
+    # and manager are gone, but configs (with keys), state and
+    # the service accounts stay so a reinstall reuses them. A
+    # not-yet-migrated pre-rename config tree is preserved too
+    # and migrates on the next install.
     if [[ -d "$CONFIG_DIR" ]]; then
       echo "Config preserved under $CONFIG_DIR (state under $STATE_DIR); reinstall to reuse it, or re-run with --purge to delete it."
+    elif [[ -n "${MIGRATION_OLD_CONFIG_DIR:-}" && -d "$MIGRATION_OLD_CONFIG_DIR" ]]; then
+      echo "Config preserved under $MIGRATION_OLD_CONFIG_DIR (state under ${MIGRATION_OLD_STATE_DIR:-}); reinstall to reuse and migrate it, or re-run with --purge to delete it."
     else
       echo "No existing config found under $CONFIG_DIR; nothing was preserved."
     fi
@@ -508,6 +560,7 @@ remove_all_nodes() {
 uninstall() {
   local spec panel_api machine_id instance_id skip_machine_id spec_machine_id spec_panel_type spec_mode node_id
   require_linux
+  prepare_legacy_uninstall_paths
 
   if [[ "$REMOVE_ALL" -eq 1 || (${#TARGET_MACHINE_IDS[@]} -eq 0 && ${#TARGET_NODE_IDS[@]} -eq 0 && ${#TARGET_INSTANCE_IDS[@]} -eq 0 && ${#XBOARD_SPECS[@]} -eq 0) ]]; then
     if [[ "${ASSUME_YES:-0}" -ne 1 ]]; then
@@ -593,9 +646,6 @@ Installed RsNode
   Manager: ${MANAGER_SCRIPT_PATH:-$PREFIX/bin/rsnode}
   State:  $STATE_DIR
 EOF
-  if noders_link_is_managed; then
-    echo "  Legacy alias: $PREFIX/bin/noders"
-  fi
 
   for config_path in "${GENERATED_CONFIGS[@]}"; do
     echo "  Config: $config_path"
@@ -617,6 +667,10 @@ install_from_bundle() {
   staging_dir="$1"
   staging_binary="$(staging_binary_path "$staging_dir")"
 
+  # Migrate any pre-rename layout (dirs, units, service user,
+  # support tree) to rsnode names first; old files stay in place
+  # until the migrated services are proven healthy below.
+  migrate_legacy_layout_dirs
   validate_bundle_panels "$staging_dir"
   if [[ "${INSTALL_ONLY:-0}" -ne 1 ]]; then
     validate_panel_bindings "$staging_dir"
@@ -629,15 +683,31 @@ install_from_bundle() {
   else
     install -m 0755 "$staging_binary" "$(runtime_binary_path)"
   fi
-  rm -f "$PREFIX/bin/${SERVICE_NAME}-anytls"
   if [[ "${INSTALL_ONLY:-0}" -eq 1 ]]; then
-    # xbnode pattern: no binding yet, so no instance config and no
-    # service to start. Existing configs are left untouched; the
-    # user binds from the rsnode menu, which starts the service.
-    # Existing instances keep running; point their units at the
-    # (possibly renamed) binary before dropping the old name.
-    refresh_existing_systemd_units "$staging_dir/packaging/systemd/noders.service"
+    # xbnode pattern: no binding yet, so no instance config and
+    # no new service to start. Existing instances are migrated
+    # to rsnode units/paths and restarted when they were running
+    # (unless --no-service, which defers cleanup of the old
+    # layout until a later install/upgrade).
+    refresh_existing_systemd_units "$(systemd_template_path "$staging_dir")"
     refresh_existing_openrc_units
+    if [[ "$NO_SERVICE" -eq 0 && "$(id -u)" -eq 0 ]]; then
+      if ! restart_migrated_units 0 || ! migrated_units_health_ok; then
+        rollback_legacy_migration
+        echo "Install failed: migrated services did not come up healthy; pre-rename layout restored." >&2
+        exit 1
+      fi
+      finalize_legacy_migration
+    else
+      local i any_active=0
+      for i in "${!MIGRATION_UNIT_WAS_ACTIVE[@]}"; do
+        if [[ "${MIGRATION_UNIT_WAS_ACTIVE[$i]}" -eq 1 ]]; then any_active=1; fi
+      done
+      if [[ "$any_active" -eq 1 ]]; then
+        MIGRATION_DIRS_DEFERRED=1
+      fi
+      finalize_legacy_migration
+    fi
     remove_legacy_runtime_binary
     print_summary
     print_bind_later_guidance
@@ -645,14 +715,30 @@ install_from_bundle() {
   fi
   write_xboard_configs "$staging_dir"
   install_service "$staging_dir"
-  if [[ "$SERVICES_STARTED" -eq 1 ]] && ! wait_for_generated_health; then
-    rollback_failed_install
-    exit 1
-  fi
-  # Migrate other existing instances' units to the current binary
-  # path, then drop the pre-rename binary.
-  refresh_existing_systemd_units "$staging_dir/packaging/systemd/noders.service"
+  refresh_existing_systemd_units "$(systemd_template_path "$staging_dir")"
   refresh_existing_openrc_units
+  if [[ "$SERVICES_STARTED" -eq 1 ]]; then
+    if ! restart_migrated_units 0; then
+      rollback_failed_install
+      exit 1
+    fi
+    if ! wait_for_generated_health || ! migrated_units_health_ok; then
+      rollback_failed_install
+      exit 1
+    fi
+    finalize_legacy_migration
+  else
+    # No service was started here (--no-service, non-root, or no
+    # systemd): keep the old layout for any running processes.
+    local i any_active=0
+    for i in "${!MIGRATION_UNIT_WAS_ACTIVE[@]}"; do
+      if [[ "${MIGRATION_UNIT_WAS_ACTIVE[$i]}" -eq 1 ]]; then any_active=1; fi
+    done
+    if [[ "$any_active" -eq 1 || "$NO_SERVICE" -eq 1 ]]; then
+      MIGRATION_DIRS_DEFERRED=1
+    fi
+    finalize_legacy_migration
+  fi
   remove_legacy_runtime_binary
   print_summary
 }

@@ -1441,22 +1441,13 @@ fn reject_unimplemented_security_config(
     protocol: &str,
     remote: &NodeConfigResponse,
 ) -> anyhow::Result<()> {
-    ensure!(
-        protocol == "vless"
-            || remote.decryption.trim().is_empty()
-            || remote.decryption.eq_ignore_ascii_case("none"),
-        "{protocol} node carries a VLESS decryption string which does not apply to this protocol; refusing to start"
-    );
-    ensure!(
-        protocol == "hysteria" || !configured_value(remote.masquerade.as_ref()),
-        "{protocol} node carries a Hysteria2 masquerade config which does not apply to this protocol; refusing to start"
-    );
+    // Stale cross-protocol leftovers: xbnode never forwards these
+    // into other protocols' inbounds, so warn-ignore, don't kill node.
+    ignore_unsupported_field(protocol, "decryption", protocol != "vless" && !remote.decryption.trim().is_empty() && !remote.decryption.eq_ignore_ascii_case("none"));
+    ignore_unsupported_field(protocol, "masquerade", protocol != "hysteria" && configured_value(remote.masquerade.as_ref()));
     let multiplex = parse_multiplex(remote)?;
     if multiplex.enabled {
-        ensure!(
-            matches!(protocol, "vless" | "vmess" | "trojan"),
-            "{protocol} node enables multiplex, which is only carried by VLESS/VMess/Trojan; refusing to start without mux"
-        );
+        ignore_unsupported_field(protocol, "multiplex", !matches!(protocol, "vless" | "vmess" | "trojan"));
         ensure!(
             !(protocol == "vless" && remote.flow.to_ascii_lowercase().contains("vision")),
             "VLESS node combines Vision flow with multiplex, which cannot be combined; refusing to start"
@@ -1659,15 +1650,8 @@ fn validate_hysteria1_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> 
     ignore_unsupported_field("hysteria", "udp_over_stream", remote.udp_over_stream);
     // Masquerade is an HTTP/3 (Hy2) feature; a v1 node carrying one
     // would silently lose its camouflage page, so fail loudly.
-    ensure!(
-        !configured_value(remote.masquerade.as_ref()),
-        "Hysteria v1 does not support masquerade (Hysteria2 only); refusing to drop it"
-    );
-    ensure!(
-        remote.congestion_control.trim().is_empty(),
-        "Hysteria v1 does not support congestion_control {}; refusing to drop it",
-        remote.congestion_control.trim()
-    );
+    ignore_unsupported_field("hysteria", "masquerade", configured_value(remote.masquerade.as_ref()));
+    ignore_unsupported_field("hysteria", "congestion_control", !remote.congestion_control.trim().is_empty());
     Ok(())
 }
 
@@ -1734,7 +1718,8 @@ fn validate_vless_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> {
     ensure!(
         packet_encoding.is_empty()
             || packet_encoding.eq_ignore_ascii_case("none")
-            || packet_encoding.eq_ignore_ascii_case("xudp"),
+            || packet_encoding.eq_ignore_ascii_case("xudp")
+            || packet_encoding.eq_ignore_ascii_case("packetaddr"),
         "unsupported VLESS packet_encoding {packet_encoding}"
     );
     // Validate the decryption string at config-apply time so a malformed

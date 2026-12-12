@@ -1,11 +1,11 @@
 //! xbnode-shaped YAML config (`config.yml`) loader.
 //!
-//! NodeRS instances natively use TOML, but xbnode operators carry a
+//! RsNode instances natively use TOML, but xbnode operators carry a
 //! `config.yml` with `panel.url/token/node_id`, an optional
 //! `machine:` section, `standalone:`, `kernel.custom_config` and
 //! friends. This loader maps that shape onto [`AppConfig`] so the
-//! same file drives NodeRS: node mode, machine mode and standalone
-//! local mode all work from YAML. Anything NodeRS cannot honor
+//! same file drives RsNode: node mode, machine mode and standalone
+//! local mode all work from YAML. Anything RsNode cannot honor
 //! (multi-instance `instances:`/`nodes:`, Go runtime tuning, WS
 //! tuning away from the built-in defaults) fails loudly by name
 //! instead of being silently ignored.
@@ -96,7 +96,7 @@ fn reject_unknown(object: &Map<String, Value>, known: &[&str], what: &str) -> an
     for key in object.keys() {
         ensure!(
             known.contains(&key.as_str()),
-            "{what} field {key:?} is not supported in NodeRS YAML config"
+            "{what} field {key:?} is not supported in RsNode YAML config"
         );
     }
     Ok(())
@@ -148,7 +148,7 @@ pub(crate) fn parse_yaml_config(raw: &str) -> anyhow::Result<AppConfig> {
     )?;
     if root.contains_key("instances") || root.contains_key("nodes") {
         bail!(
-            "YAML instances:/nodes: multi-binding configs are not supported in one NodeRS \
+            "YAML instances:/nodes: multi-binding configs are not supported in one RsNode \
              process; bind each machine/node as its own instance (rsnode bind add-machine / \
              add-node) or split the file"
         );
@@ -156,7 +156,7 @@ pub(crate) fn parse_yaml_config(raw: &str) -> anyhow::Result<AppConfig> {
     if let Some(runtime) = root.get("runtime") {
         let runtime = as_object(runtime, "runtime")?;
         if runtime.values().any(|v| !v.is_null()) {
-            bail!("runtime.gomemlimit/gogc are Go runtime tuning and have no NodeRS equivalent");
+            bail!("runtime.gomemlimit/gogc are Go runtime tuning and have no RsNode equivalent");
         }
     }
     if let Some(ws) = root.get("ws") {
@@ -185,7 +185,7 @@ pub(crate) fn parse_yaml_config(raw: &str) -> anyhow::Result<AppConfig> {
                 && value != default
             {
                 bail!(
-                    "ws.{key}={value} is not supported; NodeRS uses the xbnode default {default}"
+                    "ws.{key}={value} is not supported; RsNode uses the xbnode default {default}"
                 );
             }
         }
@@ -238,7 +238,7 @@ pub(crate) fn parse_yaml_config(raw: &str) -> anyhow::Result<AppConfig> {
                     kind.to_ascii_lowercase().as_str(),
                     "singbox" | "xray" | "aerion"
                 ),
-                "kernel.type {kind:?} is not supported (NodeRS is a single Aerion kernel)"
+                "kernel.type {kind:?} is not supported (RsNode is a single Aerion kernel)"
             );
         }
         if let Some(custom) = string_field(kernel, &["custom_config"]) {
@@ -303,7 +303,7 @@ pub(crate) fn parse_yaml_config(raw: &str) -> anyhow::Result<AppConfig> {
                 && value != default
             {
                 bail!(
-                    "node.{key}={value} is not supported; NodeRS uses the xbnode default {default}"
+                    "node.{key}={value} is not supported; RsNode uses the xbnode default {default}"
                 );
             }
         }

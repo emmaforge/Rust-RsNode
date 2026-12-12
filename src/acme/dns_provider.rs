@@ -551,7 +551,7 @@ fn alidns_signature(secret: &str, string_to_sign: &str) -> anyhow::Result<String
 
 fn next_alidns_nonce() -> String {
     format!(
-        "noders-{}-{}",
+        "rsnode-{}-{}",
         unix_now(),
         NEXT_ALIDNS_NONCE.fetch_add(1, Ordering::Relaxed)
     )

@@ -1,4 +1,4 @@
-# NodeRS
+# RsNode
 
 Sudoku nodes are supported through Aerion. Xboard sends a `sudoku` settings
 object; user UUIDs are independent PSKs. Limits, traffic accounting and user
@@ -8,7 +8,7 @@ modes are explicitly rejected.
 
 English | [简体中文](README.md)
 
-NodeRS is a Linux node agent for Xboard and PxBoard. Nodes, users, listen ports, and certificates are provisioned from the panel. The local configuration contains the panel type, API address, machine key, and `machine_id`. Protocols are served by [Aerion](https://github.com/MoeclubM/Aerion), the same implementation behind [XBClient](https://github.com/MoeclubM/XBClient).
+RsNode is a Linux node agent for Xboard and PxBoard. Nodes, users, listen ports, and certificates are provisioned from the panel. The local configuration contains the panel type, API address, machine key, and `machine_id`. Protocols are served by [Aerion](https://github.com/MoeclubM/Aerion), the same implementation behind [XBClient](https://github.com/MoeclubM/XBClient).
 
 [![Release](https://img.shields.io/github/v/release/emmaforge/Rust-RsNode?style=flat-square)](https://github.com/emmaforge/Rust-RsNode/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/emmaforge/Rust-RsNode/ci.yml?style=flat-square&label=CI)](https://github.com/emmaforge/Rust-RsNode/actions/workflows/ci.yml)
@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 
 On Alpine or other non-systemd distros, use [install-openrc.sh](scripts/install-openrc.sh) instead. For multiple panels on one server, pinning a version, and custom paths, see the [install docs](docs/en/install.md).
 
-For PxBoard, obtain the machine number and key from its Machines page, then install a PxBoard-capable NodeRS bundle:
+For PxBoard, obtain the machine number and key from its Machines page, then install a PxBoard-capable RsNode bundle:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
@@ -69,17 +69,17 @@ See [PxBoard integration](docs/en/pxboard.md) for the API contract, bundle requi
 After the install, watch the logs — once your nodes are listening, you're done:
 
 ```bash
-noders log -f
+rsnode log -f
 ```
 
-Running `noders` with no arguments opens an interactive menu. From here on, nodes, ports, and certificates are managed in the panel; NodeRS picks up the changes on its own.
+Running `rsnode` with no arguments opens an interactive menu. From here on, nodes, ports, and certificates are managed in the panel; RsNode picks up the changes on its own.
 
 ## Handy Commands
 
 ```bash
-noders restart 1            # restart only machine_id = 1; no argument means every instance
-noders update               # upgrade to the latest release
-noders uninstall --all      # uninstall
+rsnode restart 1            # restart only machine_id = 1; no argument means every instance
+rsnode update               # upgrade to the latest release
+rsnode uninstall --all      # uninstall
 ```
 
 The full command list and selector syntax live in the [management CLI docs](docs/en/management.md).
@@ -91,7 +91,7 @@ The full command list and selector syntax live in the [management CLI docs](docs
 | [Getting-started tutorial](docs/en/tutorial.md) | The full path from panel to a working node |
 | [Install & upgrade](docs/en/install.md) | Installer options, building from source |
 | [PxBoard integration](docs/en/pxboard.md) | Native machine API, configuration, traffic retries |
-| [Management CLI](docs/en/management.md) | `noders` subcommands and selectors |
+| [Management CLI](docs/en/management.md) | `rsnode` subcommands and selectors |
 | [Certificates](docs/en/certificates.md) | `cert_config` modes and DNS-01 |
 | [FAQ](docs/en/faq.md) | Nodes offline, startup failures, and other troubleshooting |
 
@@ -103,4 +103,4 @@ The full command list and selector syntax live in the [management CLI docs](docs
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+RsNode is a fork of [MoeclubM/NodeRS](https://github.com/MoeclubM/NodeRS); both the upstream project and this repository are MIT-licensed. See [LICENSE](LICENSE).

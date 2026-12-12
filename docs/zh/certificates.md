@@ -2,7 +2,7 @@
 
 [简体中文](../zh/certificates.md) | [English](../en/certificates.md)
 
-NodeRS 不在本地 toml 里写证书，全部证书行为由面板节点配置中的 `cert_config` 决定：节点增减、换域名、换证书，都只需要在面板改配置，NodeRS 会自动拉取。
+RsNode 不在本地 toml 里写证书，全部证书行为由面板节点配置中的 `cert_config` 决定：节点增减、换域名、换证书，都只需要在面板改配置，RsNode 会自动拉取。
 
 ## cert_mode 一览
 
@@ -21,7 +21,7 @@ NodeRS 不在本地 toml 里写证书，全部证书行为由面板节点配置�
 - 节点域名的 A/AAAA 记录指向节点机；
 - 节点机的 **80 端口**可从公网访问（ACME 验证走 HTTP）。
 
-签发的证书和 ACME 账号密钥保存在服务工作目录的 `acme/<域名>/` 下。安装后的服务工作目录是 `/var/lib/noders/anytls`，即 `/var/lib/noders/anytls/acme/<域名>/`。升级、重启都会复用已有账号，不会重复注册。
+签发的证书和 ACME 账号密钥保存在服务工作目录的 `acme/<域名>/` 下。安装后的服务工作目录是 `/var/lib/rsnode/anytls`，即 `/var/lib/rsnode/anytls/acme/<域名>/`。升级、重启都会复用已有账号，不会重复注册。
 
 ACME 目录地址默认为 Let's Encrypt 生产环境（`https://acme-v02.api.letsencrypt.org/directory`），面板也可以通过 `directory_url`（别名 `directory`、`acme_directory_url`）指定其他 ACME 服务，注册账号使用的邮箱由面板的 `email` 字段下发。
 
@@ -45,11 +45,11 @@ ACME 目录地址默认为 Let's Encrypt 生产环境（`https://acme-v02.api.le
 
 ## 自签证书
 
-`cert_mode` 配为 `none` / `self_signed`（或留空）时，NodeRS 在本机生成自签证书。适合内网测试或客户端允许跳过证书校验的场景；生产环境建议使用 ACME 或面板下发证书。
+`cert_mode` 配为 `none` / `self_signed`（或留空）时，RsNode 在本机生成自签证书。适合内网测试或客户端允许跳过证书校验的场景；生产环境建议使用 ACME 或面板下发证书。
 
 ## 文件 / 内联证书
 
-- `file` / `path`：面板下发证书与私钥在**节点机上的路径**，NodeRS 直接读取。
+- `file` / `path`：面板下发证书与私钥在**节点机上的路径**，RsNode 直接读取。
 - `inline` / `pem` / `content`：面板直接下发 PEM 内容，节点机上不落盘明文私钥文件。
 
 ## 常见问题

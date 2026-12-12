@@ -208,7 +208,7 @@ pub(crate) fn default_cert_dir(config_path: &Path) -> PathBuf {
     let stem = config_path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .unwrap_or("noders");
+        .unwrap_or("rsnode");
     parent.join(format!("{stem}.certs"))
 }
 
@@ -255,7 +255,7 @@ async fn issue_certificate(
     key_path: &Path,
 ) -> anyhow::Result<()> {
     let client = Client::builder()
-        .user_agent(format!("NodeRS/{} ACME", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("RsNode/{} ACME", env!("CARGO_PKG_VERSION")))
         // Bound every ACME/DNS-provider request: a hung provider API
         // must fail issuance (keeping the old cert), not stall it.
         .connect_timeout(Duration::from_secs(10))

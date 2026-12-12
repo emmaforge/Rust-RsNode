@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simulated Xboard Panel for testing NodeRS protocol implementations."""
+"""Simulated Xboard Panel for testing RsNode protocol implementations."""
 
 import argparse
 import base64

@@ -264,11 +264,11 @@ fn cert_config_accepts_acme_aliases_and_defaults() {
         "routes": [],
         "cert_config": {
             "cert_mode": "acme",
-            "cert_path": "/var/lib/noders/anytls/node.example.com/fullchain.pem",
-            "key_path": "/var/lib/noders/anytls/node.example.com/privkey.pem",
+            "cert_path": "/var/lib/rsnode/anytls/node.example.com/fullchain.pem",
+            "key_path": "/var/lib/rsnode/anytls/node.example.com/privkey.pem",
             "directory": "https://acme-staging-v02.api.letsencrypt.org/directory",
             "http01_listen": "127.0.0.1:8080",
-            "acme_account_key_path": "/var/lib/noders/anytls/node.example.com/account.pem"
+            "acme_account_key_path": "/var/lib/rsnode/anytls/node.example.com/account.pem"
         }
     }))
     .expect("parse config");
@@ -282,7 +282,7 @@ fn cert_config_accepts_acme_aliases_and_defaults() {
     assert_eq!(cert.challenge_listen(), "127.0.0.1:8080");
     assert_eq!(
         cert.account_key_path(),
-        "/var/lib/noders/anytls/node.example.com/account.pem"
+        "/var/lib/rsnode/anytls/node.example.com/account.pem"
     );
     assert_eq!(cert.renew_before_days(), 30);
 }

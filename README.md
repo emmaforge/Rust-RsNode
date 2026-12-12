@@ -90,8 +90,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/s
 
 ## 配置
 
-- 主配置：`/etc/noders/` 下各实例目录，TOML/YAML 均可
-- 状态与证书：`/var/lib/noders/`（权限 0700，密钥 0600）
+- 主配置：`/etc/rsnode/` 下各实例目录，TOML/YAML 均可
+- 状态与证书：`/var/lib/rsnode/`（权限 0700，密钥 0600）
 - 独立模式（standalone）：不接面板、本地配置文件直接运行，见 `config.example.toml`
 - 常用开关：`adaptive_traffic_reporting`（自适应上报，默认开）、`allow_insecure_panel`（默认关）
 

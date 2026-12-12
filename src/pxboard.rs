@@ -591,7 +591,7 @@ pub(crate) fn adapt_pxboard_node_config(data: Value) -> anyhow::Result<NodeConfi
             .get(field)
             .is_some_and(crate::panel::json_value_is_enabled)
         {
-            bail!("PxBoard field {field} is not supported by this NodeRS build");
+            bail!("PxBoard field {field} is not supported by this RsNode build");
         }
     }
 

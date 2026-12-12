@@ -2,6 +2,9 @@
 set -euo pipefail
 
 BIN_NAME="${BIN_NAME:-rsnode}"
+# Pre-rename name, only for the legacy release-asset alias below
+# so already-installed old upgraders can still fetch a bundle.
+OLD_NAME="noders"
 RELEASE_TAG=""
 TARGET=""
 ASSET_SUFFIX=""
@@ -43,38 +46,35 @@ done
   exit 1
 }
 
-package_dir="dist/${BIN_NAME}-${RELEASE_TAG}-${ASSET_SUFFIX}"
+package_dir="dist/rsnode-${RELEASE_TAG}-${ASSET_SUFFIX}"
 rm -rf "$package_dir"
 mkdir -p "$package_dir/packaging/systemd" "$package_dir/lib"
-cp "target/${TARGET}/release/${BIN_NAME}" "$package_dir/${BIN_NAME}"
-# Legacy binary name inside the bundle: upgraders installed before the
-# noders -> rsnode rename look for staging/noders, so keep a copy under
-# the old name alongside rsnode. New installers prefer rsnode and fall
-# back to noders, and remove the old installed binary after upgrading.
-if [[ "$BIN_NAME" != "noders" ]]; then
-  cp "target/${TARGET}/release/${BIN_NAME}" "$package_dir/noders"
-elif [[ -f "target/${TARGET}/release/rsnode" ]]; then
-  cp "target/${TARGET}/release/rsnode" "$package_dir/rsnode"
-fi
+# The bundle binary is always rsnode, whatever the build output
+# was called. No pre-rename binary copy is shipped: old upgraders
+# extract the bundle and run its (new) upgrade.sh, which migrates
+# the installed layout to rsnode paths/units/user.
+cp "target/${TARGET}/release/${BIN_NAME}" "$package_dir/rsnode"
 cp README.md LICENSE config.example.toml "$package_dir/"
 cp scripts/install.sh "$package_dir/install.sh"
 cp scripts/install-openrc.sh "$package_dir/install-openrc.sh"
 cp scripts/lib/install-common.sh "$package_dir/lib/install-common.sh"
 cp scripts/upgrade.sh "$package_dir/upgrade.sh"
-cp packaging/systemd/noders.service "$package_dir/packaging/systemd/noders.service"
-chmod +x "$package_dir/install.sh" "$package_dir/install-openrc.sh" "$package_dir/upgrade.sh" "$package_dir/${BIN_NAME}" "$package_dir/noders" "$package_dir/rsnode" 2>/dev/null || true
+cp packaging/systemd/rsnode.service "$package_dir/packaging/systemd/rsnode.service"
+chmod +x "$package_dir/install.sh" "$package_dir/install-openrc.sh" "$package_dir/upgrade.sh" "$package_dir/rsnode"
 tar -C dist -czf "${package_dir}.tar.gz" "$(basename "$package_dir")"
 (cd dist && sha256sum "$(basename "${package_dir}.tar.gz")") > "${package_dir}.tar.gz.sha256"
 
-# Legacy asset name: an already-installed old upgrader downloads
-# noders-<tag>-<suffix>.tar.gz and expects that exact top-level
-# directory inside it, then runs the bundle's (new) upgrade.sh, which
-# migrates the install to the rsnode binary/manager names. Publish the
-# same bundle under the old asset name so those installs can upgrade.
-legacy_package_dir="dist/noders-${RELEASE_TAG}-${ASSET_SUFFIX}"
+# Legacy asset name: an already-installed pre-rename upgrader
+# downloads <old>-<tag>-<suffix>.tar.gz and expects that exact
+# top-level directory inside it, then runs the bundle's (new)
+# upgrade.sh, which migrates the install to rsnode paths, units
+# and service user. Publish the same bundle under the old asset
+# name so those installs can upgrade.
+legacy_package_dir="dist/${OLD_NAME}-${RELEASE_TAG}-${ASSET_SUFFIX}"
 if [[ "$legacy_package_dir" != "$package_dir" ]]; then
   rm -rf "$legacy_package_dir"
-  cp -a "$package_dir" "$legacy_package_dir"
+  cp -R "$package_dir" "$legacy_package_dir"
+  chmod +x "$legacy_package_dir/install.sh" "$legacy_package_dir/install-openrc.sh" "$legacy_package_dir/upgrade.sh" "$legacy_package_dir/rsnode"
   tar -C dist -czf "${legacy_package_dir}.tar.gz" "$(basename "$legacy_package_dir")"
   (cd dist && sha256sum "$(basename "${legacy_package_dir}.tar.gz")") > "${legacy_package_dir}.tar.gz.sha256"
 fi

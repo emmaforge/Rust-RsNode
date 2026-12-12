@@ -2,7 +2,7 @@
 
 [简体中文](../zh/certificates.md) | [English](../en/certificates.md)
 
-NodeRS does not keep certificates in the local TOML file — all certificate behavior is decided by the node's `cert_config` in the panel. Adding nodes, switching domains, or rotating certificates only requires panel-side changes; NodeRS picks them up automatically.
+RsNode does not keep certificates in the local TOML file — all certificate behavior is decided by the node's `cert_config` in the panel. Adding nodes, switching domains, or rotating certificates only requires panel-side changes; RsNode picks them up automatically.
 
 ## cert_mode Overview
 
@@ -21,7 +21,7 @@ Set `cert_mode` to `http` / `acme` / `letsencrypt` in the panel. Requirements:
 - The node domain's A/AAAA records point to the node machine;
 - **Port 80** on the node machine is reachable from the internet (ACME validates over HTTP).
 
-Issued certificates and the ACME account key are stored under `acme/<domain>/` in the service working directory. After installation that directory is `/var/lib/noders/anytls`, i.e. `/var/lib/noders/anytls/acme/<domain>/`. Upgrades and restarts reuse the existing account instead of registering a new one.
+Issued certificates and the ACME account key are stored under `acme/<domain>/` in the service working directory. After installation that directory is `/var/lib/rsnode/anytls`, i.e. `/var/lib/rsnode/anytls/acme/<domain>/`. Upgrades and restarts reuse the existing account instead of registering a new one.
 
 The ACME directory URL defaults to Let's Encrypt production (`https://acme-v02.api.letsencrypt.org/directory`); the panel can point to another ACME service via `directory_url` (aliases: `directory`, `acme_directory_url`), and the account email comes from the panel's `email` field.
 
@@ -45,11 +45,11 @@ Optional parameters are the same as Cloudflare's: `zone`, `zone_id`, `ttl`, `pro
 
 ## Self-signed Certificates
 
-When `cert_mode` is `none` / `self_signed` (or empty), NodeRS generates a self-signed certificate locally. Fine for internal testing or clients that skip certificate verification; production deployments should prefer ACME or panel-issued certificates.
+When `cert_mode` is `none` / `self_signed` (or empty), RsNode generates a self-signed certificate locally. Fine for internal testing or clients that skip certificate verification; production deployments should prefer ACME or panel-issued certificates.
 
 ## File / Inline Certificates
 
-- `file` / `path`: the panel issues the **paths on the node machine** where the certificate and private key live, and NodeRS reads them directly.
+- `file` / `path`: the panel issues the **paths on the node machine** where the certificate and private key live, and RsNode reads them directly.
 - `inline` / `pem` / `content`: the panel issues the PEM contents themselves, so no plaintext private key file is written on the node machine.
 
 ## Troubleshooting

@@ -2,27 +2,27 @@
 
 [简体中文](../zh/management.md) | [English](../en/management.md)
 
-The installer places a management command at `/usr/local/bin/noders` for administering every NodeRS instance on the host. Running it with no arguments opens an interactive menu.
+The installer places a management command at `/usr/local/bin/rsnode` for administering every RsNode instance on the host. Running it with no arguments opens an interactive menu.
 
 ```bash
-noders
+rsnode
 ```
 
 ## Subcommands
 
 ```
-Usage: noders <command> [options] [selector...]
+Usage: rsnode <command> [options] [selector...]
 ```
 
 | Command | Description |
 | --- | --- |
-| `noders update [--version <tag>] [--no-restart]` | Upgrade the installed binary |
-| `noders start [all\|selector...]` | Start services |
-| `noders stop [all\|selector...]` | Stop services |
-| `noders restart [all\|selector...]` | Restart services |
-| `noders log [-f\|--follow] [-n\|--lines <count>] [all\|selector...]` | Show logs |
-| `noders uninstall [--panel-type xboard\|pxboard] [--all \| --machine-id <id> \| --machine <url> <key> <id>]` | Select a panel type for targeted uninstall, or remove the whole installation |
-| `noders help` | Show help |
+| `rsnode update [--version <tag>] [--no-restart]` | Upgrade the installed binary |
+| `rsnode start [all\|selector...]` | Start services |
+| `rsnode stop [all\|selector...]` | Stop services |
+| `rsnode restart [all\|selector...]` | Restart services |
+| `rsnode log [-f\|--follow] [-n\|--lines <count>] [all\|selector...]` | Show logs |
+| `rsnode uninstall [--panel-type xboard\|pxboard] [--all \| --machine-id <id> \| --machine <url> <key> <id>]` | Select a panel type for targeted uninstall, or remove the whole installation |
+| `rsnode help` | Show help |
 
 Without a selector, commands apply to **every** instance discovered on the host.
 
@@ -32,54 +32,54 @@ Selectors narrow an operation to a subset of instances:
 
 | Form | Example |
 | --- | --- |
-| Full service name | `noders-1-123456789` |
+| Full service name | `rsnode-1-123456789` |
 | machine ID | `1` |
 | PxBoard machine | `pxboard-1` |
 | Instance suffix | `1-123456789` |
 | `all` | Every instance |
 
 ```bash
-noders restart 1              # restart only instances with machine_id = 1
-noders log -f 1-123456789     # follow one instance's logs
-noders stop all               # stop everything
-noders restart pxboard-1      # restart only PxBoard machine 1
+rsnode restart 1              # restart only instances with machine_id = 1
+rsnode log -f 1-123456789     # follow one instance's logs
+rsnode stop all               # stop everything
+rsnode restart pxboard-1      # restart only PxBoard machine 1
 ```
 
-Numeric service selectors match the machine number across panel types. Targeted uninstall defaults to Xboard; use `noders uninstall --panel-type pxboard --machine-id 1` for PxBoard. A full PxBoard instance suffix is `pxboard-<machine_id>-<api_hash>`.
+Numeric service selectors match the machine number across panel types. Targeted uninstall defaults to Xboard; use `rsnode uninstall --panel-type pxboard --machine-id 1` for PxBoard. A full PxBoard instance suffix is `pxboard-<machine_id>-<api_hash>`.
 
 ## Interactive Menu
 
-Running `noders` in a terminal opens an interactive menu with: update, uninstall, start, stop, restart, and view logs. Uninstalling everything requires typing `YES` to confirm.
+Running `rsnode` in a terminal opens an interactive menu with: update, uninstall, start, stop, restart, and view logs. Uninstalling everything requires typing `YES` to confirm.
 
 ## Paths
 
 | Item | Path |
 | --- | --- |
-| Binary | `/usr/local/lib/noders/noders` |
-| Management command | `/usr/local/bin/noders` |
-| Machine configs | `/etc/noders/anytls/machines/<machine_id>-<api_hash>.toml` |
-| Runtime data | `/var/lib/noders/anytls` |
-| ACME certificates | `/var/lib/noders/anytls/acme/<domain>/` |
-| Service name | `noders-<machine_id>-<api_hash>` |
+| Binary | `/usr/local/lib/rsnode/rsnode` |
+| Management command | `/usr/local/bin/rsnode` |
+| Machine configs | `/etc/rsnode/anytls/machines/<machine_id>-<api_hash>.toml` |
+| Runtime data | `/var/lib/rsnode/anytls` |
+| ACME certificates | `/var/lib/rsnode/anytls/acme/<domain>/` |
+| Service name | `rsnode-<machine_id>-<api_hash>` |
 
-Services run as a dedicated `noders` user and keep only `CAP_NET_BIND_SERVICE` (so low ports can be bound).
+Services run as a dedicated `rsnode` user and keep only `CAP_NET_BIND_SERVICE` (so low ports can be bound).
 
 ## systemd / OpenRC
 
-You can also bypass `noders` and drive the system service manager directly (replace `noders-1-123456789` with your actual service name):
+You can also bypass `rsnode` and drive the system service manager directly (replace `rsnode-1-123456789` with your actual service name):
 
 systemd:
 
 ```bash
-systemctl status noders-1-123456789 --no-pager -l
-journalctl -u noders-1-123456789 -f
-systemctl restart noders-1-123456789
+systemctl status rsnode-1-123456789 --no-pager -l
+journalctl -u rsnode-1-123456789 -f
+systemctl restart rsnode-1-123456789
 ```
 
 OpenRC:
 
 ```bash
-rc-service noders-1-123456789 status
-rc-service noders-1-123456789 restart
-tail -f /var/log/noders/noders-1-123456789.log
+rc-service rsnode-1-123456789 status
+rc-service rsnode-1-123456789 restart
+tail -f /var/log/rsnode/rsnode-1-123456789.log
 ```

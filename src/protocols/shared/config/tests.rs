@@ -353,7 +353,7 @@ fn rejects_invalid_reality_settings() {
 }
 
 fn cert_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("noders-config-test-{}", std::process::id()))
+    std::env::temp_dir().join(format!("rsnode-config-test-{}", std::process::id()))
 }
 
 #[test]
