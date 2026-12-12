@@ -1745,18 +1745,10 @@ menu_bind_node() {
       return 1
       ;;
   esac
-  if menu_is_tty; then
-    if ! IFS= read -r -s -p "请输入节点密钥 server_token（输入不回显）：" panel_key; then
-      echo
-      echo "已取消。"
-      return 0
-    fi
-    echo
-  else
-    if ! menu_read "请输入节点密钥 server_token：" panel_key; then
-      echo "已取消。"
-      return 0
-    fi
+  # Key input echoes in plain text at DTRT request so he can verify it.
+  if ! menu_read "请输入节点密钥 server_token：" panel_key; then
+    echo "已取消。"
+    return 0
   fi
   if [[ -z "$panel_key" ]]; then
     echo "节点密钥不能为空。" >&2
@@ -1784,8 +1776,8 @@ menu_bind_node() {
     echo "节点类型只能包含字母、数字、- 或 _。" >&2
     return 1
   fi
-  echo "即将绑定节点，信息如下（密钥不回显）："
-  printf '  面板地址：%s\n  节点 ID：%s\n' "$panel_api" "$node_id"
+  echo "即将绑定节点，信息如下："
+  printf '  面板地址：%s\n  节点密钥：%s\n  节点 ID：%s\n' "$panel_api" "$panel_key" "$node_id"
   if [[ -n "$node_type" ]]; then
     printf '  节点类型：%s\n' "$node_type"
   fi
@@ -1836,18 +1828,10 @@ menu_bind_machine() {
       return 1
       ;;
   esac
-  if menu_is_tty; then
-    if ! IFS= read -r -s -p "请输入机器密钥（输入不回显）：" panel_key; then
-      echo
-      echo "已取消。"
-      return 0
-    fi
-    echo
-  else
-    if ! menu_read "请输入机器密钥：" panel_key; then
-      echo "已取消。"
-      return 0
-    fi
+  # Key input echoes in plain text at DTRT request so he can verify it.
+  if ! menu_read "请输入机器密钥：" panel_key; then
+    echo "已取消。"
+    return 0
   fi
   if [[ -z "$panel_key" ]]; then
     echo "机器密钥不能为空。" >&2
@@ -1867,8 +1851,8 @@ menu_bind_machine() {
     echo "机器 ID 必须是数字。" >&2
     return 1
   fi
-  echo "即将绑定机器，信息如下（密钥不回显）："
-  printf '  面板地址：%s\n  机器 ID：%s\n' "$panel_api" "$machine_id"
+  echo "即将绑定机器，信息如下："
+  printf '  面板地址：%s\n  机器密钥：%s\n  机器 ID：%s\n' "$panel_api" "$panel_key" "$machine_id"
   status=0
   confirm_prompt "确认绑定吗？绑定后服务会自动重启" || status=$?
   if [[ "$status" -ne 0 ]]; then
