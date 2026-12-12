@@ -320,6 +320,117 @@ validate_panel_api_value() {
   esac
 }
 
+# Interactive install binding (xbnode-style): when install runs on a
+# terminal with no binding arguments, prompt for the binding instead
+# of failing. Argument mode is unchanged; non-tty runs still fail
+# closed with the original error. NODERS_INSTALL_INTERACTIVE=1 forces
+# the prompts (used by script tests with piped stdin).
+interactive_install_binding() {
+  local choice mode panel_api panel_key binding_id node_type confirm
+  echo "未检测到绑定参数，进入交互式安装。"
+  echo "请选择绑定方式："
+  echo "  1) 机器绑定（推荐，面板机器管理里添加机器后填机器 ID 和机器密钥）"
+  echo "  2) 节点绑定（填节点 ID 和 server_token）"
+  while true; do
+    printf '请输入选项 [1/2]（留空=1）：'
+    IFS= read -r choice || { echo "已取消安装。" >&2; exit 1; }
+    case "${choice:-1}" in
+      1) mode="machine"; break ;;
+      2) mode="node"; break ;;
+      *) echo "请输入 1 或 2。" >&2 ;;
+    esac
+  done
+  while true; do
+    printf '请输入面板地址（https:// 开头）：'
+    IFS= read -r panel_api || { echo "已取消安装。" >&2; exit 1; }
+    panel_api="${panel_api%/}"
+    case "$panel_api" in
+      https://?*) ;;
+      http://?*)
+        if [[ "${ALLOW_INSECURE_PANEL:-0}" -eq 1 ]]; then
+          :
+        else
+          echo "面板地址必须以 https:// 开头。" >&2; continue
+        fi
+        ;;
+      *) echo "面板地址必须以 https:// 开头。" >&2; continue ;;
+    esac
+    case "$panel_api" in
+      *[[:space:]\|\"\\@?#]*) echo "面板地址不能包含空格、|、引号、反斜杠、@、? 或 #。" >&2; continue ;;
+    esac
+    break
+  done
+  while true; do
+    if [[ "$mode" == "machine" ]]; then
+      printf '请输入机器密钥（输入不回显）：'
+    else
+      printf '请输入节点密钥 server_token（输入不回显）：'
+    fi
+    if [[ -t 0 ]]; then
+      IFS= read -r -s panel_key || { echo; echo "已取消安装。" >&2; exit 1; }
+      echo
+    else
+      IFS= read -r panel_key || { echo "已取消安装。" >&2; exit 1; }
+    fi
+    if [[ -z "$panel_key" ]]; then
+      echo "密钥不能为空。" >&2; continue
+    fi
+    case "$panel_key" in
+      *[[:space:]\|\"\\]*) echo "密钥不能包含空格、|、引号或反斜杠。" >&2; continue ;;
+    esac
+    break
+  done
+  while true; do
+    if [[ "$mode" == "machine" ]]; then
+      printf '请输入机器 ID（面板机器管理里的编号）：'
+    else
+      printf '请输入节点 ID（面板里的节点编号）：'
+    fi
+    IFS= read -r binding_id || { echo "已取消安装。" >&2; exit 1; }
+    if [[ "$binding_id" =~ ^[1-9][0-9]*$ && ${#binding_id} -le 18 ]]; then
+      break
+    fi
+    echo "ID 必须是正整数。" >&2
+  done
+  node_type=""
+  if [[ "$mode" == "node" ]]; then
+    while true; do
+      printf '节点类型（可选，如 vless，留空跳过）：'
+      IFS= read -r node_type || { echo "已取消安装。" >&2; exit 1; }
+      if [[ -z "$node_type" || "$node_type" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+        break
+      fi
+      echo "节点类型只能包含字母、数字、- 或 _。" >&2
+    done
+  fi
+  echo "即将绑定，信息如下（密钥不回显）："
+  if [[ "$mode" == "machine" ]]; then
+    printf '  绑定方式：机器绑定\n  面板地址：%s\n  机器 ID：%s\n' "$panel_api" "$binding_id"
+  else
+    printf '  绑定方式：节点绑定\n  面板地址：%s\n  节点 ID：%s\n' "$panel_api" "$binding_id"
+    if [[ -n "$node_type" ]]; then
+      printf '  节点类型：%s\n' "$node_type"
+    fi
+  fi
+  printf '确认开始安装吗？[y/N]：'
+  IFS= read -r confirm || { echo "已取消安装。" >&2; exit 1; }
+  case "${confirm,,}" in
+    y|yes|是) ;;
+    *) echo "已取消安装。" >&2; exit 1 ;;
+  esac
+  PANEL_API="$panel_api"
+  PANEL_KEY="$panel_key"
+  if [[ "$mode" == "machine" ]]; then
+    PANEL_MACHINE_ID="$binding_id"
+    XBOARD_SPECS+=("$panel_api|$panel_key|$binding_id|${PANEL_TYPE:-xboard}|machine|")
+  else
+    PANEL_NODE_ID="$binding_id"
+    PANEL_NODE_TYPE="$node_type"
+    XBOARD_SPECS+=("$panel_api|$panel_key|$binding_id|xboard|node|$node_type")
+  fi
+  unset panel_key
+}
+
 validate_args() {
   PANEL_TYPE="${PANEL_TYPE:-xboard}"
   case "$PANEL_TYPE" in xboard|pxboard) ;; *) echo "--panel-type must be xboard or pxboard." >&2; exit 1 ;; esac
@@ -426,8 +537,12 @@ validate_args() {
   fi
 
   if [[ ${#XBOARD_SPECS[@]} -eq 0 ]]; then
-    echo "At least one binding is required; pass --api/--key with --machine-id or --node-id, or --machine/--node." >&2
-    exit 1
+    if [[ -t 0 || "${NODERS_INSTALL_INTERACTIVE:-0}" == "1" ]]; then
+      interactive_install_binding
+    else
+      echo "At least one binding is required; pass --api/--key with --machine-id or --node-id, or --machine/--node." >&2
+      exit 1
+    fi
   fi
 }
 

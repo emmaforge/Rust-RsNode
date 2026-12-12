@@ -57,6 +57,8 @@ Install mode:
   release bundle, it installs from local files without downloading again.
   On non-systemd Linux hosts with OpenRC available, it automatically switches
   to the OpenRC installer.
+  With no binding arguments on a terminal, it prompts interactively for
+  machine/node binding (panel address, key, id), xbnode-style.
 
 Uninstall mode:
   Pass `--uninstall` to remove one instance or the whole installation.
@@ -619,12 +621,130 @@ install_from_bundle() {
   print_summary
 }
 
+# Interactive binding prompt for the bootstrap path: the raw script
+# downloads a release bundle whose lib may predate interactive
+# install, so when run on a terminal with no binding arguments we
+# prompt here first and pass the answers as arguments (key via env,
+# never argv) into the bundle. In-bundle runs prompt in
+# lib/install-common.sh validate_args instead; argument mode and
+# non-tty runs are unchanged.
+declare -a INTERACTIVE_ARGS=()
+maybe_interactive_binding() {
+  local arg choice mode panel_api panel_key binding_id node_type confirm
+  for arg in "$@"; do
+    case "$arg" in
+      --api|--key|--machine|--node|--machine-id|--node-id|--uninstall|-h|--help)
+        return 0
+        ;;
+    esac
+  done
+  if [[ ! -t 0 && "${NODERS_INSTALL_INTERACTIVE:-0}" != "1" ]]; then
+    return 0
+  fi
+  echo "未检测到绑定参数，进入交互式安装。"
+  echo "请选择绑定方式："
+  echo "  1) 机器绑定（推荐，面板机器管理里添加机器后填机器 ID 和机器密钥）"
+  echo "  2) 节点绑定（填节点 ID 和 server_token）"
+  while true; do
+    printf '请输入选项 [1/2]（留空=1）：'
+    IFS= read -r choice || { echo "已取消安装。" >&2; exit 1; }
+    case "${choice:-1}" in
+      1) mode="machine"; break ;;
+      2) mode="node"; break ;;
+      *) echo "请输入 1 或 2。" >&2 ;;
+    esac
+  done
+  while true; do
+    printf '请输入面板地址（https:// 开头）：'
+    IFS= read -r panel_api || { echo "已取消安装。" >&2; exit 1; }
+    panel_api="${panel_api%/}"
+    case "$panel_api" in
+      https://?*) ;;
+      *) echo "面板地址必须以 https:// 开头。" >&2; continue ;;
+    esac
+    case "$panel_api" in
+      *[[:space:]\|\"\\@?#]*) echo "面板地址不能包含空格、|、引号、反斜杠、@、? 或 #。" >&2; continue ;;
+    esac
+    break
+  done
+  while true; do
+    if [[ "$mode" == "machine" ]]; then
+      printf '请输入机器密钥（输入不回显）：'
+    else
+      printf '请输入节点密钥 server_token（输入不回显）：'
+    fi
+    if [[ -t 0 ]]; then
+      IFS= read -r -s panel_key || { echo; echo "已取消安装。" >&2; exit 1; }
+      echo
+    else
+      IFS= read -r panel_key || { echo "已取消安装。" >&2; exit 1; }
+    fi
+    if [[ -z "$panel_key" ]]; then
+      echo "密钥不能为空。" >&2; continue
+    fi
+    case "$panel_key" in
+      *[[:space:]\|\"\\]*) echo "密钥不能包含空格、|、引号或反斜杠。" >&2; continue ;;
+    esac
+    break
+  done
+  while true; do
+    if [[ "$mode" == "machine" ]]; then
+      printf '请输入机器 ID（面板机器管理里的编号）：'
+    else
+      printf '请输入节点 ID（面板里的节点编号）：'
+    fi
+    IFS= read -r binding_id || { echo "已取消安装。" >&2; exit 1; }
+    if [[ "$binding_id" =~ ^[1-9][0-9]*$ && ${#binding_id} -le 18 ]]; then
+      break
+    fi
+    echo "ID 必须是正整数。" >&2
+  done
+  node_type=""
+  if [[ "$mode" == "node" ]]; then
+    while true; do
+      printf '节点类型（可选，如 vless，留空跳过）：'
+      IFS= read -r node_type || { echo "已取消安装。" >&2; exit 1; }
+      if [[ -z "$node_type" || "$node_type" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+        break
+      fi
+      echo "节点类型只能包含字母、数字、- 或 _。" >&2
+    done
+  fi
+  echo "即将绑定，信息如下（密钥不回显）："
+  if [[ "$mode" == "machine" ]]; then
+    printf '  绑定方式：机器绑定\n  面板地址：%s\n  机器 ID：%s\n' "$panel_api" "$binding_id"
+  else
+    printf '  绑定方式：节点绑定\n  面板地址：%s\n  节点 ID：%s\n' "$panel_api" "$binding_id"
+    if [[ -n "$node_type" ]]; then
+      printf '  节点类型：%s\n' "$node_type"
+    fi
+  fi
+  printf '确认开始安装吗？[y/N]：'
+  IFS= read -r confirm || { echo "已取消安装。" >&2; exit 1; }
+  case "${confirm,,}" in
+    y|yes|是) ;;
+    *) echo "已取消安装。" >&2; exit 1 ;;
+  esac
+  export NODERS_PANEL_KEY="$panel_key"
+  unset panel_key
+  INTERACTIVE_ARGS=(--api "$panel_api")
+  if [[ "$mode" == "machine" ]]; then
+    INTERACTIVE_ARGS+=(--machine-id "$binding_id")
+  else
+    INTERACTIVE_ARGS+=(--node-id "$binding_id")
+    if [[ -n "$node_type" ]]; then
+      INTERACTIVE_ARGS+=(--node-type "$node_type")
+    fi
+  fi
+}
+
 main() {
-  load_common_or_bootstrap "$@"
-  parse_args "$@"
+  maybe_interactive_binding "$@"
+  load_common_or_bootstrap "$@" "${INTERACTIVE_ARGS[@]}"
+  parse_args "$@" "${INTERACTIVE_ARGS[@]}"
   validate_args
 
-  delegate_to_openrc_if_needed "$@" || true
+  delegate_to_openrc_if_needed "$@" "${INTERACTIVE_ARGS[@]}" || true
 
   if [[ "$UNINSTALL" -eq 1 ]]; then
     uninstall
@@ -634,7 +754,7 @@ main() {
   require_linux
 
   if ! release_layout_present; then
-    bootstrap_release "$@"
+    bootstrap_release "$@" "${INTERACTIVE_ARGS[@]}"
     return
   fi
 
