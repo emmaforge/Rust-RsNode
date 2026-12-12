@@ -30,7 +30,8 @@ dependencies = [
 
 [[package]]
 name = "aerion"
-version = "0.1.0"
+version = "0.2.0"
+source = "git+https://github.com/emmaforge/Rust-Aerion?tag=v0.2.1#8cd48f695ffe17b073dbce59463f3681c9f947f7"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
