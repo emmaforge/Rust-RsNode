@@ -1813,20 +1813,8 @@ menu_bind_node() {
 }
 
 menu_bind_machine() {
-  local panel_type panel_api panel_key machine_id helper status
-  if ! menu_read "面板类型（xboard / pxboard，留空=xboard）：" panel_type; then
-    echo "已取消。"
-    return 0
-  fi
-  panel_type="${panel_type:-xboard}"
-  panel_type="${panel_type,,}"
-  case "$panel_type" in
-    xboard|pxboard) ;;
-    *)
-      echo "面板类型必须是 xboard 或 pxboard。" >&2
-      return 1
-      ;;
-  esac
+  # PxBoard support was declined; bind as xboard silently, no prompt.
+  local panel_type="xboard" panel_api panel_key machine_id helper status
   if ! menu_read "请输入面板地址（https:// 开头）：" panel_api; then
     echo "已取消。"
     return 0
@@ -1880,7 +1868,7 @@ menu_bind_machine() {
     return 1
   fi
   echo "即将绑定机器，信息如下（密钥不回显）："
-  printf '  面板类型：%s\n  面板地址：%s\n  机器 ID：%s\n' "$panel_type" "$panel_api" "$machine_id"
+  printf '  面板地址：%s\n  机器 ID：%s\n' "$panel_api" "$machine_id"
   status=0
   confirm_prompt "确认绑定吗？绑定后服务会自动重启" || status=$?
   if [[ "$status" -ne 0 ]]; then

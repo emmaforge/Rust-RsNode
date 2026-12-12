@@ -580,7 +580,7 @@ EOF2
 
   # Bind flow must refuse a plaintext panel address before asking for
   # the key, and must not echo a key it was given.
-  printf '2\n\nhttp://panel.example.com\n\n0\n' \
+  printf '2\nhttp://panel.example.com\n\n0\n' \
     | PATH="$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
       NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/noders" >"$stdout_path" 2>"$stderr_path"
