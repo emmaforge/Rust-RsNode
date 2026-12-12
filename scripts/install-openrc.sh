@@ -543,9 +543,9 @@ uninstall() {
     if [[ "${ASSUME_YES:-0}" -ne 1 ]]; then
       local answer=""
       if [[ "${PURGE:-0}" -eq 1 ]]; then
-        echo "This removes NodeRS services, binary, manager, configs, state and logs."
+        echo "This removes rsnode services, binary, manager, configs, state and logs."
       else
-        echo "This removes NodeRS services, binary and manager; configs and state are preserved (use --purge to delete them)."
+        echo "This removes rsnode services, binary and manager; configs and state are preserved (use --purge to delete them)."
       fi
       printf 'Proceed with uninstall? [y/N]: '
       read -r answer || answer=""
@@ -559,9 +559,9 @@ uninstall() {
     fi
     remove_all_nodes
     if [[ "${PURGE:-0}" -eq 1 ]]; then
-      echo "Removed all NodeRS machine instances, configs, OpenRC services, logs, and binary."
+      echo "Removed all rsnode machine instances, configs, OpenRC services, logs, and binary."
     else
-      echo "Removed all NodeRS OpenRC services and binary; configs and state preserved."
+      echo "Removed all rsnode OpenRC services and binary; configs and state preserved."
     fi
     return
   fi
@@ -615,7 +615,7 @@ uninstall() {
 print_summary() {
   local service_unit log_path
   cat <<EOF
-Installed NodeRS (OpenRC)
+Installed rsnode (OpenRC)
   Binary: $(runtime_binary_path)
   Manager: $PREFIX/bin/noders
   State:  $STATE_DIR

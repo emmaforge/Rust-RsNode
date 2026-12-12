@@ -514,7 +514,7 @@ append_unique_service_unit() {
   local candidate existing
   candidate="$1"
   if ! valid_managed_service_unit_name "$candidate"; then
-    printf 'Skipping invalid NodeRS service unit name: %q\n' "$candidate" >&2
+    printf 'Skipping invalid rsnode service unit name: %q\n' "$candidate" >&2
     return 0
   fi
   for existing in "${DISCOVERED_UNITS[@]}"; do
@@ -635,13 +635,8 @@ DEFAULT_LOG_DIR="/var/log/noders"
 DEFAULT_RUN_DIR="/run/noders"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# rsnode is a symlink to this manager (one-command menu entry); report
-# the name the user actually invoked. Anything else falls back to
-# noders so a renamed copy cannot inject terminal escapes via argv[0].
-case "$(basename -- "${BASH_SOURCE[0]}")" in
-  rsnode) PROG_NAME="rsnode" ;;
-  *) PROG_NAME="noders" ;;
-esac
+# Display name is always rsnode (noders is the legacy internal name).
+PROG_NAME="rsnode"
 SUPPORT_DIR=""
 PREFIX=""
 CONFIG_DIR=""
@@ -658,13 +653,13 @@ declare -a RESOLVED_UNITS=()
 
 action_usage() {
   cat <<'USAGE'
-Usage: noders [command] [options] [selector...]
+Usage: rsnode [command] [options] [selector...]
        rsnode [command] [options] [selector...]
 
-rsnode is an alias for noders (a symlink to the same manager script);
+noders is a legacy alias for rsnode (same manager script);
 every command below works under either name.
 
-With no command, noders/rsnode opens the interactive numbered menu
+With no command, rsnode opens the interactive numbered menu
 (xbnode-style, items 0-18) on a terminal.
 
 Commands:
@@ -693,8 +688,7 @@ Commands:
       Show the installed rsnode and Aerion kernel versions.
 
   kernel
-      Show the Aerion kernel version and rsnode version (single
-      kernel; there is no sing-box/xray switch like xbnode).
+      Show the Aerion kernel and rsnode versions.
 
   enable / disable
       Enable or disable autostart for all instances.
@@ -713,7 +707,7 @@ Commands:
 
   update [--version <tag>] [--no-restart]
   upgrade [--version <tag>] [--no-restart]
-      Upgrade the installed NodeRS binary (upgrade is an alias).
+      Upgrade the installed rsnode binary (upgrade is an alias).
 
   uninstall [--purge] [--yes]
       Remove the whole installation. Without --purge the instance
@@ -746,17 +740,17 @@ Commands:
   start [all|selector...]
   stop [all|selector...]
   restart [all|selector...]
-      Control discovered NodeRS services. With no selector, all services are targeted.
+      Control discovered rsnode services. With no selector, all services are targeted.
 
   log [-f|--follow] [-n|--lines <count>] [all|selector...]
-      Show NodeRS logs. With no selector, all services are targeted.
+      Show rsnode logs. With no selector, all services are targeted.
 
   help
       Show this help message.
 
 Environment:
   NODERS_REPOSITORY
-      Override the release repository used by update/install (default: MoeclubM/NodeRS).
+      Override the release repository used by update/install (default: emmaforge/Rust-RsNode).
 
 Selectors:
   - Full service name, for example: noders-1-123456789
@@ -772,14 +766,14 @@ Examples:
   rsnode block-rules
   rsnode block-rules smtp on
   rsnode update-ads
-  noders
-  noders update
-  noders restart
-  noders restart 1
-  noders log -f
-  noders uninstall --machine-id 1
-  noders uninstall
-  noders uninstall --purge --yes
+  rsnode
+  rsnode update
+  rsnode restart
+  rsnode restart 1
+  rsnode log -f
+  rsnode uninstall --machine-id 1
+  rsnode uninstall
+  rsnode uninstall --purge --yes
   rsnode list --output json
   rsnode service restart
   rsnode health
@@ -797,7 +791,7 @@ append_unique_unit() {
       ;;
   esac
   if [[ ! "$candidate" =~ ^[A-Za-z0-9_.:@-]+$ ]]; then
-    printf 'Skipping invalid NodeRS service unit name: %q\n' "$candidate" >&2
+    printf 'Skipping invalid rsnode service unit name: %q\n' "$candidate" >&2
     return 0
   fi
   for existing in "${DISCOVERED_UNITS[@]}"; do
@@ -866,11 +860,11 @@ load_install_env() {
 
 print_discovered_units() {
   if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
-    echo "No NodeRS services were discovered."
+    echo "No rsnode services were discovered."
     return
   fi
 
-  echo "Discovered NodeRS services (${SERVICE_MANAGER}):"
+  echo "Discovered rsnode services (${SERVICE_MANAGER}):"
   local unit
   for unit in "${DISCOVERED_UNITS[@]}"; do
     echo "  - $unit"
@@ -962,7 +956,7 @@ resolve_targets() {
     exit 1
   fi
   if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
-    echo "No NodeRS services were discovered." >&2
+    echo "No rsnode services were discovered." >&2
     exit 1
   fi
 
@@ -980,7 +974,7 @@ resolve_targets() {
       fi
     done
     if [[ "$matched" -ne 0 ]]; then
-      echo "No NodeRS service matched selector: $selector" >&2
+      echo "No rsnode service matched selector: $selector" >&2
       print_discovered_units >&2
       exit 1
     fi
@@ -1004,7 +998,7 @@ require_helper_script() {
   helper="$1"
   if [[ ! -f "$helper" ]]; then
     echo "Required helper script not found: $helper" >&2
-    echo "Please reinstall NodeRS so the support files are refreshed." >&2
+    echo "Please reinstall rsnode so the support files are refreshed." >&2
     exit 1
   fi
 }
@@ -1132,7 +1126,7 @@ show_logs() {
 # ---- Interactive menu (xbnode-style numbered menu) ----
 # Numbering, titles and layout mirror xbnode's menu (cmd/xbnode/menu.go)
 # verbatim; only the binary/service names differ. Items whose backend
-# feature does not exist yet in NodeRS (1 node binding, 10 kernel switch,
+# feature does not exist yet in rsnode (1 node binding, 10 kernel switch,
 # 16/17/18 block rules) say so plainly instead of pretending to work.
 
 menu_is_tty() {
@@ -1284,25 +1278,25 @@ print_menu_status_lines() {
 
 print_menu() {
   echo
-  echo "==================== NodeRS 管理菜单 ===================="
+  echo "==================== rsnode 管理菜单 ===================="
   echo "  首次安装请使用 install.sh；本菜单用于已安装后的日常管理。"
   echo "  支持系统：Ubuntu、Debian、CentOS、RHEL、Rocky、AlmaLinux、Fedora、Alpine"
   echo "  支持架构：amd64、arm64（systemd 或 OpenRC）"
   echo "------------------------------------------------------------"
   printf '  %2d. %s%s\n' 1  "安装/绑定节点    " "填写面板地址、节点密钥（server_token）和节点 ID，绑定单个节点"
   printf '  %2d. %s%s\n' 2  "绑定机器        " "填写面板地址、机器密钥和机器 ID，绑定一台机器"
-  printf '  %2d. %s%s\n' 3  "启动服务        " "启动 noders 服务"
-  printf '  %2d. %s%s\n' 4  "停止服务        " "停止 noders 服务（需确认）"
-  printf '  %2d. %s%s\n' 5  "重启服务        " "重启 noders 服务（需确认）"
+  printf '  %2d. %s%s\n' 3  "启动服务        " "启动 rsnode 服务"
+  printf '  %2d. %s%s\n' 4  "停止服务        " "停止 rsnode 服务（需确认）"
+  printf '  %2d. %s%s\n' 5  "重启服务        " "重启 rsnode 服务（需确认）"
   printf '  %2d. %s%s\n' 6  "查看服务状态    " "服务、健康检查与实例一览"
   printf '  %2d. %s%s\n' 7  "查看实例列表    " "列出已绑定的节点/机器实例"
   printf '  %2d. %s%s\n' 8  "查看实时日志    " "跟随输出服务日志，按 Ctrl+C 退出（将结束菜单程序）"
-  printf '  %2d. %s%s\n' 9  "查看版本        " "显示 noders 版本"
-  printf '  %2d. %s%s\n' 10 "查看内核版本    " "显示 Aerion 内核版本与 rsnode 版本（单内核，无需切换）"
+  printf '  %2d. %s%s\n' 9  "查看版本        " "显示 rsnode 版本"
+  printf '  %2d. %s%s\n' 10 "查看内核版本    " "显示 Aerion 内核与 rsnode 版本"
   printf '  %2d. %s%s\n' 11 "更新到最新版    " "从发布页下载最新版并替换二进制（需确认）"
   printf '  %2d. %s%s\n' 12 "卸载            " "停止并删除服务与二进制，可选清除配置（需确认）"
-  printf '  %2d. %s%s\n' 13 "开启开机自启    " "设置 noders 开机自启"
-  printf '  %2d. %s%s\n' 14 "关闭开机自启    " "取消 noders 开机自启"
+  printf '  %2d. %s%s\n' 13 "开启开机自启    " "设置 rsnode 开机自启"
+  printf '  %2d. %s%s\n' 14 "关闭开机自启    " "取消 rsnode 开机自启"
   printf '  %2d. %s%s\n' 15 "删除实例        " "删除一个已绑定的节点/机器实例"
   printf '  %2d. %s%s\n' 16 "去广告开关      " "查看当前状态并一键开启/关闭广告拦截（需重启）"
   printf '  %2d. %s%s\n' 17 "更新广告规则    " "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"
@@ -1632,7 +1626,7 @@ show_version() {
   if [[ -x "$binary" ]]; then
     "$binary" --version
   else
-    echo "未找到 noders 二进制：$binary（尚未安装？）" >&2
+    echo "未找到 rsnode 二进制：$binary（尚未安装？）" >&2
     return 1
   fi
 }
@@ -1910,13 +1904,13 @@ menu_bind_machine() {
 show_kernel_version() {
   local binary="$SUPPORT_DIR/noders" output rsnode_version aerion_version
   if [[ ! -x "$binary" ]]; then
-    echo "未找到 noders 二进制：$binary（尚未安装？）" >&2
+    echo "未找到 rsnode 二进制：$binary（尚未安装？）" >&2
     return 1
   fi
   output="$("$binary" --version)" || return 1
   rsnode_version="$(printf '%s\n' "$output" | sed -n 's/^noders[[:space:]]\{1,\}//p' | head -n 1)"
   aerion_version="$(printf '%s\n' "$output" | sed -n 's/^aerion[[:space:]]\{1,\}//p' | head -n 1)"
-  echo "内核：Aerion（单内核，没有 sing-box / xray 双内核可切换）"
+  echo "内核：Aerion"
   if [[ -n "$aerion_version" ]]; then
     echo "Aerion 内核版本：$aerion_version"
   else
@@ -1941,7 +1935,7 @@ menu_uninstall() {
     echo "配置将保留在 $CONFIG_DIR，重装后可继续使用。"
   fi
   status=0
-  confirm_prompt "确认卸载 noders 吗？此操作不可撤销" || status=$?
+  confirm_prompt "确认卸载 rsnode 吗？此操作不可撤销" || status=$?
   if [[ "$status" -ne 0 ]]; then
     echo "已取消。"
     return 0
@@ -2490,7 +2484,7 @@ menu_service_action() {
   case "$action" in
     stop)
       status=0
-      confirm_prompt "确认停止 noders 服务吗？停止后所有节点将离线" || status=$?
+      confirm_prompt "确认停止 rsnode 服务吗？停止后所有节点将离线" || status=$?
       if [[ "$status" -ne 0 ]]; then
         echo "已取消。"
         return 0
@@ -2498,7 +2492,7 @@ menu_service_action() {
       ;;
     restart)
       status=0
-      confirm_prompt "确认重启 noders 服务吗？重启期间现有连接会中断" || status=$?
+      confirm_prompt "确认重启 rsnode 服务吗？重启期间现有连接会中断" || status=$?
       if [[ "$status" -ne 0 ]]; then
         echo "已取消。"
         return 0
@@ -2804,7 +2798,7 @@ cmd_config() {
     init)
       shift
       if [[ ! -x "$binary" ]]; then
-        echo "noders binary not found: $binary (not installed?)" >&2
+        echo "rsnode binary not found: $binary (not installed?)" >&2
         return 1
       fi
       # Peek at mode/ids/output to place the config under the
@@ -2870,7 +2864,7 @@ cmd_config() {
     check)
       shift
       if [[ ! -x "$binary" ]]; then
-        echo "noders binary not found: $binary (not installed?)" >&2
+        echo "rsnode binary not found: $binary (not installed?)" >&2
         return 1
       fi
       if [[ -n "${1:-}" ]]; then
@@ -2882,7 +2876,7 @@ cmd_config() {
     health-port)
       shift
       if [[ ! -x "$binary" ]]; then
-        echo "noders binary not found: $binary (not installed?)" >&2
+        echo "rsnode binary not found: $binary (not installed?)" >&2
         return 1
       fi
       local config_path=""
@@ -3079,7 +3073,7 @@ install_rsnode_link() {
     return 0
   fi
   if [[ -e "$link" || -L "$link" ]]; then
-    echo "Warning: $link already exists and is not managed by NodeRS; leaving it untouched, so the rsnode menu shortcut was not created. Use ${PREFIX%/}/bin/noders instead." >&2
+    echo "Warning: $link already exists and is not managed by rsnode; leaving it untouched, so the rsnode menu shortcut was not created. Use ${PREFIX%/}/bin/noders instead." >&2
     return 0
   fi
   # No -f: creation fails rather than following or replacing anything
@@ -3095,7 +3089,7 @@ remove_rsnode_link() {
     # rm on a symlink removes the link itself, never its target.
     rm -f "$link"
   elif [[ -e "$link" || -L "$link" ]]; then
-    echo "Warning: leaving $link in place; it is not managed by NodeRS." >&2
+    echo "Warning: leaving $link in place; it is not managed by rsnode." >&2
   fi
 }
 
@@ -3138,7 +3132,7 @@ render_openrc_service_file() {
 #!/sbin/openrc-run
 
 name="${SERVICE_NAME}-${instance_id}"
-description="NodeRS service for instance ${instance_id}"
+description="rsnode service for instance ${instance_id}"
 command="$(runtime_binary_path)"
 command_args="${config_path}"
 command_user="${service_user}:${service_group}"
@@ -3175,7 +3169,7 @@ validate_bundle_panels() {
     if grep -Eq '^[[:space:]]*type[[:space:]]*=[[:space:]]*"pxboard"' "$config_path"; then needs_pxboard=1; fi
   done
   if [[ "$needs_pxboard" -eq 1 ]] && ! "$staging_dir/noders" --supported-panels 2>/dev/null | grep -qw pxboard; then
-    echo "This release does not support PxBoard. Use a release or local bundle built from the PxBoard-enabled NodeRS source." >&2
+    echo "This release does not support PxBoard. Use a release or local bundle built from the PxBoard-enabled rsnode source." >&2
     exit 1
   fi
 }
@@ -3483,7 +3477,7 @@ render_systemd_service_file() {
   fi
   cat > "$target" <<EOF
 [Unit]
-Description=NodeRS service
+Description=rsnode service
 After=network-online.target
 Wants=network-online.target
 

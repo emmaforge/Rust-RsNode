@@ -41,7 +41,7 @@ usage() {
   cat <<'EOF'
 Usage: upgrade.sh [options]
 
-Upgrade the installed NodeRS binary in place.
+Upgrade the installed rsnode binary in place.
 Existing machine configs, certificates, ACME account files, and state are preserved.
 
 Options:
@@ -671,14 +671,14 @@ install_from_bundle() {
   runtime_binary="$(runtime_binary_path)"
 
   if ! "$staging_dir/noders" --version >/dev/null 2>&1; then
-    echo "Downloaded NodeRS binary does not run on this host; upgrade aborted, existing installation untouched." >&2
+    echo "Downloaded rsnode binary does not run on this host; upgrade aborted, existing installation untouched." >&2
     exit 1
   fi
   shopt -s nullglob
   for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
     if ! "$staging_dir/noders" config-check "$config_path" >/dev/null; then
       shopt -u nullglob
-      echo "Downloaded NodeRS binary rejects existing config $config_path; upgrade aborted, existing installation untouched." >&2
+      echo "Downloaded rsnode binary rejects existing config $config_path; upgrade aborted, existing installation untouched." >&2
       exit 1
     fi
   done
@@ -717,7 +717,7 @@ restart_active_units() {
 
   if [[ ${#DISCOVERED_UNITS[@]} -eq 0 ]]; then
     RESTART_STATE="no-services"
-    echo "Binary upgraded; no NodeRS ${SERVICE_MANAGER} units were found."
+    echo "Binary upgraded; no rsnode ${SERVICE_MANAGER} units were found."
     return 0
   fi
 
@@ -728,9 +728,9 @@ restart_active_units() {
   if [[ ${#RESTART_TARGET_UNITS[@]} -eq 0 ]]; then
     RESTART_STATE="no-active-services"
     if [[ "$SERVICE_MANAGER" == "openrc" ]]; then
-      echo "Binary upgraded; no enabled or running NodeRS services needed a restart."
+      echo "Binary upgraded; no enabled or running rsnode services needed a restart."
     else
-      echo "Binary upgraded; no active NodeRS services needed a restart."
+      echo "Binary upgraded; no active rsnode services needed a restart."
     fi
     return 0
   fi
@@ -796,7 +796,7 @@ restart_active_units() {
 print_summary() {
   local unit_name
   cat <<EOF
-Upgraded NodeRS
+Upgraded rsnode
   Binary: $(runtime_binary_path)
   Manager: $PREFIX/bin/noders
   Config: $CONFIG_DIR

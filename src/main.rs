@@ -21,22 +21,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const USAGE: &str = "\
-noders — NodeRS machine agent
+rsnode — Rust node agent
 
 Usage:
-  noders [config.toml]            Run the agent (default config: config.toml)
-  noders config-check [config]    Validate a config file and exit (0 = valid)
-  noders config check [config]    Same as config-check
-  noders config health-port [config]
+  rsnode [config.toml]            Run the agent (default config: config.toml)
+  rsnode config-check [config]    Validate a config file and exit (0 = valid)
+  rsnode config check [config]    Same as config-check
+  rsnode config health-port [config]
                                   Print the configured health-check port
-  noders config init --mode node|machine|standalone [flags]
+  rsnode config init --mode node|machine|standalone [flags]
                                   Generate an instance config (see --help there)
-  noders panel-check [config]     Check panel reachability and binding key, then exit
-  noders health [--port <port>] [config]
+  rsnode panel-check [config]     Check panel reachability and binding key, then exit
+  rsnode health [--port <port>] [config]
                                   Probe the local /healthz endpoint and exit
                                   (0 = ok or disabled, 1 = down)
-  noders --version                Show rsnode and Aerion kernel versions
-  noders --help                   Show this help
+  rsnode --version                Show rsnode and Aerion kernel versions
+  rsnode --help                   Show this help
 
 The agent serves GET /healthz -> {\"status\":\"ok\"} on 127.0.0.1:<health_port>
 (config field health_port, default 65530; 0 disables it).";
@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
                         .is_some_and(|arg| arg == "--help" || arg == "-h")
                     {
                         println!(
-                            "noders config init --mode node|machine|standalone --panel-url URL --token TOKEN [--node-id ID | --machine-id ID] [--output PATH] [--force]"
+                            "rsnode config init --mode node|machine|standalone --panel-url URL --token TOKEN [--node-id ID | --machine-id ID] [--output PATH] [--force]"
                         );
                         return Ok(());
                     }
@@ -86,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
                     Ok(())
                 }
                 _ => {
-                    eprintln!("usage: noders config <check|health-port|init> [config.toml]");
+                    eprintln!("usage: rsnode config <check|health-port|init> [config.toml]");
                     std::process::exit(2);
                 }
             };
@@ -106,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
     if argument == Some("--migrate-panel") {
         anyhow::ensure!(
             arguments.len() == 3,
-            "usage: noders --migrate-panel <existing-config.toml> <target-config.toml>"
+            "usage: rsnode --migrate-panel <existing-config.toml> <target-config.toml>"
         );
         return management::migrate_file(Path::new(&arguments[1]), Path::new(&arguments[2])).await;
     }

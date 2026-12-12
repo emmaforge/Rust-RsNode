@@ -219,7 +219,7 @@ test_management_script_filters_invalid_units() (
     NODERS_FAKE_SYSTEMCTL_LOG="$systemctl_log" \
     "$PREFIX/bin/noders" restart >"$stdout_path" 2>"$stderr_path"
 
-  assert_contains "Skipping invalid NodeRS service unit name" "$stderr_path" "management script did not report the invalid systemd unit name"
+  assert_contains "Skipping invalid rsnode service unit name" "$stderr_path" "management script did not report the invalid systemd unit name"
 
   expected="$(printf '[restart]\n[%s]' "$valid_unit")"
   actual="$(<"$systemctl_log")"
@@ -410,7 +410,7 @@ test_upgrade_skips_binary_self_copy() (
     exit 1
   fi
 
-  assert_contains "Upgraded NodeRS" "$stdout_path" "upgrade.sh did not finish successfully in binary self-copy scenario"
+  assert_contains "Upgraded rsnode" "$stdout_path" "upgrade.sh did not finish successfully in binary self-copy scenario"
 )
 
 test_noders_update_bootstraps_from_installed_support_dir() (
@@ -521,7 +521,7 @@ esac'
 
   # Non-interactive without the test override: xbnode-style hint, exit 0.
   printf '' | "$PREFIX/bin/noders" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "noders 交互菜单需要终端" "$stdout_path" "menu did not print non-interactive hint"
+  assert_contains "rsnode 交互菜单需要终端" "$stdout_path" "menu did not print non-interactive hint"
 
   # Piped menu walk: status, list, version, block-ads, block-rules
   # submenu, node-bind (plaintext refusal), kernel version, invalid, exit.
@@ -650,7 +650,7 @@ esac'
   make_fake_command "$PREFIX/lib/noders/noders" '#!/bin/sh
 printf "noders 0.1.56\naerion 0.1.0\n"'
   "$PREFIX/bin/noders" help >"$stdout_path" 2>"$stderr_path"
-  assert_contains "rsnode is an alias for noders" "$stdout_path" "noders help does not document the rsnode alias"
+  assert_contains "noders is a legacy alias for rsnode" "$stdout_path" "noders help does not document the rsnode alias"
 
   # No-arg rsnode opens the menu; non-terminal gets the rsnode hint.
   printf '' | "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
@@ -658,13 +658,13 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   printf '0\n' | PATH="$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
     NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
     "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "NodeRS 管理菜单" "$stdout_path" "rsnode did not open the menu"
+  assert_contains "rsnode 管理菜单" "$stdout_path" "rsnode did not open the menu"
   assert_contains "已退出菜单" "$stdout_path" "rsnode menu did not exit cleanly"
   # Menu subcommand and PATH invocation resolve the same manager.
   printf '0\n' | PATH="$PREFIX/bin:$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
     NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
     rsnode menu >"$stdout_path" 2>"$stderr_path"
-  assert_contains "NodeRS 管理菜单" "$stdout_path" "rsnode menu via PATH did not open the menu"
+  assert_contains "rsnode 管理菜单" "$stdout_path" "rsnode menu via PATH did not open the menu"
 
   # Subcommands dispatch through rsnode exactly as through noders.
   PATH="$fake_bin:$PATH" NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
@@ -739,7 +739,7 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   install -d "$PREFIX/bin"
   printf 'user-owned\n' > "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "not managed by NodeRS" "$stderr_path" "install did not warn about foreign rsnode file"
+  assert_contains "not managed by rsnode" "$stderr_path" "install did not warn about foreign rsnode file"
   assert_equals "user-owned" "$(<"$PREFIX/bin/rsnode")" "install clobbered a foreign rsnode file"
   remove_management_support >"$stdout_path" 2>"$stderr_path"
   assert_equals "user-owned" "$(<"$PREFIX/bin/rsnode")" "uninstall deleted a foreign rsnode file"
@@ -747,7 +747,7 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   rm -f "$PREFIX/bin/rsnode"
   ln -s /bin/true "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "not managed by NodeRS" "$stderr_path" "install did not warn about foreign rsnode symlink"
+  assert_contains "not managed by rsnode" "$stderr_path" "install did not warn about foreign rsnode symlink"
   assert_equals "/bin/true" "$(readlink "$PREFIX/bin/rsnode")" "install replaced a foreign rsnode symlink"
   remove_management_support >"$stdout_path" 2>"$stderr_path"
   assert_equals "/bin/true" "$(readlink "$PREFIX/bin/rsnode")" "uninstall deleted a foreign rsnode symlink"
@@ -755,7 +755,7 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   rm -f "$PREFIX/bin/rsnode"
   install -d "$PREFIX/bin/rsnode"
   install_management_support "$ROOT_DIR/scripts" >"$stdout_path" 2>"$stderr_path"
-  assert_contains "not managed by NodeRS" "$stderr_path" "install did not warn about rsnode directory"
+  assert_contains "not managed by rsnode" "$stderr_path" "install did not warn about rsnode directory"
   [[ -d "$PREFIX/bin/rsnode" && ! -e "$PREFIX/bin/rsnode/noders" ]] || {
     echo "install wrote into a foreign rsnode directory" >&2
     exit 1
