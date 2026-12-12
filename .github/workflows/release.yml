@@ -1,0 +1,56 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, suffix: linux-amd64 }
+          - { target: aarch64-unknown-linux-gnu, suffix: linux-arm64 }
+          - { target: x86_64-unknown-linux-musl, suffix: linux-amd64-musl }
+          - { target: aarch64-unknown-linux-musl, suffix: linux-arm64-musl }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cross linkers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
+      - run: cargo build --release --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      - run: bash scripts/package-release-bundle.sh --release-tag ${{ github.ref_name }} --target ${{ matrix.target }} --asset-suffix ${{ matrix.suffix }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsnode-${{ matrix.suffix }}
+          path: dist/*.tar.gz*
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Sign checksums (ed25519)
+        env:
+          UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY }}
+        run: |
+          cat *.sha256 > SHA256SUMS.txt
+          printf '%s' "$UPDATE_SIGNING_PRIVATE_KEY" > /tmp/signing.pem
+          openssl pkeyutl -sign -inkey /tmp/signing.pem -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          rm /tmp/signing.pem
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            *.tar.gz
+            *.tar.gz.sha256
+            SHA256SUMS.txt
+            SHA256SUMS.txt.sig
