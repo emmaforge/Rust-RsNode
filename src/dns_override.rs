@@ -360,7 +360,7 @@ impl DnsOverride {
     fn server_candidates(&self, host: &str) -> Vec<Option<SocketAddr>> {
         let host = normalize_host(host);
         for rule in &self.rules {
-            let matched = rule.domains.iter().any(|domain| *domain == host)
+            let matched = rule.domains.contains(&host)
                 || rule
                     .domain_suffixes
                     .iter()
@@ -370,10 +370,10 @@ impl DnsOverride {
                 return vec![server.addr];
             }
         }
-        if let Some(tag) = &self.final_tag {
-            if let Some(server) = self.servers.iter().find(|s| &s.tag == tag) {
-                return vec![server.addr];
-            }
+        if let Some(tag) = &self.final_tag
+            && let Some(server) = self.servers.iter().find(|s| &s.tag == tag)
+        {
+            return vec![server.addr];
         }
         // xray shape: try servers in listed order.
         self.servers.iter().map(|server| server.addr).collect()
@@ -540,10 +540,8 @@ fn parse_dns_response(
                 octets.copy_from_slice(rdata);
                 ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
             }
-            5 => {
-                if cname.is_none() {
-                    cname = read_name(packet, offset).ok();
-                }
+            5 if cname.is_none() => {
+                cname = read_name(packet, offset).ok();
             }
             _ => {}
         }

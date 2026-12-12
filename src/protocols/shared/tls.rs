@@ -28,7 +28,7 @@ pub enum TlsMaterialSource {
     Acme {
         cert_path: PathBuf,
         key_path: PathBuf,
-        config: acme::AcmeConfig,
+        config: Box<acme::AcmeConfig>,
     },
 }
 

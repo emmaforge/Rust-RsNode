@@ -92,11 +92,11 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
             }
             _ = ticker.tick() => {}
         }
-        if let Some(result) = &receipt {
-            if deliver_receipt(result).await.is_ok() {
-                fs::remove_file(&receipt_path).await?;
-                receipt = None;
-            }
+        if let Some(result) = &receipt
+            && deliver_receipt(result).await.is_ok()
+        {
+            fs::remove_file(&receipt_path).await?;
+            receipt = None;
         }
 
         let local_raw = match fs::read_to_string(path).await {
@@ -397,10 +397,10 @@ async fn write_atomic(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
     }
     fs::rename(&temporary, path).await?;
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(directory) = std::fs::File::open(parent) {
-            directory.sync_all()?;
-        }
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        directory.sync_all()?;
     }
     Ok(())
 }

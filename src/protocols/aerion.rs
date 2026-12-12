@@ -25,6 +25,8 @@ use super::shared::{EffectiveTlsConfig, aerion_ech_keys, effective_listen_ip, tl
 use runner::{RunningServer, spawn_running_server};
 use users::{core_users, credentials_for_server, mieru_identity, split_primary};
 
+type WatchedTlsFiles = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
+
 pub struct ServerController {
     protocol: ProtocolKind,
     accounting: Arc<Accounting>,
@@ -48,7 +50,7 @@ pub struct ServerController {
     /// older list win and resurrect a removed (quota-exhausted)
     /// user until the next sync.
     replace_lock: AsyncMutex<()>,
-    watched_tls_files: Mutex<Vec<(PathBuf, Option<(u64, SystemTime)>)>>,
+    watched_tls_files: Mutex<WatchedTlsFiles>,
     inner: AsyncMutex<Option<RunningServer>>,
     routing: RoutingConfig,
     geo_dir: PathBuf,
@@ -1079,7 +1081,7 @@ async fn build_naive_config(
     let (primary, extra) = split_primary(credentials_for_server(ProtocolKind::Naive, users)?)?;
     let (username, password) = primary
         .split_once(':')
-        .with_context(|| format!("Naive primary credential must be username:password"))?;
+        .with_context(|| "Naive primary credential must be username:password".to_string())?;
     Ok(BuiltServerConfig::Naive(::aerion::NaiveServerConfig {
         listen: listen_addr(remote)?,
         username: username.to_string(),
@@ -1373,7 +1375,7 @@ async fn build_vmess_config(
         None
     };
     let (cert_path, key_path, certificates, key) = if let Some(tls) = tls.as_ref() {
-        let identity = aerion_tls_identity(&tls, "VMess").await?;
+        let identity = aerion_tls_identity(tls, "VMess").await?;
         (
             Some(identity.cert_path),
             Some(identity.key_path),
@@ -1537,41 +1539,41 @@ fn parse_multiplex(
             ensure!(number >= 0, "multiplex.{field} must not be negative");
         }
     }
-    if let Some(brutal) = object.get("brutal") {
-        if !brutal.is_null() {
-            let brutal = brutal
-                .as_object()
-                .with_context(|| format!("multiplex.brutal must be an object, got {brutal}"))?;
-            for key in brutal.keys() {
-                ensure!(
-                    matches!(key.as_str(), "enabled" | "up_mbps" | "down_mbps"),
-                    "multiplex.brutal field {key} is not supported"
-                );
+    if let Some(brutal) = object.get("brutal")
+        && !brutal.is_null()
+    {
+        let brutal = brutal
+            .as_object()
+            .with_context(|| format!("multiplex.brutal must be an object, got {brutal}"))?;
+        for key in brutal.keys() {
+            ensure!(
+                matches!(key.as_str(), "enabled" | "up_mbps" | "down_mbps"),
+                "multiplex.brutal field {key} is not supported"
+            );
+        }
+        options.brutal_enabled = match brutal.get("enabled") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(other) => {
+                bail!("multiplex.brutal.enabled must be a boolean, got {other}")
             }
-            options.brutal_enabled = match brutal.get("enabled") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(value)) => *value,
-                Some(other) => {
-                    bail!("multiplex.brutal.enabled must be a boolean, got {other}")
+        };
+        for (field, slot) in [
+            ("up_mbps", &mut options.brutal_up_mbps),
+            ("down_mbps", &mut options.brutal_down_mbps),
+        ] {
+            if let Some(value) = brutal.get(field) {
+                if value.is_null() {
+                    continue;
                 }
-            };
-            for (field, slot) in [
-                ("up_mbps", &mut options.brutal_up_mbps),
-                ("down_mbps", &mut options.brutal_down_mbps),
-            ] {
-                if let Some(value) = brutal.get(field) {
-                    if value.is_null() {
-                        continue;
-                    }
-                    let number = value.as_i64().with_context(|| {
-                        format!("multiplex.brutal.{field} must be an integer, got {value}")
-                    })?;
-                    ensure!(
-                        (0..=u32::MAX as i64).contains(&number),
-                        "multiplex.brutal.{field} is out of range"
-                    );
-                    *slot = number as u32;
-                }
+                let number = value.as_i64().with_context(|| {
+                    format!("multiplex.brutal.{field} must be an integer, got {value}")
+                })?;
+                ensure!(
+                    (0..=u32::MAX as i64).contains(&number),
+                    "multiplex.brutal.{field} is out of range"
+                );
+                *slot = number as u32;
             }
         }
     }
@@ -1689,7 +1691,7 @@ fn validate_naive_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> {
 
 fn validate_trojan_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> {
     ensure!(
-        matches!(remote.tls_mode(), 0 | 1 | 2),
+        matches!(remote.tls_mode(), 0..=2),
         "Xboard tls mode {} is not supported for Trojan nodes",
         remote.tls_mode()
     );
@@ -1716,7 +1718,7 @@ fn validate_tuic_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> {
 }
 
 fn validate_vless_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> {
-    if !matches!(remote.tls_mode(), 0 | 1 | 2) {
+    if !matches!(remote.tls_mode(), 0..=2) {
         bail!(
             "Xboard tls mode {} is not supported for VLESS nodes",
             remote.tls_mode()

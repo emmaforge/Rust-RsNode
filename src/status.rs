@@ -217,7 +217,7 @@ mod linux {
             .filter(|line| {
                 line.starts_with("cpu") && line[3..].starts_with(|c: char| c.is_ascii_digit())
             })
-            .filter_map(|line| parse_cpu_line(line))
+            .filter_map(parse_cpu_line)
             .collect()
     }
 
@@ -266,7 +266,8 @@ mod linux {
         let sampler = SAMPLER.get_or_init(|| Mutex::new(None));
         let mut previous = sampler.lock().expect("net sampler poisoned");
         let now = std::time::Instant::now();
-        let speed = match previous.replace((now, rx, tx)) {
+
+        match previous.replace((now, rx, tx)) {
             Some((at, prev_rx, prev_tx)) => {
                 let elapsed = now.duration_since(at).as_secs_f64();
                 if elapsed > 0.0 {
@@ -279,8 +280,7 @@ mod linux {
                 }
             }
             None => NetSpeedStat::default(),
-        };
-        speed
+        }
     }
 
     /// Sum rx/tx bytes over non-loopback interfaces.

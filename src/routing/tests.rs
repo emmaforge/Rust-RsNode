@@ -18,8 +18,8 @@ fn temp_geo_dir() -> PathBuf {
 }
 
 fn copy_fixture(dir: &Path, name: &str) {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../Aerion/src/srs/testdata/geosite-category-ads-all.srs");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/geosite-category-ads-all.srs");
     std::fs::copy(&fixture, dir.join(name)).expect("copy srs fixture");
 }
 

@@ -721,10 +721,10 @@ impl Outbox {
         drop(file);
         fs::rename(temporary, &self.path).await?;
         #[cfg(unix)]
-        if let Some(parent) = self.path.parent() {
-            if let Ok(directory) = std::fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
+        if let Some(parent) = self.path.parent()
+            && let Ok(directory) = std::fs::File::open(parent)
+        {
+            let _ = directory.sync_all();
         }
         Ok(())
     }

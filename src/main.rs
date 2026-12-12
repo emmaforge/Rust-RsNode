@@ -505,10 +505,10 @@ async fn health_supervisor(config_path: PathBuf, initial_port: u16) {
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Ok(raw) = tokio::fs::read_to_string(&config_path).await {
-            if let Ok(config) = config::AppConfig::parse(&config_path, &raw) {
-                desired_port = config.health_port;
-            }
+        if let Ok(raw) = tokio::fs::read_to_string(&config_path).await
+            && let Ok(config) = config::AppConfig::parse(&config_path, &raw)
+        {
+            desired_port = config.health_port;
         }
     }
 }

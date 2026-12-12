@@ -961,10 +961,7 @@ impl MachinePanelClient {
         })
     }
 
-    pub fn machine_id(&self) -> i64 {
-        self.machine_id
-    }
-
+    #[cfg(test)]
     pub fn mode(&self) -> BindingMode {
         self.mode
     }

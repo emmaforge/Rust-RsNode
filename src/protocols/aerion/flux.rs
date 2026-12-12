@@ -383,7 +383,7 @@ pub(super) async fn build_config(
 
         let mut new_ports_for_listener = Vec::new();
         for port in ports {
-            for ((other_ip, other_port, other_udp), _) in &seen_bindings {
+            for (other_ip, other_port, other_udp) in seen_bindings.keys() {
                 if *other_port == port
                     && *other_udp == is_udp
                     && *other_ip != listen_ip

@@ -140,7 +140,7 @@ impl EffectiveTlsConfig {
                     source: tls::TlsMaterialSource::Acme {
                         cert_path,
                         key_path,
-                        config: acme::AcmeConfig {
+                        config: Box::new(acme::AcmeConfig {
                             directory_url: cert_config.directory_url().to_string(),
                             email: cert_config.email().to_string(),
                             domains,
@@ -150,7 +150,7 @@ impl EffectiveTlsConfig {
                                 normalized_cert_mode.as_str(),
                                 cert_config,
                             )?,
-                        },
+                        }),
                     },
                     ech: effective_ech_config(remote)?,
                     reality: effective_reality_config(remote)?,
@@ -647,8 +647,8 @@ pub(crate) fn effective_reality_config(
             .context("decode Xboard reality_settings.private_key")?,
         short_ids,
         max_time_diff_secs: reality_max_time_diff_secs(&settings)?,
-        min_client_version: min_client_version,
-        max_client_version: max_client_version,
+        min_client_version,
+        max_client_version,
     }))
 }
 
@@ -710,7 +710,7 @@ fn decode_reality_short_id(hex: &str) -> anyhow::Result<[u8; 8]> {
         "REALITY short_id must be at most 16 hex characters"
     );
     ensure!(
-        hex.len() % 2 == 0,
+        hex.len().is_multiple_of(2),
         "REALITY short_id must contain an even number of hex characters"
     );
     let mut short_id = [0u8; 8];

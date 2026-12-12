@@ -181,10 +181,6 @@ impl MachineRuntime {
         self.panel.as_ref()
     }
 
-    pub(crate) fn mode(&self) -> RuntimeMode {
-        self.mode
-    }
-
     async fn initialize(self: &Arc<Self>) -> anyhow::Result<()> {
         match self.mode {
             RuntimeMode::Standalone => return self.initialize_standalone().await,
@@ -1081,7 +1077,8 @@ impl ManagedNode {
                 .last_speed_sample
                 .lock()
                 .expect("speed sample lock poisoned");
-            let speeds = match sample.replace((now, drained_up, drained_down)) {
+
+            match sample.replace((now, drained_up, drained_down)) {
                 Some((at, prev_up, prev_down)) => {
                     let elapsed = now.duration_since(at).as_secs_f64();
                     if elapsed > 0.0 {
@@ -1094,8 +1091,7 @@ impl ManagedNode {
                     }
                 }
                 None => (0.0, 0.0),
-            };
-            speeds
+            }
         };
         let mut metrics = serde_json::Map::new();
         let mut put = |key: &str, value: serde_json::Value| {
