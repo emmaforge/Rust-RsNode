@@ -1,0 +1,45 @@
+# Local health-check port: GET http://127.0.0.1:<health_port>/healthz
+# returns {"status":"ok"}. Set to 0 to disable the endpoint.
+health_port = 65530
+
+# Adaptive traffic reporting (default true): if the panel marks any
+# user on a node near quota (<5% remaining), that node reports
+# traffic every 10s instead of the push interval (default 60s) so
+# quota cutoff lands sooner. Set false for a fixed push interval.
+# adaptive_traffic_reporting = true
+
+# Machine mode (default): bind a panel machine; all its nodes sync.
+[panel]
+type = "xboard"
+api = "https://xboard.example.com"
+key = "replace-me"
+machine_id = 1
+
+# Node mode: bind a single node with the panel server_token instead.
+# Replace machine_id above with node_id (exactly one of the two):
+#   key = "<server_token>"
+#   node_id = 7
+#   node_type = "vless"   # optional type hint
+# Panel addresses must use https:// unless allow_insecure_panel = true
+# is set explicitly (local testing only).
+
+# Standalone local mode: no panel at all. Remove the [panel] section
+# and define the node and its users locally (YAML configs in xbnode
+# shape are also accepted: rename this file to .yaml and use
+# standalone:/kernel:/panel: sections):
+# [standalone]
+# enabled = true
+# [standalone.node]
+# protocol = "vless"
+# server_port = 8443
+# tls = 0
+# [[standalone.users]]
+# id = 1
+# uuid = "11111111-1111-1111-1111-111111111111"
+
+# Operator routing overrides (never overwritten by the panel):
+# [routing]
+# block_ads = false
+# custom_config = "custom.json"  # sing-box/xray JSON or YAML:
+#                                # dns / outbounds / route.rules merge
+#                                # behind the private-IP and block rules
