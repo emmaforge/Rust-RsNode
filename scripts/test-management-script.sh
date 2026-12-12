@@ -1548,8 +1548,68 @@ echo "helper-openrc $* env-key=${NODERS_PANEL_KEY:+set}"'
   }
 )
 
+
+test_install_only_no_binding() (
+  local tmp_root bundle_root stdout_path stderr_path
+  tmp_root="$(mktemp -d)"
+  trap 'rm -rf "$tmp_root"' EXIT
+  bundle_root="$tmp_root/bundle"
+  prepare_fake_release_bundle "$bundle_root"
+  stdout_path="$tmp_root/stdout"
+  stderr_path="$tmp_root/stderr"
+
+  # xbnode pattern: no binding arguments installs binary + manager
+  # only, prompts for nothing (stdin closed), writes no instance
+  # config, and tells the user to bind from the rsnode menu.
+  bash "$bundle_root/install.sh" \
+    --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+    --no-service </dev/null >"$stdout_path" 2>"$stderr_path"
+  assert_contains "仅安装二进制，未绑定面板" "$stdout_path" "install-only summary missing"
+  assert_contains "选 1 绑定节点" "$stdout_path" "install-only node bind hint missing"
+  assert_contains "选 2 绑定机器" "$stdout_path" "install-only machine bind hint missing"
+  [[ -x "$tmp_root/prefix/lib/noders/noders" ]] || {
+    echo "install-only did not install the binary" >&2
+    exit 1
+  }
+  [[ -x "$tmp_root/prefix/bin/rsnode" && -x "$tmp_root/prefix/bin/noders" ]] || {
+    echo "install-only did not install the rsnode manager" >&2
+    exit 1
+  }
+  if compgen -G "$tmp_root/config/machines/*.toml" >/dev/null; then
+    echo "install-only wrote an instance config without a binding" >&2
+    exit 1
+  fi
+
+  # Re-running install-only preserves an existing instance config.
+  install -d "$tmp_root/config/machines"
+  printf '[panel]\ntype = "xboard"\n' > "$tmp_root/config/machines/keep.toml"
+  bash "$bundle_root/install.sh" \
+    --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+    --no-service </dev/null >"$stdout_path" 2>"$stderr_path"
+  assert_contains "已有实例配置已保留" "$stdout_path" "install-only preserved-config note missing"
+  [[ -f "$tmp_root/config/machines/keep.toml" ]] || {
+    echo "install-only removed an existing instance config" >&2
+    exit 1
+  }
+
+  # Partial binding info is still refused, not treated as install-only.
+  if bash "$bundle_root/install.sh" \
+      --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+      --api https://panel.example.com --no-service </dev/null >"$stdout_path" 2>"$stderr_path"; then
+    echo "install accepted a partial binding (api without key/id)" >&2
+    exit 1
+  fi
+  if bash "$bundle_root/install.sh" \
+      --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+      --node-type vless --no-service </dev/null >"$stdout_path" 2>"$stderr_path"; then
+    echo "install accepted --node-type without a node binding" >&2
+    exit 1
+  fi
+)
+
 main() {
   test_validate_args
+  test_install_only_no_binding
   test_install_common_defaults_service_names
   test_management_script_filters_invalid_units
   test_upgrade_migrates_legacy_layout

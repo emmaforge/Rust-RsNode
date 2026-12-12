@@ -59,6 +59,9 @@ Install mode:
   This installer is for Alpine/OpenRC or other non-systemd Linux hosts.
   It downloads the Linux release bundle automatically, writes configs under
   /etc/noders/anytls, creates OpenRC service scripts, enables them, and starts them.
+  With no binding arguments it installs the binary and the rsnode manager
+  only (xbnode-style "install first, bind later"): afterwards run `rsnode`
+  and pick menu 1 (bind node) or 2 (bind machine).
 
 Uninstall mode:
   Pass `--uninstall` to remove one instance or the whole installation.
@@ -644,12 +647,19 @@ install_from_bundle() {
   staging_dir="$1"
 
   validate_bundle_panels "$staging_dir"
-  validate_panel_bindings "$staging_dir"
+  if [[ "${INSTALL_ONLY:-0}" -ne 1 ]]; then
+    validate_panel_bindings "$staging_dir"
+  fi
 
   ensure_directories
   install_management_support "$staging_dir"
   install -m 0755 "$staging_dir/noders" "$(runtime_binary_path)"
   rm -f "$PREFIX/bin/${SERVICE_NAME}-anytls"
+  if [[ "${INSTALL_ONLY:-0}" -eq 1 ]]; then
+    print_summary
+    print_bind_later_guidance
+    return
+  fi
   write_xboard_configs "$staging_dir"
   install_service
   if [[ "$SERVICES_STARTED" -eq 1 ]] && ! wait_for_generated_health; then
