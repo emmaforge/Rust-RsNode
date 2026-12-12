@@ -660,7 +660,7 @@ noders is a legacy alias for rsnode (same manager script);
 every command below works under either name.
 
 With no command, rsnode opens the interactive numbered menu
-(xbnode-style, items 0-18) on a terminal.
+(xbnode-style, items 0-17) on a terminal.
 
 Commands:
   menu
@@ -1219,7 +1219,11 @@ format_service_status() {
 
 colorize_status() {
   # $1 = text, $2 = green|red|none; colors only on a real terminal.
-  if ! menu_is_tty; then
+  # Callers run this inside $(...), where stdout is a pipe and -t 1
+  # always fails, so print_menu_status_lines decides once on the real
+  # stdout and passes the verdict via RSNODE_MENU_COLOR (mirrors
+  # xbnode menuOutputIsTerminal on the actual output writer).
+  if [[ "${RSNODE_MENU_COLOR:-}" != "1" ]]; then
     printf '%s' "$1"
     return
   fi
@@ -1234,6 +1238,8 @@ colorize_status() {
 # lines report the persisted [routing] toggles across instances.
 print_menu_status_lines() {
   local unit state any_active=0 any_enabled=0 status autostart
+  # Decide color on the real stdout before any $(...) substitution.
+  if [[ -t 1 ]]; then RSNODE_MENU_COLOR=1; else RSNODE_MENU_COLOR=0; fi
   discover_units
   for unit in "${DISCOVERED_UNITS[@]}"; do
     state="$(unit_active_state "$unit")"
@@ -1291,16 +1297,15 @@ print_menu() {
   printf '  %2d. %s%s\n' 6  "查看服务状态    " "服务、健康检查与实例一览"
   printf '  %2d. %s%s\n' 7  "查看实例列表    " "列出已绑定的节点/机器实例"
   printf '  %2d. %s%s\n' 8  "查看实时日志    " "跟随输出服务日志，按 Ctrl+C 退出（将结束菜单程序）"
-  printf '  %2d. %s%s\n' 9  "查看版本        " "显示 rsnode 版本"
-  printf '  %2d. %s%s\n' 10 "查看内核版本    " "显示 Aerion 内核与 rsnode 版本"
-  printf '  %2d. %s%s\n' 11 "更新到最新版    " "从发布页下载最新版并替换二进制（需确认）"
-  printf '  %2d. %s%s\n' 12 "卸载            " "停止并删除服务与二进制，可选清除配置（需确认）"
-  printf '  %2d. %s%s\n' 13 "开启开机自启    " "设置 rsnode 开机自启"
-  printf '  %2d. %s%s\n' 14 "关闭开机自启    " "取消 rsnode 开机自启"
-  printf '  %2d. %s%s\n' 15 "删除实例        " "删除一个已绑定的节点/机器实例"
-  printf '  %2d. %s%s\n' 16 "去广告开关      " "查看当前状态并一键开启/关闭广告拦截（需重启）"
-  printf '  %2d. %s%s\n' 17 "更新广告规则    " "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"
-  printf '  %2d. %s%s\n' 18 "路由禁止规则    " "查看并切换六条路由禁止规则（需重启）"
+  printf '  %2d. %s%s\n' 9  "查看内核版本    " "显示 Aerion 内核版本"
+  printf '  %2d. %s%s\n' 10 "更新到最新版    " "从发布页下载最新版并替换二进制（需确认）"
+  printf '  %2d. %s%s\n' 11 "卸载            " "停止并删除服务与二进制，可选清除配置（需确认）"
+  printf '  %2d. %s%s\n' 12 "开启开机自启    " "设置 rsnode 开机自启"
+  printf '  %2d. %s%s\n' 13 "关闭开机自启    " "取消 rsnode 开机自启"
+  printf '  %2d. %s%s\n' 14 "删除实例        " "删除一个已绑定的节点/机器实例"
+  printf '  %2d. %s%s\n' 15 "去广告开关      " "查看当前状态并一键开启/关闭广告拦截（需重启）"
+  printf '  %2d. %s%s\n' 16 "更新广告规则    " "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"
+  printf '  %2d. %s%s\n' 17 "路由禁止规则    " "查看并切换六条路由禁止规则（需重启）"
   printf '  %2d. %s\n' 0 "退出菜单"
   echo "============================================================="
   print_menu_status_lines
@@ -1897,8 +1902,11 @@ menu_bind_machine() {
   return "$status"
 }
 
-# Menu 10 / `rsnode kernel`: rsnode is single-kernel (Aerion), so
-# instead of xbnode's kernel switch this shows both versions. The
+# Menu 9 / `rsnode kernel`: rsnode is single-kernel (Aerion), so
+# instead of xbnode's kernel switch this shows the kernel version
+# xbnode's 查看版本 item was removed at DTRT request as it
+# conflicted with this item; kernel version is the one kept,
+# and later items renumbered sequentially (no gaps). The
 # binary prints "noders <ver>" then "aerion <ver>"; an older binary
 # without the aerion line is reported as unknown rather than guessed.
 show_kernel_version() {
@@ -1916,7 +1924,6 @@ show_kernel_version() {
   else
     echo "Aerion 内核版本：未知（当前二进制未提供，更新 rsnode 后可见）"
   fi
-  echo "rsnode 版本：${rsnode_version:-未知}"
 }
 
 menu_uninstall() {
@@ -2312,7 +2319,7 @@ update_ads_data() {
     return 1
   fi
   if [[ "$enabled_any" -eq 0 ]]; then
-    echo "没有已开启去广告的实例，跳过更新（先用菜单 16 或 block-ads on 开启）。"
+    echo "没有已开启去广告的实例，跳过更新（先用菜单 15 或 block-ads on 开启）。"
     return 0
   fi
   if [[ "$changed" -eq 1 ]]; then
@@ -2527,9 +2534,8 @@ menu_dispatch() {
       show_logs --follow
       echo "查看日志结束。"
       ;;
-    9) show_version ;;
-    10) show_kernel_version ;;
-    11)
+    9) show_kernel_version ;;
+    10)
       status=0
       confirm_prompt "确认更新到最新版吗？更新会替换二进制并重启服务，失败时自动回滚" || status=$?
       if [[ "$status" -ne 0 ]]; then
@@ -2542,19 +2548,19 @@ menu_dispatch() {
       run_update
       echo "更新完成，请重新运行 $PROG_NAME 打开菜单。"
       ;;
-    12) menu_uninstall ;;
-    13)
+    11) menu_uninstall ;;
+    12)
       set_autostart enable && echo "已开启开机自启。"
       ;;
-    14)
+    13)
       set_autostart disable && echo "已关闭开机自启。"
       ;;
-    15) menu_remove_instance ;;
-    16) menu_toggle_block_ads ;;
-    17) menu_update_ads ;;
-    18) menu_block_rules ;;
+    14) menu_remove_instance ;;
+    15) menu_toggle_block_ads ;;
+    16) menu_update_ads ;;
+    17) menu_block_rules ;;
     *)
-      echo "无效的选择，请输入 0-18 的编号。"
+      echo "无效的选择，请输入 0-17 的编号。"
       return 0
       ;;
   esac
@@ -2574,7 +2580,7 @@ interactive_menu() {
   fi
   while true; do
     print_menu
-    if ! menu_read "请输入选项编号 [0-18]：" choice; then
+    if ! menu_read "请输入选项编号 [0-17]：" choice; then
       echo "已退出菜单。"
       return 0
     fi

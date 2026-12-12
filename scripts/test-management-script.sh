@@ -526,13 +526,13 @@ esac'
   # Piped menu walk: status, list, version, block-ads, block-rules
   # submenu, node-bind (plaintext refusal), kernel version, invalid, exit.
   # Each action is followed by the pause prompt (empty line = back).
-  printf '6\n\n7\n\n9\n\n16\n\n\n18\n\n0\n\n1\nhttp://panel.example.com\n\n10\n\n99\n\n0\n' \
+  printf '6\n\n7\n\n9\n\n15\n\n\n17\n\n0\n\n1\nhttp://panel.example.com\n\n9\n\n99\n\n0\n' \
     | PATH="$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
       NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/noders" >"$stdout_path" 2>"$stderr_path"
   local title
   for title in 安装/绑定节点 绑定机器 启动服务 停止服务 重启服务 查看服务状态 \
-      查看实例列表 查看实时日志 查看版本 查看内核版本 更新到最新版 卸载 \
+      查看实例列表 查看实时日志 查看内核版本 更新到最新版 卸载 \
       开启开机自启 关闭开机自启 删除实例 去广告开关 更新广告规则 \
       路由禁止规则 退出菜单; do
     assert_contains "$title" "$stdout_path" "menu missing item: $title"
@@ -540,15 +540,13 @@ esac'
   assert_contains "rsnode 状态：运行中" "$stdout_path" "menu status line wrong"
   assert_contains "是否开机自启：是" "$stdout_path" "menu autostart line wrong"
   assert_contains "https://panel.example.com" "$stdout_path" "list did not show panel api"
-  assert_contains "noders 0.1.56" "$stdout_path" "version item did not show version"
-  assert_contains "Aerion 内核版本：0.1.0" "$stdout_path" "menu 10 did not show kernel version"
-  assert_contains "rsnode 版本：0.1.56" "$stdout_path" "menu 10 did not show rsnode version"
+  assert_contains "Aerion 内核版本：0.1.0" "$stdout_path" "menu 9 did not show kernel version"
   assert_contains "1. 1-123456789（机器，面板 https://panel.example.com，machine_id 1）" "$stdout_path" "instance picker not numbered"
   assert_contains "0. 全部实例" "$stdout_path" "instance picker missing all option"
-  assert_contains "去广告：开启" "$stdout_path" "menu 16 did not toggle ads on"
+  assert_contains "去广告：开启" "$stdout_path" "menu 15 did not toggle ads on"
   assert_contains "block_ads = true" "$CONFIG_DIR/machines/1-123456789.toml" "ads toggle not persisted"
   assert_contains "systemctl restart" "$tmp_root/systemctl.log" "ads toggle did not restart service"
-  assert_contains "无效的选择，请输入 0-18 的编号" "$stdout_path" "invalid choice not reported"
+  assert_contains "无效的选择，请输入 0-17 的编号" "$stdout_path" "invalid choice not reported"
   assert_contains "已退出菜单" "$stdout_path" "menu did not exit cleanly"
   if grep -Fq "super-secret-machine-key" "$stdout_path" "$stderr_path"; then
     echo "menu output leaked the machine key" >&2
@@ -564,7 +562,7 @@ api = "https://panel2.example.com"
 key = "second-secret-machine-key"
 machine_id = 2
 EOF2
-  printf '16\n2\n\n18\n2-987654321\n3\n\n0\n' \
+  printf '15\n2\n\n17\n2-987654321\n3\n\n0\n' \
     | PATH="$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
       NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/noders" >"$stdout_path" 2>"$stderr_path"
@@ -587,6 +585,23 @@ EOF2
       NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/noders" >"$stdout_path" 2>"$stderr_path"
   assert_contains "面板地址必须以 https:// 开头" "$stderr_path" "bind accepted plaintext panel api"
+
+  # Real terminal (pty): status values must carry ANSI colors. The
+  # colorize helper runs inside $(...), so this guards against
+  # deciding tty-ness on the substituted pipe instead of real stdout.
+  if command -v script >/dev/null 2>&1; then
+    printf '0\n' | PATH="$fake_bin:$PATH" \
+      NODERS_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+      script -qec "$PREFIX/bin/noders" /dev/null >"$stdout_path" 2>"$stderr_path"
+    if ! grep -q $'\033\\[32m' "$stdout_path"; then
+      echo "menu status not green on a real terminal" >&2
+      exit 1
+    fi
+    if ! grep -q $'\033\\[31m' "$stdout_path"; then
+      echo "menu status not red on a real terminal" >&2
+      exit 1
+    fi
+  fi
 
   # EOF at the menu prompt exits cleanly instead of looping.
   printf '' | PATH="$fake_bin:$PATH" NODERS_MENU_FORCE=1 \
@@ -681,7 +696,6 @@ printf "noders 0.1.56\naerion 0.1.0\n"'
   assert_contains "aerion 0.1.0" "$stdout_path" "rsnode version missing kernel version"
   "$PREFIX/bin/rsnode" kernel >"$stdout_path" 2>"$stderr_path"
   assert_contains "Aerion 内核版本：0.1.0" "$stdout_path" "rsnode kernel wrong"
-  assert_contains "rsnode 版本：0.1.56" "$stdout_path" "rsnode kernel missing rsnode version"
   "$PREFIX/bin/rsnode" block-ads >"$stdout_path" 2>"$stderr_path"
   assert_contains "去广告（ads）：已关闭" "$stdout_path" "rsnode block-ads status wrong"
   "$PREFIX/bin/rsnode" block-rules >"$stdout_path" 2>"$stderr_path"
@@ -1136,17 +1150,17 @@ esac'
   }
 
   # Menu 12: choose purge, then cancel at the final confirmation.
-  printf '12\ny\nn\n\n0\n' | run_menu >"$stdout_path" 2>"$stderr_path"
-  assert_contains "清除后所有绑定配置和密钥都将丢失" "$stdout_path" "menu 12 did not ask purge vs preserve"
-  assert_contains "已取消" "$stdout_path" "menu 12 cancel not reported"
+  printf '11\ny\nn\n\n0\n' | run_menu >"$stdout_path" 2>"$stderr_path"
+  assert_contains "清除后所有绑定配置和密钥都将丢失" "$stdout_path" "menu 11 did not ask purge vs preserve"
+  assert_contains "已取消" "$stdout_path" "menu 11 cancel not reported"
   [[ -f "$config_path" && -f "$unit_path" ]] || {
     echo "cancelled menu uninstall removed files" >&2
     exit 1
   }
 
   # Menu 12: preserve config (default No), confirm uninstall.
-  printf '12\n\ny\n' | run_menu >"$stdout_path" 2>"$stderr_path"
-  assert_contains "配置将保留" "$stdout_path" "menu 12 preserve message missing"
+  printf '11\n\ny\n' | run_menu >"$stdout_path" 2>"$stderr_path"
+  assert_contains "配置将保留" "$stdout_path" "menu 11 preserve message missing"
   assert_contains "Config preserved" "$stdout_path" "preserve uninstall summary missing"
   [[ -f "$config_path" && -f "$STATE_DIR/state.txt" ]] || {
     echo "preserve uninstall deleted config or state" >&2
