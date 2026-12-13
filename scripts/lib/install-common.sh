@@ -4008,9 +4008,12 @@ cmd_config() {
         # The manager runs as root but the service runs as
         # $SERVICE_USER; a root-owned 0600 config makes the
         # service crash-loop with Permission denied.
-        if [[ "$(id -u)" -eq 0 ]] && id "$SERVICE_USER" >/dev/null 2>&1; then
-          chown "$SERVICE_USER":"$SERVICE_GROUP" "$output" 2>/dev/null || true
-          chown "$SERVICE_USER":"$SERVICE_GROUP" "$(dirname "$output")" 2>/dev/null || true
+        local svc_user="${SERVICE_USER:-rsnode}" svc_group="${SERVICE_GROUP:-rsnode}"
+        if [[ "$(id -u)" -eq 0 ]] && id "$svc_user" >/dev/null 2>&1; then
+          chown "$svc_user":"$svc_group" "$output" 2>/dev/null || true
+          case "$output" in
+            "${CONFIG_DIR%/}"/*) chown "$svc_user":"$svc_group" "$(dirname "$output")" 2>/dev/null || true ;;
+          esac
         fi
       fi
       if [[ "$status" -eq 0 && -n "$instance_id" ]]; then
