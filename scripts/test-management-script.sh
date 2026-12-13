@@ -634,6 +634,49 @@ EOF2
     exit 1
   fi
 
+  # Block-rule multi-select: several numbers at once, all on, one
+  # restart for the whole batch (not one per rule).
+  local restarts_before restarts_after
+  restarts_before="$(grep -c 'systemctl restart' "$tmp_root/systemctl.log")"
+  printf '17\n0\n1 3,5 on\n\n0\n' \
+    | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
+      RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+      "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
+  assert_contains "已选 3 条" "$stdout_path" "multi-select did not report 3 rules"
+  for cfg in "$CONFIG_DIR/machines/1-123456789.toml" "$CONFIG_DIR/machines/2-987654321.toml"; do
+    assert_contains "block_bt_proto = true" "$cfg" "multi-select on missed bt-proto in $cfg"
+    assert_contains "block_smtp = true" "$cfg" "multi-select on missed smtp in $cfg"
+    assert_contains "block_competitor = true" "$cfg" "multi-select on missed competitor in $cfg"
+  done
+  restarts_after="$(grep -c 'systemctl restart' "$tmp_root/systemctl.log")"
+  if [[ "$restarts_after" -ne $((restarts_before + 1)) ]]; then
+    echo "multi-select restarted $((restarts_after - restarts_before)) times, want exactly 1" >&2
+    exit 1
+  fi
+  # Range selection + action prompt "2" = all off for the range only.
+  printf '17\n0\n2-4\n2\n\n0\n' \
+    | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
+      RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+      "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
+  assert_contains "block_smtp = false" "$CONFIG_DIR/machines/1-123456789.toml" "range all-off missed smtp"
+  assert_contains "block_bt_proto = true" "$CONFIG_DIR/machines/1-123456789.toml" "range all-off touched bt-proto"
+  assert_contains "block_competitor = true" "$CONFIG_DIR/machines/1-123456789.toml" "range all-off touched competitor"
+  # Invalid selection re-prompts instead of applying anything; 0 backs out.
+  printf '17\n0\n99\n0\n\n0\n' \
+    | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
+      RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+      "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
+  assert_contains "输入无效" "$stdout_path" "invalid multi-select not reported"
+  assert_contains "block_bt_proto = true" "$CONFIG_DIR/machines/1-123456789.toml" "invalid multi-select changed config"
+  # all off clears every routing toggle including ads.
+  printf '17\n0\nall off\n\n0\n' \
+    | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
+      RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
+      "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
+  assert_contains "已选 7 条" "$stdout_path" "all did not select 7 rules"
+  assert_contains "block_bt_proto = false" "$CONFIG_DIR/machines/1-123456789.toml" "all off missed bt-proto"
+  assert_contains "block_ads = false" "$CONFIG_DIR/machines/1-123456789.toml" "all off missed ads"
+
   # Bind flow must refuse a plaintext panel address before asking for
   # the key, and must not echo a key it was given.
   printf '2\nhttp://panel.example.com\n\n0\n' \

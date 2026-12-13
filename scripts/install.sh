@@ -54,6 +54,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Download/extract workspace must be disk-backed: /tmp is often a
+# small tmpfs (e.g. 107M) and the release bundle does not fit.
+# Prefer /var/tmp, then the install prefix, then ~/.cache.
+# RSNODE_TMP_DIR overrides. Created dir is mktemp 0700; the
+# existing EXIT cleanup removes it.
+make_disk_tmp_root() {
+  local base
+  for base in "${RSNODE_TMP_DIR:-}" /var/tmp "${PREFIX:-/usr/local}/lib/rsnode/tmp" "${HOME:-/root}/.cache/rsnode-tmp"; do
+    [[ -n "$base" ]] || continue
+    mkdir -p "$base" 2>/dev/null || continue
+    [[ -w "$base" ]] || continue
+    mktemp -d "$base/rsnode.XXXXXX" 2>/dev/null && return 0
+  done
+  echo "无法创建磁盘临时目录（/var/tmp 等均不可写），请设置 RSNODE_TMP_DIR。" >&2
+  return 1
+}
+
 usage() {
   cat <<'EOF'
 Usage: install.sh [options]
@@ -262,7 +279,7 @@ bootstrap_release() {
   local tag asset_suffix package_name archive_path package_root bundle_script
   tag="$(resolve_release_tag)"
   asset_suffix="$(detect_asset_suffix)"
-  TMP_ROOT="$(mktemp -d)"
+  TMP_ROOT="$(make_disk_tmp_root)"
   # Current asset name is rsnode-<tag>-<suffix>; releases from
   # before the rename use the pre-rename asset name.
   package_name="rsnode-${tag}-${asset_suffix}"

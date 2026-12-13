@@ -2563,7 +2563,7 @@ print_menu() {
   printf '  %2d. %s%s\n' 14 "删除实例        " "删除一个已绑定的节点/机器实例"
   printf '  %2d. %s%s\n' 15 "去广告开关      " "查看当前状态并一键开启/关闭广告拦截（需重启）"
   printf '  %2d. %s%s\n' 16 "更新广告规则    " "强制重新下载广告规则数据（仅已开启去广告的实例，规则变了才重启）"
-  printf '  %2d. %s%s\n' 17 "路由禁止规则    " "查看并切换六条路由禁止规则（需重启）"
+  printf '  %2d. %s%s\n' 17 "路由禁止规则    " "多选批量开关路由禁止规则（需重启）"
   printf '  %2d. %s\n' 0 "退出菜单"
   echo "============================================================="
   print_menu_status_lines
@@ -3429,32 +3429,44 @@ restart_instances_quietly() {
   esac
 }
 
-# set_block_rule <rule> <selector> <on|off|toggle>
-set_block_rule() {
-  local rule="$1" selector="$2" state="$3" key config_path current target changed=0 found=0
-  key="$(block_rule_key "$rule")" || {
-    echo "未知规则：$rule（可选：ads bt-proto pt-tracker smtp antivirus competitor abuse）" >&2
-    return 1
-  }
+# apply_block_rules <selector> <on|off|toggle> <rule>...
+# Batch form: every selected rule is written first, then the
+# services restart exactly once (not once per rule).
+apply_block_rules() {
+  local selector="$1" state="$2" rule key config_path current target
+  local changed=0 found=0
+  shift 2
+  case "$state" in
+    on|off|toggle) ;;
+    *)
+      echo "状态必须是 on 或 off。" >&2
+      return 1
+      ;;
+  esac
+  for rule in "$@"; do
+    block_rule_key "$rule" >/dev/null || {
+      echo "未知规则：$rule（可选：ads bt-proto pt-tracker smtp antivirus competitor abuse）" >&2
+      return 1
+    }
+  done
   while IFS= read -r config_path; do
     found=1
-    current="$(routing_value "$config_path" "$key")"
-    case "$state" in
-      on) target="true" ;;
-      off) target="false" ;;
-      toggle) [[ "$current" == "true" ]] && target="false" || target="true" ;;
-      *)
-        echo "状态必须是 on 或 off。" >&2
-        return 1
-        ;;
-    esac
-    if [[ "$current" != "$target" ]]; then
-      set_routing_value "$config_path" "$key" "$target" || return 1
-      changed=1
-    fi
-    printf '实例 %s：%s（%s）%s\n' "$(basename "$config_path" .toml)" \
-      "$(block_rule_label "$rule")" "$rule" \
-      "$([[ "$target" == "true" ]] && echo 已开启 || echo 已关闭)"
+    for rule in "$@"; do
+      key="$(block_rule_key "$rule")"
+      current="$(routing_value "$config_path" "$key")"
+      case "$state" in
+        on) target="true" ;;
+        off) target="false" ;;
+        toggle) [[ "$current" == "true" ]] && target="false" || target="true" ;;
+      esac
+      if [[ "$current" != "$target" ]]; then
+        set_routing_value "$config_path" "$key" "$target" || return 1
+        changed=1
+      fi
+      printf '实例 %s：%s（%s）%s\n' "$(basename "$config_path" .toml)" \
+        "$(block_rule_label "$rule")" "$rule" \
+        "$([[ "$target" == "true" ]] && echo 已开启 || echo 已关闭)"
+    done
   done < <(select_instance_configs "$selector")
   if [[ "$found" -eq 0 ]]; then
     echo "未找到实例${selector:+：$selector}。请先用菜单 1 绑定节点或菜单 2 绑定机器。" >&2
@@ -3464,6 +3476,11 @@ set_block_rule() {
     echo "正在重启服务使配置生效……"
     restart_instances_quietly
   fi
+}
+
+# set_block_rule <rule> <selector> <on|off|toggle>
+set_block_rule() {
+  apply_block_rules "$2" "$3" "$1"
 }
 
 # Geo data dir for an instance config: [routing] geo_data_dir if set,
@@ -3692,34 +3709,117 @@ menu_update_ads() {
   update_ads_data "$selector"
 }
 
+# Menu order for the block-rule multi-select; index+1 is the number
+# shown to the user. Ads rides along as 7 (same switch as menu 15)
+# so "all on/off" really covers every routing toggle.
+BLOCK_RULE_MENU=(bt-proto pt-tracker smtp antivirus competitor abuse ads)
+
+# parse_block_rule_selection <input>
+# Fills BLOCK_RULE_SELECTION (rule names, de-duplicated, menu order)
+# and BLOCK_RULE_ACTION (on|off|toggle, empty when not given).
+# Accepts numbers separated by spaces/commas (1 3 5 / 1,3,5),
+# ranges (1-4), all/a/全部 for everything, and an optional trailing
+# action word (on/off/toggle/开/关/切换), e.g. "1 3 5 on".
+# Returns 1 on any invalid token; nothing is applied then.
+parse_block_rule_selection() {
+  local input="$1" token start end n rule
+  local -a tokens=() picked=()
+  BLOCK_RULE_SELECTION=()
+  BLOCK_RULE_ACTION=""
+  input="${input//，/ }"
+  input="${input//,/ }"
+  input="${input//；/ }"
+  input="${input//;/ }"
+  # shellcheck disable=SC2206
+  tokens=($input)
+  if [[ ${#tokens[@]} -eq 0 ]]; then
+    return 1
+  fi
+  for token in "${tokens[@]}"; do
+    case "$token" in
+      on|开|开启) BLOCK_RULE_ACTION="on" ;;
+      off|关|关闭) BLOCK_RULE_ACTION="off" ;;
+      toggle|切换) BLOCK_RULE_ACTION="toggle" ;;
+      all|a|A|全部)
+        for n in "${!BLOCK_RULE_MENU[@]}"; do
+          picked[$n]=1
+        done
+        ;;
+      *-*)
+        start="${token%%-*}"
+        end="${token##*-}"
+        if ! [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] \
+           || [[ "10#$start" -lt 1 || "10#$end" -gt ${#BLOCK_RULE_MENU[@]} || "10#$start" -gt "10#$end" ]]; then
+          return 1
+        fi
+        for ((n = 10#$start; n <= 10#$end; n++)); do
+          picked[$((n - 1))]=1
+        done
+        ;;
+      *[!0-9]*)
+        return 1
+        ;;
+      *)
+        if [[ "10#$token" -lt 1 || "10#$token" -gt ${#BLOCK_RULE_MENU[@]} ]]; then
+          return 1
+        fi
+        picked[$((10#$token - 1))]=1
+        ;;
+    esac
+  done
+  for n in "${!BLOCK_RULE_MENU[@]}"; do
+    if [[ "${picked[$n]:-0}" -eq 1 ]]; then
+      rule="${BLOCK_RULE_MENU[$n]}"
+      BLOCK_RULE_SELECTION+=("$rule")
+    fi
+  done
+  [[ ${#BLOCK_RULE_SELECTION[@]} -gt 0 ]]
+}
+
 menu_block_rules() {
-  local choice rule selector
+  local choice action selector rule labels=""
   prompt_instance_selector selector || return 0
-  echo "路由禁止规则（选择编号切换开关）："
+  echo "路由禁止规则（可多选，空格或逗号分隔，如 1 3 5；all 全选；1-4 选一段）："
   printf '  %d. %s%s（当前：%s）\n' 1 "BT协议        " "拦截 BT 协议流量（开嗅探）" "$(block_rule_aggregate_state bt-proto "$selector")"
   printf '  %d. %s%s（当前：%s）\n' 2 "PT Tracker    " "拦截 PT 站 / Tracker / IPFS 域名" "$(block_rule_aggregate_state pt-tracker "$selector")"
   printf '  %d. %s%s（当前：%s）\n' 3 "SMTP 25端口   " "拦截 25 端口出站（防垃圾邮件）" "$(block_rule_aggregate_state smtp "$selector")"
   printf '  %d. %s%s（当前：%s）\n' 4 "杀毒软件更新  " "拦截杀毒软件更新域名" "$(block_rule_aggregate_state antivirus "$selector")"
   printf '  %d. %s%s（当前：%s）\n' 5 "竞品 VPN      " "拦截竞品 VPN / 代理服务域名" "$(block_rule_aggregate_state competitor "$selector")"
   printf '  %d. %s%s（当前：%s）\n' 6 "滥用域名      " "拦截迅雷 / 三方滥用域名" "$(block_rule_aggregate_state abuse "$selector")"
+  printf '  %d. %s%s（当前：%s）\n' 7 "去广告        " "拦截广告域名（同菜单 15）" "$(block_rule_aggregate_state ads "$selector")"
   printf '  %d. %s\n' 0 "返回主菜单"
-  if ! menu_read "请输入选项编号 [0-6]：" choice; then
-    return 0
-  fi
-  case "$choice" in
-    0|"") return 0 ;;
-    1) rule="bt-proto" ;;
-    2) rule="pt-tracker" ;;
-    3) rule="smtp" ;;
-    4) rule="antivirus" ;;
-    5) rule="competitor" ;;
-    6) rule="abuse" ;;
-    *)
-      echo "无效的选择，请输入 0-6 的编号。"
+  while true; do
+    if ! menu_read "请输入编号（可多选，如 1 3 5 on 全部开启 / all off 全部关闭；0 返回）：" choice; then
       return 0
-      ;;
-  esac
-  set_block_rule "$rule" "$selector" toggle
+    fi
+    case "$choice" in
+      0|"") return 0 ;;
+    esac
+    if parse_block_rule_selection "$choice"; then
+      break
+    fi
+    echo "输入无效：编号 1-7 可多选（空格/逗号分隔、1-4 范围、all 全选），末尾可加 on/off。"
+  done
+  labels=""
+  for rule in "${BLOCK_RULE_SELECTION[@]}"; do
+    labels="${labels:+$labels、}$(block_rule_label "$rule")"
+  done
+  echo "已选 ${#BLOCK_RULE_SELECTION[@]} 条：$labels"
+  if [[ -z "$BLOCK_RULE_ACTION" ]]; then
+    while true; do
+      if ! menu_read "对所选规则：1 全部开启 / 2 全部关闭 / 3 逐个切换 / 0 取消（回车=切换）：" action; then
+        return 0
+      fi
+      case "$action" in
+        0) echo "已取消。"; return 0 ;;
+        1|on|开|开启) BLOCK_RULE_ACTION="on"; break ;;
+        2|off|关|关闭) BLOCK_RULE_ACTION="off"; break ;;
+        3|""|toggle|切换) BLOCK_RULE_ACTION="toggle"; break ;;
+        *) echo "请输入 1（全部开启）、2（全部关闭）、3（逐个切换）或 0（取消）。" ;;
+      esac
+    done
+  fi
+  apply_block_rules "$selector" "$BLOCK_RULE_ACTION" "${BLOCK_RULE_SELECTION[@]}"
 }
 
 menu_service_action() {
