@@ -1436,6 +1436,43 @@ refresh_existing_openrc_units() {
 }
 
 
+# The manager/installer runs as root but the service runs as
+# $SERVICE_USER. Every config write must hand the file (0600) and
+# its directories under CONFIG_DIR (0700) to the service account,
+# or the service crash-loops with "Permission denied" loading it.
+# Also self-heals installs broken before this fix when called
+# before service start/restart.
+fix_config_ownership() {
+  local target="$1" svc_user="${SERVICE_USER:-rsnode}" svc_group="${SERVICE_GROUP:-rsnode}" dir
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  ensure_service_account "$svc_user" "$svc_group"
+  id "$svc_user" >/dev/null 2>&1 || return 0
+  if [[ -f "$target" ]]; then
+    chown "$svc_user":"$svc_group" "$target" 2>/dev/null || true
+    chmod 600 "$target" 2>/dev/null || true
+  fi
+  dir="$(dirname "$target")"
+  while [[ "$dir" == "${CONFIG_DIR%/}" || "$dir" == "${CONFIG_DIR%/}/"* ]]; do
+    chown "$svc_user":"$svc_group" "$dir" 2>/dev/null || true
+    chmod 700 "$dir" 2>/dev/null || true
+    [[ "$dir" == "${CONFIG_DIR%/}" ]] && break
+    dir="$(dirname "$dir")"
+  done
+  # Parent of CONFIG_DIR (e.g. /etc/rsnode) only needs traversal.
+  case "${CONFIG_DIR%/}" in
+    /etc/*) chmod 755 "$(dirname "${CONFIG_DIR%/}")" 2>/dev/null || true ;;
+  esac
+}
+
+fix_all_config_ownership() {
+  local config_path
+  shopt -s nullglob
+  for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
+    fix_config_ownership "$config_path"
+  done
+  shopt -u nullglob
+}
+
 render_config_file() {
   local template_path target_path panel_api panel_key machine_id escaped_api escaped_key escaped_machine_id
   template_path="$1"
@@ -1477,8 +1514,9 @@ render_config_file() {
   if [[ "$allow_insecure_panel" -eq 1 ]] && ! grep -q '^[[:space:]]*allow_insecure_panel[[:space:]]*=' "$target_path"; then
     sed -i -e "/^machine_id = /a allow_insecure_panel = true" -e "/^node_id = /a allow_insecure_panel = true" "$target_path"
   fi
-  # Contains the panel machine key: owner-only.
+  # Contains the panel machine key: owner-only, service-owned.
   chmod 600 "$target_path"
+  fix_config_ownership "$target_path"
 }
 
 node_config_path() {
@@ -2191,6 +2229,9 @@ perform_service_action() {
   local action unit
   action="$1"
   shift
+  if [[ "$action" == "start" || "$action" == "restart" ]]; then
+    fix_all_config_ownership
+  fi
   resolve_targets "$@"
 
   case "$SERVICE_MANAGER" in
@@ -4008,13 +4049,7 @@ cmd_config() {
         # The manager runs as root but the service runs as
         # $SERVICE_USER; a root-owned 0600 config makes the
         # service crash-loop with Permission denied.
-        local svc_user="${SERVICE_USER:-rsnode}" svc_group="${SERVICE_GROUP:-rsnode}"
-        if [[ "$(id -u)" -eq 0 ]] && id "$svc_user" >/dev/null 2>&1; then
-          chown "$svc_user":"$svc_group" "$output" 2>/dev/null || true
-          case "$output" in
-            "${CONFIG_DIR%/}"/*) chown "$svc_user":"$svc_group" "$(dirname "$output")" 2>/dev/null || true ;;
-          esac
-        fi
+        fix_config_ownership "$output"
       fi
       if [[ "$status" -eq 0 && -n "$instance_id" ]]; then
         printf 'INSTANCE_ID=%s\n' "$instance_id"
@@ -4733,6 +4768,7 @@ write_xboard_configs() {
       # (routing toggles, health port, allow_insecure_panel). Only an
       # explicitly requested health port is applied on top.
       chmod 600 "$config_path"
+      fix_config_ownership "$config_path"
       if [[ "${HEALTH_PORT_SET:-0}" -eq 1 ]]; then
         health_port="$(allocate_health_port "$instance_id" "$index")"
         if [[ "$(health_port_for_config "$config_path")" != "$health_port" ]]; then
