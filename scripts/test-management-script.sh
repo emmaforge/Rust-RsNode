@@ -1747,15 +1747,19 @@ test_install_only_no_binding() (
 # cleaned up by the next service-restarting run.
 test_rename_migration_from_old_layout() (
   local tmp_root bundle_root fake_bin stdout_path stderr_path
-  local old_unit1 old_unit2 new_unit1 new_unit2
+  local old_unit1 old_unit2 new_unit1 new_unit2 bound_unit
   local prefix2 config2 state2 prefix3 config3 state3
   tmp_root="$(mktemp -d)"
   old_unit1="/etc/systemd/system/${OLD_NAME}-1-123456789.service"
   old_unit2="/etc/systemd/system/${OLD_NAME}-2-987654321.service"
   new_unit1="/etc/systemd/system/rsnode-1-123456789.service"
   new_unit2="/etc/systemd/system/rsnode-2-987654321.service"
+  # Phase C's binding install also creates the hash-named unit for
+  # machine 1; leaving it behind breaks the unbound-menu test on
+  # the next run.
+  bound_unit="/etc/systemd/system/rsnode-$(machine_instance_id "https://panel.example.com" 1).service"
   cleanup_migration_test() {
-    rm -f "$old_unit1" "$old_unit2" "$new_unit1" "$new_unit2"
+    rm -f "$old_unit1" "$old_unit2" "$new_unit1" "$new_unit2" "$bound_unit"
     rm -rf "$tmp_root"
   }
   trap cleanup_migration_test EXIT

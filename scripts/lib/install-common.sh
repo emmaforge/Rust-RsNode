@@ -1443,31 +1443,45 @@ refresh_existing_openrc_units() {
 # Also self-heals installs broken before this fix when called
 # before service start/restart.
 fix_config_ownership() {
-  local target="$1" svc_user="${SERVICE_USER:-rsnode}" svc_group="${SERVICE_GROUP:-rsnode}" dir
+  local target="$1" svc_user="${SERVICE_USER:-rsnode}" svc_group="${SERVICE_GROUP:-rsnode}"
+  local dir owner config_root="${CONFIG_DIR:-}"
+  config_root="${config_root%/}"
   [[ "$(id -u)" -eq 0 ]] || return 0
   ensure_service_account "$svc_user" "$svc_group"
   id "$svc_user" >/dev/null 2>&1 || return 0
+  # A customized group may not exist; owner-only chown still lets
+  # the service read its 0600 config.
+  owner="$svc_user"
+  if getent group "$svc_group" >/dev/null 2>&1; then
+    owner="$svc_user:$svc_group"
+  fi
   if [[ -f "$target" ]]; then
-    chown "$svc_user":"$svc_group" "$target" 2>/dev/null || true
+    chown "$owner" "$target" 2>/dev/null || true
     chmod 600 "$target" 2>/dev/null || true
   fi
+  # Never walk (or chmod) outside a real config root: an empty or
+  # "/" CONFIG_DIR would otherwise match every ancestor.
+  [[ -n "$config_root" && "$config_root" != "/" ]] || return 0
   dir="$(dirname "$target")"
-  while [[ "$dir" == "${CONFIG_DIR%/}" || "$dir" == "${CONFIG_DIR%/}/"* ]]; do
-    chown "$svc_user":"$svc_group" "$dir" 2>/dev/null || true
+  while [[ "$dir" == "$config_root" || "$dir" == "$config_root/"* ]]; do
+    chown "$owner" "$dir" 2>/dev/null || true
     chmod 700 "$dir" 2>/dev/null || true
-    [[ "$dir" == "${CONFIG_DIR%/}" ]] && break
+    [[ "$dir" == "$config_root" ]] && break
     dir="$(dirname "$dir")"
   done
-  # Parent of CONFIG_DIR (e.g. /etc/rsnode) only needs traversal.
-  case "${CONFIG_DIR%/}" in
-    /etc/*) chmod 755 "$(dirname "${CONFIG_DIR%/}")" 2>/dev/null || true ;;
+  # Parent of CONFIG_DIR (e.g. /etc/rsnode) only needs traversal;
+  # never loosen /etc itself for a shallow custom CONFIG_DIR.
+  case "$config_root" in
+    /etc/*/*) chmod 755 "$(dirname "$config_root")" 2>/dev/null || true ;;
   esac
 }
 
 fix_all_config_ownership() {
-  local config_path
+  local config_path config_root="${CONFIG_DIR:-}"
+  config_root="${config_root%/}"
+  [[ -n "$config_root" && "$config_root" != "/" ]] || return 0
   shopt -s nullglob
-  for config_path in "${CONFIG_DIR%/}/machines/"*.toml; do
+  for config_path in "$config_root/machines/"*.toml; do
     fix_config_ownership "$config_path"
   done
   shopt -u nullglob
@@ -2223,6 +2237,48 @@ run_uninstall() {
   helper="$(preferred_install_helper)"
   require_helper_script "$helper"
   bash "$helper" --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --state-dir "$STATE_DIR" --log-dir "$LOG_DIR" --run-dir "$RUN_DIR" --openrc-dir "$OPENRC_DIR" --uninstall "$@"
+}
+
+# Manager copy of the installer's fix_config_ownership (the
+# manager script is generated from this heredoc and cannot see
+# installer-section functions). Keep in sync; the manager never
+# creates the service account, that is the installer's job.
+fix_config_ownership() {
+  local target="$1" svc_user="${SERVICE_USER:-rsnode}" svc_group="${SERVICE_GROUP:-rsnode}"
+  local dir owner config_root="${CONFIG_DIR:-}"
+  config_root="${config_root%/}"
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  id "$svc_user" >/dev/null 2>&1 || return 0
+  owner="$svc_user"
+  if getent group "$svc_group" >/dev/null 2>&1; then
+    owner="$svc_user:$svc_group"
+  fi
+  if [[ -f "$target" ]]; then
+    chown "$owner" "$target" 2>/dev/null || true
+    chmod 600 "$target" 2>/dev/null || true
+  fi
+  [[ -n "$config_root" && "$config_root" != "/" ]] || return 0
+  dir="$(dirname "$target")"
+  while [[ "$dir" == "$config_root" || "$dir" == "$config_root/"* ]]; do
+    chown "$owner" "$dir" 2>/dev/null || true
+    chmod 700 "$dir" 2>/dev/null || true
+    [[ "$dir" == "$config_root" ]] && break
+    dir="$(dirname "$dir")"
+  done
+  case "$config_root" in
+    /etc/*/*) chmod 755 "$(dirname "$config_root")" 2>/dev/null || true ;;
+  esac
+}
+
+fix_all_config_ownership() {
+  local config_path config_root="${CONFIG_DIR:-}"
+  config_root="${config_root%/}"
+  [[ -n "$config_root" && "$config_root" != "/" ]] || return 0
+  shopt -s nullglob
+  for config_path in "$config_root/machines/"*.toml; do
+    fix_config_ownership "$config_path"
+  done
+  shopt -u nullglob
 }
 
 perform_service_action() {
@@ -3300,6 +3356,9 @@ set_routing_value() {
   chmod 600 "$tmp"
   mv "$tmp" "$config_path"
   chmod 600 "$config_path"
+  # The root-owned temp file just replaced the config; hand it
+  # back to the service account or the next start crash-loops.
+  fix_config_ownership "$config_path"
 }
 
 block_rule_state_for_config() {
@@ -4515,6 +4574,10 @@ set_config_health_port() {
   chmod 600 "$tmp"
   mv "$tmp" "$config_path"
   chmod 600 "$config_path"
+  # Same root-temp replacement as set_routing_value: restore
+  # service ownership (this runs after fix_config_ownership in
+  # write_xboard_configs, so it would undo it).
+  fix_config_ownership "$config_path"
 }
 
 # Copy the operator-owned [routing] section from a previous config
