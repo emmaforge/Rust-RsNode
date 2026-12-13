@@ -30,8 +30,8 @@ dependencies = [
 
 [[package]]
 name = "aerion"
-version = "0.2.3"
-source = "git+https://github.com/emmaforge/Rust-Aerion?rev=c3d9b8b80015a04376daa165f5efd555945b9022#c3d9b8b80015a04376daa165f5efd555945b9022"
+version = "0.2.4"
+source = "git+https://github.com/emmaforge/Rust-Aerion?rev=ae31837323e8e97a7a3a37d3cb6f204b9e97ae2c#ae31837323e8e97a7a3a37d3cb6f204b9e97ae2c"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -47,6 +47,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "flate2",
+ "foreign-types",
  "getrandom 0.4.3",
  "h2",
  "h3",
@@ -59,6 +60,7 @@ dependencies = [
  "md-5 0.10.6",
  "ml-kem",
  "quinn",
+ "quinn-proto",
  "rand 0.9.5",
  "rcgen",
  "regex",
@@ -2981,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "rsnode"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "aerion",
  "anyhow",

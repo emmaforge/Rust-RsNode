@@ -2457,7 +2457,7 @@ print_menu() {
   printf '  %2d. %s%s\n' 5  "重启服务        " "重启 RsNode 服务（需确认）"
   printf '  %2d. %s%s\n' 6  "查看服务状态    " "服务、健康检查与实例一览"
   printf '  %2d. %s%s\n' 7  "查看实例列表    " "列出已绑定的节点/机器实例"
-  printf '  %2d. %s%s\n' 8  "查看实时日志    " "跟随输出服务日志，按 Ctrl+C 退出（将结束菜单程序）"
+  printf '  %2d. %s%s\n' 8  "查看实时日志    " "跟随输出服务日志，按 Ctrl+C 返回主菜单"
   printf '  %2d. %s%s\n' 9  "查看内核版本    " "显示 Aerion 内核版本"
   printf '  %2d. %s%s\n' 10 "更新到最新版    " "从发布页下载最新版并替换二进制（需确认）"
   printf '  %2d. %s%s\n' 11 "卸载            " "停止并删除服务与二进制，可选清除配置（需确认）"
@@ -2908,7 +2908,7 @@ menu_bind_node() {
       return 1
       ;;
   esac
-  # Key input echoes in plain text at DTRT request so he can verify it.
+  # Key input echoes in plain text by design so he can verify it.
   if ! menu_read "请输入节点密钥 server_token：" panel_key; then
     echo "已取消。"
     return 0
@@ -2991,7 +2991,7 @@ menu_bind_machine() {
       return 1
       ;;
   esac
-  # Key input echoes in plain text at DTRT request so he can verify it.
+  # Key input echoes in plain text by design so he can verify it.
   if ! menu_read "请输入机器密钥：" panel_key; then
     echo "已取消。"
     return 0
@@ -3039,7 +3039,7 @@ menu_bind_machine() {
 
 # Menu 9 / `rsnode kernel`: RsNode is single-kernel (Aerion), so
 # instead of xbnode's kernel switch this shows the kernel version
-# xbnode's 查看版本 item was removed at DTRT request as it
+# xbnode's 查看版本 item was removed by design as it
 # conflicted with this item; kernel version is the one kept,
 # and later items renumbered sequentially (no gaps). The
 # binary prints "rsnode <ver>" then "aerion <ver>" (pre-rename
@@ -3667,8 +3667,13 @@ menu_dispatch() {
         echo "journalctl 不可用，无法查看 systemd 日志。" >&2
         return 1
       fi
-      echo "正在跟随服务日志，按 Ctrl+C 退出日志查看（将结束菜单程序）……"
-      show_logs --follow
+      echo "正在跟随服务日志，按 Ctrl+C 返回主菜单……"
+      # Ctrl+C must stop only the log follower (xbnode parity), not the
+      # whole menu: trap SIGINT in the menu shell while journalctl/tail
+      # (same foreground process group) still receives it and exits.
+      trap 'true' INT
+      show_logs --follow || true
+      trap - INT
       echo "查看日志结束。"
       ;;
     9) show_kernel_version ;;
@@ -3999,6 +4004,15 @@ cmd_config() {
         "$binary" config init "${passthrough[@]}" || status=$?
       fi
       unset token
+      if [[ "$status" -eq 0 && -n "$output" && -f "$output" ]]; then
+        # The manager runs as root but the service runs as
+        # $SERVICE_USER; a root-owned 0600 config makes the
+        # service crash-loop with Permission denied.
+        if [[ "$(id -u)" -eq 0 ]] && id "$SERVICE_USER" >/dev/null 2>&1; then
+          chown "$SERVICE_USER":"$SERVICE_GROUP" "$output" 2>/dev/null || true
+          chown "$SERVICE_USER":"$SERVICE_GROUP" "$(dirname "$output")" 2>/dev/null || true
+        fi
+      fi
       if [[ "$status" -eq 0 && -n "$instance_id" ]]; then
         printf 'INSTANCE_ID=%s\n' "$instance_id"
       fi

@@ -1,125 +1,105 @@
-# Rust-RsNode（rsnode）
+# RsNode
 
-单内核 Rust 节点后端，对接 Xboard / Rust-Xboard 面板。协议核心为 [Rust-Aerion](https://github.com/emmaforge/Rust-Aerion)，一个二进制集成全部协议与传输，不需要在 sing-box / xray 之间切换内核。
+[English](README.en.md) | 简体中文
 
-> 本项目 fork 自 [emmaforge/Rust-RsNode](https://github.com/emmaforge/Rust-RsNode)（MIT），在其基础上补齐与 xbnode 的功能对齐：ML-KEM 量子加密、路由引擎、mux、证书、计费与快速阻断等。感谢原作者 MoeclubM。
+RsNode 是跑在 Linux 上的 Xboard / PxBoard 节点端。在服务器上执行一条命令接入面板，之后节点、用户、监听端口、证书全部由面板下发，本机只保留对接类型、API 地址、机器密钥和 `machine_id`。协议由 [Aerion](https://github.com/MoeclubM/Aerion) 提供，与 [XBClient](https://github.com/MoeclubM/XBClient) 共用同一套实现。
 
-## 功能
+[![Release](https://img.shields.io/github/v/release/emmaforge/Rust-RsNode?style=flat-square)](https://github.com/emmaforge/Rust-RsNode/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/emmaforge/Rust-RsNode/ci.yml?style=flat-square&label=CI)](https://github.com/emmaforge/Rust-RsNode/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/emmaforge/Rust-RsNode?style=flat-square)](LICENSE)
 
-- **协议**：VLESS（Reality / TLS / ML-KEM VLESS Encryption / Vision）、VMess、Trojan（Reality / TLS）、Shadowsocks（2022 / legacy / chacha 多用户）、Hysteria2（masquerade）、Hysteria1、AnyTLS、TUIC、Naive、SOCKS / HTTP 入站
-- **传输**：TCP、WebSocket、gRPC、HTTPUpgrade、XHTTP（stream-one / stream-up / packet-up / auto 全模式）、tcp+http header 伪装、smux / yamux / h2mux
-- **路由**：域名后缀 / CIDR / geoip / geosite、协议嗅探（SNI / Host / BT / DHT / DNS）、私网拦截、广告拦截与六条阻断规则（BT / PT / SMTP / 杀毒 / 竞品 / 滥用域名，均带开关）、custom_outbounds（含 chaining / WireGuard 出站）、custom_routes
-- **证书**：文件 / 内联 / ACME HTTP-01 / ACME DNS-01（21 家 DNS 服务商）/ 自签名（指纹持久化），自动续期、热重载
-- **计费**：流量上报幂等去重（batch_id）、在线用户 / 存活 IP / 设备数上报、速度与设备限制、流量耗尽快速切断（面板推送 + 自适应上报，额度剩 <5% 时 10 秒一报）
-- **安全**：面板连接强制 HTTPS/WSS、密钥文件 0600、systemd 沙箱、自更新 sha256 + ed25519 签名校验（fail-closed）
-- **运维**：xbnode 式编号交互菜单（`rsnode` 一键呼出）、多面板/多实例、健康检查、卸载保留配置
+## 特性
 
-### 明确不支持（显式拒绝，不静默降级）
+- 兼容 Xboard 机器模式（`/api/v2/server/*`、`/api/v2/server/machine/*`），节点增减、用户同步、流量与在线状态自动回报
+- 兼容 Xboard 单节点模式（`node_id` + 面板 `server_token`，菜单 1 / `rsnode bind add-node`），以及无面板的 standalone 本地模式（TOML/YAML 本地节点与用户）
+- `custom_config` 深度合并（sing-box/xray JSON 或 YAML 的 dns / outbounds / rules，位于私有 IP 与禁止规则之后）
+- 原生对接 PxBoard 机器接口，安装时传入 `--panel-type pxboard`；省略时仍对接 Xboard
+- 一机一进程，挂在同一台机器上的所有节点都由一个 RsNode 管理
+- 本地只配置面板连接信息，节点运行与证书签发由面板管理
+- 证书由面板 `cert_config` 决定：文件路径、内联 PEM、Let's Encrypt HTTP-01 / DNS-01（Cloudflare、AliDNS）、本机自签
+- 多用户、设备数限制和 `speed_limit` 在协议运行时生效
+- Release 自带 amd64 / arm64 的 GNU（glibc 2.36+）与 musl 包，脚本自动识别架构和 libc
+- 面板里协议用不到的字段打告警后忽略，缺密码、cipher 错误这类真问题才会挡启动
 
-- Hy2 Brutal（需内核模块）、Hy2 Gecko（无公开规格）
-- `.mrs` 规则格式（mihomo 客户端格式，面板不下发）
-- PxBoard 路由下发格式
-- Shadowsocks multiplex
+## 协议
 
-遇到以上配置会明确报错，而不是悄悄降级运行。
+| 协议 | TCP | UDP | 说明 |
+| --- | :---: | :---: | --- |
+| AnyTLS | ✓ | UoT | 多路复用、padding |
+| Hysteria2 | ✓ | 原生 | Salamander、BBR |
+| Mieru | ✓ | 原生 / 流内 | TCP 与 UDP underlay |
+| Sudoku | ✓ | UoT | 独立用户 PSK、KIP、经典/packed 下行、HTTPMask legacy / WS |
+| Naive | ✓ | UoT | HTTP/1.1、H2、H3 |
+| Shadowsocks | ✓ | ✓ | AEAD / 2022 |
+| Trojan | ✓ | 流内 | WS / H2 / gRPC / XHTTP |
+| TUIC v5 | ✓ | 原生 / 流 | QUIC |
+| VLESS | ✓ | ✓ | TLS、REALITY、Vision |
+| VMess | ✓ | ✓ | AEAD |
 
-## 快速安装
+协议能力边界见 [Aerion 文档](https://github.com/MoeclubM/Aerion)。
 
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh)
-```
+SS-2022 的 AES-128、AES-256 支持 TCP、UDP 和 UoT 多用户，按用户统计流量并执行限速、设备数限制。用户密钥优先使用面板下发的 Base64 `password`；只下发 UUID 时，按 Xboard 规则取 UUID 前 16/32 字节后进行 Base64 编码。AES 节点始终使用 `server_key:用户密钥` 连接，用户数量变化不会改变密钥格式。ChaCha20 仅支持单用户，Xboard 多用户节点请使用 AES，与官方节点的支持范围一致。
 
-安装脚本会下载最新 release、校验 sha256 与 ed25519 签名、安装 systemd 服务并创建 `rsnode` 命令。支持 systemd 与 OpenRC。
+## 快速开始
 
-## 绑定面板
-
-### 方式一：机器模式（推荐）
-
-面板后台添加机器后，拿到机器 ID 与对接密钥，安装时传入：
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh) \
-  --panel-api https://你的面板域名 \
-  --panel-key 机器对接密钥 \
-  --machine-id 机器ID
-```
-
-机器模式下，面板把节点分配给机器即可自动下发，一台机器可承载多个节点。
-
-### 方式二：节点模式
-
-单个节点直接对接：
+在 Xboard 里创建机器，记下机器 ID 和机器密钥，把节点挂到这台机器上并配好端口、协议、证书，然后在服务器上执行：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh) \
-  --panel-api https://你的面板域名 \
-  --panel-key 节点对接密钥 \
-  --node-id 节点ID --node-type vless
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
+  --api https://api.example.com \
+  --key 机器密钥 \
+  --machine-id 1
 ```
 
-### 方式三：安装后用菜单绑定
+Alpine 等没有 systemd 的系统用 [install-openrc.sh](scripts/install-openrc.sh) 代替。一台服务器对接多个面板、指定版本、自定义路径等用法见[安装文档](docs/zh/install.md)。
 
-先无参数安装，再运行 `rsnode`，选菜单 **1** 按提示绑定面板/机器/节点。
-
-> 面板地址必须为 HTTPS（本地调试可用 `--allow-insecure-panel`，生产环境不要开）。
-
-## rsnode 菜单
-
-运行 `rsnode` 打开交互菜单（编号与 xbnode 一致）：
-
-| 编号 | 功能 |
-|---|---|
-| 1 | 绑定面板 / 机器 / 节点 |
-| 2 | 查看实例列表 |
-| 3 | 查看实例状态 |
-| 4 | 启动实例 |
-| 5 | 停止实例 |
-| 6 | 重启实例 |
-| 7 | 查看日志 |
-| 8 | 修改配置 |
-| 9 | 健康检查 |
-| 10 | 查看内核版本（Aerion 核心 + rsnode 版本） |
-| 11 | 更新 rsnode |
-| 12 | 卸载（保留配置，`--purge` 才全删） |
-| 16 | 广告拦截开关 |
-| 17 | 更新广告规则 |
-| 18 | 阻断规则开关（BT/PT/SMTP 等） |
-| 0 | 退出 |
-
-多实例时先编号选择实例（0 = 全部，单实例直接回车）。也可以用子命令：`rsnode status`、`rsnode restart`、`rsnode block-rules` 等，`rsnode --help` 查看全部。
-
-## 配置
-
-- 主配置：`/etc/rsnode/` 下各实例目录，TOML/YAML 均可
-- 状态与证书：`/var/lib/rsnode/`（权限 0700，密钥 0600）
-- 独立模式（standalone）：不接面板、本地配置文件直接运行，见 `config.example.toml`
-- 常用开关：`adaptive_traffic_reporting`（自适应上报，默认开）、`allow_insecure_panel`（默认关）
-
-## 更新与卸载
+对接 PxBoard 时先在“机器”中取得机器编号与密钥，再安装支持 PxBoard 的 RsNode 包：
 
 ```bash
-rsnode          # 菜单 11 更新（签名校验，失败自动回滚）
-rsnode          # 菜单 12 卸载（默认保留配置与证书）
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
+  --version v0.1.49 --panel-type pxboard \
+  --api https://panel.example.com --key 机器密钥 --machine-id 1
 ```
 
-## 核心版本
+接口、安装包要求与流量重试说明见 [PxBoard 接入](docs/zh/pxboard.md)。
 
-rsnode 固定引用 Rust-Aerion 的某个 tag 版本（见 `Cargo.toml` 的 `aerion` 依赖），每个 rsnode release 说明中注明所用核心版本。菜单 10 可查看当前核心版本。
+安装完成后看一眼日志，节点开始监听就说明跑通了：
 
-## 常见问题
+```bash
+rsnode log -f
+```
 
-**Q：节点连不上 / 面板显示离线？**
-A：先 `rsnode` 菜单 9 健康检查，再菜单 7 看日志；确认面板域名 HTTPS 可达、机器/节点 ID 与密钥无误、服务器时间准确（Reality/ML-KEM 对时间敏感）。
+单节点模式把 `--machine-id` 换成 `--node-id 节点ID`、`--key` 填面板的 `server_token` 即可；装好后也可用 `rsnode bind add-node --panel-url https://api.example.com --token <server_token> --node-id 7` 追加绑定，`rsnode bind remove-node` 解绑。
 
-**Q：证书签发失败？**
-A：HTTP-01 需 80 端口可达且域名解析到本机；DNS-01 检查服务商 API 凭据环境变量是否填对。
+不带参数运行 `rsnode` 是交互菜单（菜单 1 绑定节点、菜单 2 绑定机器）。之后节点增减、改端口、换证书都回面板操作，RsNode 自动跟上。
 
-**Q：流量用完多久切断？**
-A：配合 Rust-Xboard 面板主动推送 + 自适应上报，最坏约 10 秒；旧面板约 60–120 秒。
+## 常用命令
 
-**Q：占用多少资源？**
-A：单二进制 Rust 实现，空载内存约几十 MB，远低于双内核方案。
+```bash
+rsnode restart 1            # 只重启 machine_id = 1，不带参数则作用于全部实例
+rsnode update               # 升级到最新 Release
+rsnode uninstall --all      # 卸载
+```
 
-## 许可证
+完整命令与选择器写法见[管理命令](docs/zh/management.md)。
 
-MIT。原项目 © MoeclubM，见 [LICENSE](LICENSE)。
+## 文档
+
+| 文档 | 说明 |
+| --- | --- |
+| [从零搭建教程](docs/zh/tutorial.md) | 从面板到节点跑通全流程 |
+| [安装与升级](docs/zh/install.md) | 脚本参数、源码编译 |
+| [PxBoard 接入](docs/zh/pxboard.md) | 原生接口、机器配置、流量重试 |
+| [管理命令](docs/zh/management.md) | `rsnode` 子命令与选择器 |
+| [证书配置](docs/zh/certificates.md) | `cert_config` 各模式与 DNS-01 |
+| [常见问题](docs/zh/faq.md) | 节点离线、启动失败等排查 |
+
+## 相关项目
+
+- [Aerion](https://github.com/MoeclubM/Aerion) — 协议与 TUN 核心
+- [XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端（Android / Windows / Linux）
+- [Xboard](https://github.com/cedar2025/Xboard) — 面板
+
+## 许可
+
+RsNode 是 [MoeclubM/NodeRS](https://github.com/MoeclubM/NodeRS) 的 fork，上游项目与本仓库均以 MIT 许可发布。详见 [LICENSE](LICENSE)。

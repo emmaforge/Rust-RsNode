@@ -928,6 +928,7 @@ async fn build_hysteria2_config(
         tls.reality.is_none(),
         "HY2 does not support REALITY TLS mode"
     );
+    let ech = aerion_ech_keys(&tls, false)?;
     let identity = aerion_tls_identity(&tls, "Hysteria2").await?;
     let (obfs, obfs_password) = hysteria2_obfs(remote)?;
     let masquerade = match &remote.masquerade {
@@ -954,6 +955,7 @@ async fn build_hysteria2_config(
             auth_timeout: hysteria_auth_timeout(remote)?,
             masquerade,
             alpn_protocols: tls.alpn.clone(),
+            ech,
         },
     ))
 }
@@ -1276,6 +1278,7 @@ async fn build_tuic_config(
         tls.reality.is_none(),
         "TUIC does not support REALITY TLS mode"
     );
+    let ech = aerion_ech_keys(&tls, false)?;
     let identity = aerion_tls_identity(&tls, "TUIC").await?;
     let users = users
         .iter()
@@ -1304,6 +1307,7 @@ async fn build_tuic_config(
         congestion_control: remote.congestion_control.clone(),
         alpn_protocols: tls.alpn.clone(),
         heartbeat_interval_secs: heartbeat_interval_secs(remote)?,
+        ech,
     }))
 }
 
@@ -1443,11 +1447,25 @@ fn reject_unimplemented_security_config(
 ) -> anyhow::Result<()> {
     // Stale cross-protocol leftovers: xbnode never forwards these
     // into other protocols' inbounds, so warn-ignore, don't kill node.
-    ignore_unsupported_field(protocol, "decryption", protocol != "vless" && !remote.decryption.trim().is_empty() && !remote.decryption.eq_ignore_ascii_case("none"));
-    ignore_unsupported_field(protocol, "masquerade", protocol != "hysteria" && configured_value(remote.masquerade.as_ref()));
+    ignore_unsupported_field(
+        protocol,
+        "decryption",
+        protocol != "vless"
+            && !remote.decryption.trim().is_empty()
+            && !remote.decryption.eq_ignore_ascii_case("none"),
+    );
+    ignore_unsupported_field(
+        protocol,
+        "masquerade",
+        protocol != "hysteria" && configured_value(remote.masquerade.as_ref()),
+    );
     let multiplex = parse_multiplex(remote)?;
     if multiplex.enabled {
-        ignore_unsupported_field(protocol, "multiplex", !matches!(protocol, "vless" | "vmess" | "trojan"));
+        ignore_unsupported_field(
+            protocol,
+            "multiplex",
+            !matches!(protocol, "vless" | "vmess" | "trojan"),
+        );
         ensure!(
             !(protocol == "vless" && remote.flow.to_ascii_lowercase().contains("vision")),
             "VLESS node combines Vision flow with multiplex, which cannot be combined; refusing to start"
@@ -1650,8 +1668,16 @@ fn validate_hysteria1_remote(remote: &NodeConfigResponse) -> anyhow::Result<()> 
     ignore_unsupported_field("hysteria", "udp_over_stream", remote.udp_over_stream);
     // Masquerade is an HTTP/3 (Hy2) feature; a v1 node carrying one
     // would silently lose its camouflage page, so fail loudly.
-    ignore_unsupported_field("hysteria", "masquerade", configured_value(remote.masquerade.as_ref()));
-    ignore_unsupported_field("hysteria", "congestion_control", !remote.congestion_control.trim().is_empty());
+    ignore_unsupported_field(
+        "hysteria",
+        "masquerade",
+        configured_value(remote.masquerade.as_ref()),
+    );
+    ignore_unsupported_field(
+        "hysteria",
+        "congestion_control",
+        !remote.congestion_control.trim().is_empty(),
+    );
     Ok(())
 }
 
