@@ -241,9 +241,20 @@ resolve_release_tag() {
   fi
   need_cmd curl
   local tag
-  tag="$(curl -fsSL "https://api.github.com/repos/$REPOSITORY/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+  # Prefer the releases/latest redirect: it does not count against the
+  # unauthenticated GitHub API rate limit (60/hour/IP), which shared or
+  # NAT egress IPs hit easily and then every install/update fails 403.
+  tag="$(curl -fsSI "https://github.com/$REPOSITORY/releases/latest" 2>/dev/null \
+    | sed -n 's/^[Ll]ocation:.*\/releases\/tag\///p' | tr -d '\r' | head -n1)"
+  case "$tag" in
+    *[!A-Za-z0-9._-]*) tag="" ;;
+  esac
+  if [[ -z "$tag" ]]; then
+    tag="$(curl -fsSL "https://api.github.com/repos/$REPOSITORY/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+  fi
   [[ -n "$tag" ]] || {
     echo "Unable to detect the latest release tag for $REPOSITORY" >&2
+    echo "Retry later, or pin a version: --version vX.Y.Z" >&2
     exit 1
   }
   printf '%s\n' "$tag"
