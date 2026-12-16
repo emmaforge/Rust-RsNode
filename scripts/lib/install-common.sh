@@ -3887,8 +3887,17 @@ menu_dispatch() {
       # Update rewrites this manager script in place; bash reads the
       # running script from disk, so exit instead of looping back.
       MENU_EXIT_AFTER=1
-      run_update
-      echo "更新完成，请重新运行 $PROG_NAME 打开菜单。"
+      # menu_dispatch is called with || in interactive_menu, which
+      # disables set -e inside it: check run_update's status
+      # explicitly or a failed update (e.g. tar "No space left")
+      # still prints 更新完成.
+      if run_update; then
+        echo "更新完成，请重新运行 $PROG_NAME 打开菜单。"
+      else
+        status=$?
+        echo "更新失败（退出码 $status），请看上面的报错，不要当更新成功。" >&2
+        return "$status"
+      fi
       ;;
     11) menu_uninstall ;;
     12)
@@ -3940,7 +3949,9 @@ interactive_menu() {
     fi
     # Uninstall removes this manager script; update/bind rewrite it in
     # place. Either way, do not loop back into a replaced script.
-    if [[ "${MENU_EXIT_AFTER:-0}" -eq 1 && "$status" -eq 0 ]]; then
+    # Exit even on failure: a half-finished update may already
+    # have replaced this script on disk.
+    if [[ "${MENU_EXIT_AFTER:-0}" -eq 1 ]]; then
       return 0
     fi
     if ! pause_for_menu; then

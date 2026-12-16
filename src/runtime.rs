@@ -635,7 +635,7 @@ impl MachineRuntime {
                 // this node (it is not inserted).
                 warn!(
                     node_id = summary.id,
-                    %error,
+                    error = %format!("{error:#}"),
                     "node initialize failed; continuing with other nodes"
                 );
                 node.record_apply_error(&error);
@@ -827,11 +827,11 @@ impl ManagedNode {
                     }
 
                     if let Err(error) = sync_node.sync_config(false).await {
-                        warn!(node_id = sync_node.node_id, %error, "config sync failed");
+                        warn!(node_id = sync_node.node_id, error = %format!("{error:#}"), "config sync failed");
                     }
 
                     if let Err(error) = sync_node.sync_users(false).await {
-                        warn!(node_id = sync_node.node_id, %error, "user sync failed");
+                        warn!(node_id = sync_node.node_id, error = %format!("{error:#}"), "user sync failed");
                     }
 
                     debug!(

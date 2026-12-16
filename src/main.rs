@@ -41,8 +41,35 @@ Usage:
 The agent serves GET /healthz -> {\"status\":\"ok\"} on 127.0.0.1:<health_port>
 (config field health_port, default 65530; 0 disables it).";
 
+/// glibc keeps freed connection buffers in per-thread arenas, so RSS
+/// only grows to the connection peak and never falls back. Cap the
+/// arena count, lower the trim threshold, and periodically return
+/// free top-of-heap pages to the OS. No-op off Linux/glibc.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    // SAFETY: mallopt/malloc_trim are thread-safe glibc calls with
+    // plain integer arguments; results are advisory and ignored.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
+    }
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            // SAFETY: see above.
+            unsafe { libc::malloc_trim(0) };
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tune_allocator();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let argument = arguments.first().map(String::as_str);
     match argument {

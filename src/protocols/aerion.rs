@@ -196,7 +196,7 @@ impl ServerController {
         if let Err(error) = &result {
             warn!(
                 protocol = self.protocol.as_str(),
-                %error,
+                error = %format!("{error:#}"),
                 "applying replaced user set failed; revoking removed/rotated users fail-closed"
             );
             self.revoke_cutoff_users(&previous_users, users, &removed_ids)
