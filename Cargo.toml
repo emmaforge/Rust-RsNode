@@ -1,6 +1,6 @@
 [package]
 name = "rsnode"
-version = "0.2.15"
+version = "0.2.16"
 edition = "2024"
 license = "MIT"
 
@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 # Fork: local Aerion with VLESS Encryption (ML-KEM) support.
-aerion = { git = "https://github.com/emmaforge/Rust-Aerion", rev = "0986181eefc2740fc53041346622e3fafb7573cb" }
+aerion = { git = "https://github.com/emmaforge/Rust-Aerion", rev = "bb3343c0e7510066b3af75bc8bacc4705679d17a" }
 base64 = "0.22.1"
 boring = "5.3.0"
 futures-util = "0.3.34"

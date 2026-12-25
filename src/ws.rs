@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, error, info, warn};
 
 use crate::panel::{MachinePanelClient, NodeConfigResponse, PanelUser};
-use crate::runtime::{MachineRuntime, WsState, alive_snapshot_hash};
+use crate::runtime::{MachineRuntime, WsState, alive_snapshot_due, alive_snapshot_hash};
 
 /// Client protocol ping cadence (xbnode status interval).
 const PING_INTERVAL: Duration = Duration::from_secs(10);
@@ -183,10 +183,12 @@ async fn run_connection(
         }
     });
 
-    // Per-connection alive hashes: the panel clears node device
-    // state on re-auth, so snapshots must be re-sent even when
-    // unchanged locally.
-    let mut device_hashes: HashMap<i64, String> = HashMap::new();
+    // Per-connection alive hashes + last confirmed send times:
+    // the panel clears node device state on re-auth, so snapshots
+    // must be re-sent even when unchanged locally, and unchanged
+    // snapshots are force-resent periodically so panel device
+    // rows never age out of the panel's online window.
+    let mut device_hashes: HashMap<i64, (String, std::time::Instant)> = HashMap::new();
     let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_ticker.tick().await; // consume immediate tick
@@ -262,13 +264,13 @@ async fn run_connection(
     }
 }
 
-/// Push per-node device snapshots (hash-gated, empty included so
-/// offline state clears panel-side). Returns false when the
-/// socket is dead.
+/// Push per-node device snapshots (hash-gated with periodic
+/// force-resend, empty included so offline state clears
+/// panel-side). Returns false when the socket is dead.
 async fn report_devices<S>(
     runtime: &Arc<MachineRuntime>,
     socket: &mut S,
-    hashes: &mut HashMap<i64, String>,
+    hashes: &mut HashMap<i64, (String, std::time::Instant)>,
 ) -> bool
 where
     S: SinkExt<Message> + Unpin,
@@ -277,7 +279,10 @@ where
     for node in runtime.nodes_snapshot() {
         let alive = node.alive_snapshot().await;
         let hash = alive_snapshot_hash(&alive);
-        if hashes.get(&node.node_id()) == Some(&hash) {
+        let last = hashes
+            .get(&node.node_id())
+            .map(|(hash, at)| (hash.as_str(), *at));
+        if !alive_snapshot_due(&hash, last, std::time::Instant::now()) {
             continue;
         }
         let devices: HashMap<String, Vec<String>> = alive
@@ -292,7 +297,7 @@ where
             warn!(%error, "report devices over websocket failed");
             return false;
         }
-        hashes.insert(node.node_id(), hash);
+        hashes.insert(node.node_id(), (hash, std::time::Instant::now()));
     }
     true
 }

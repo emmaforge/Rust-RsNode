@@ -94,9 +94,11 @@ pub(crate) struct ManagedNode {
     /// Serializes report cycles and track checkpoints so a
     /// checkpoint can never interleave with a report snapshot.
     report_lock: AsyncMutex<()>,
-    /// Hash of the last alive snapshot the panel confirmed;
-    /// `None` forces the first snapshot (even empty) out.
-    last_alive_hash: Mutex<Option<String>>,
+    /// Hash of the last alive snapshot the panel confirmed and
+    /// when that send was confirmed; `None` forces the first
+    /// snapshot (even empty) out, and the timestamp drives the
+    /// periodic force-resend (see `alive_snapshot_due`).
+    last_alive_hash: Mutex<Option<(String, std::time::Instant)>>,
     /// Last config/user apply failure, surfaced in metrics until
     /// a successful apply clears it.
     last_apply_error: RwLock<Option<(String, u64)>>,
@@ -957,8 +959,9 @@ impl ManagedNode {
     }
 
     /// One merged xbnode-style report: traffic batch (report_id
-    /// deduped), alive snapshot when changed (including empty,
-    /// which clears offline state), online counts, node status
+    /// deduped), alive snapshot when changed or stale (including
+    /// empty, which clears offline state; see
+    /// `alive_snapshot_due`), online counts, node status
     /// and metrics.
     async fn report_cycle(&self) {
         if self.panel.is_none() {
@@ -995,12 +998,17 @@ impl ManagedNode {
             }
         }
         let alive_hash = alive_snapshot_hash(&alive);
-        let alive_changed = self
-            .last_alive_hash
-            .lock()
-            .expect("alive hash lock poisoned")
-            .as_deref()
-            != Some(alive_hash.as_str());
+        let alive_changed = {
+            let last = self
+                .last_alive_hash
+                .lock()
+                .expect("alive hash lock poisoned");
+            alive_snapshot_due(
+                &alive_hash,
+                last.as_ref().map(|(hash, at)| (hash.as_str(), *at)),
+                std::time::Instant::now(),
+            )
+        };
 
         let mut node_status = status::collect_status();
         node_status.kernel_status = Some(self.controller.listener_running().await);
@@ -1018,7 +1026,8 @@ impl ManagedNode {
                     *self
                         .last_alive_hash
                         .lock()
-                        .expect("alive hash lock poisoned") = Some(alive_hash);
+                        .expect("alive hash lock poisoned") =
+                        Some((alive_hash, std::time::Instant::now()));
                 }
             }
             Err(TrafficReportError::Definite(error)) => {
@@ -1484,6 +1493,33 @@ async fn wait_for_interval_or_shutdown(
 
 /// Deterministic hash of an alive snapshot (sorted uid/IPs), the
 /// gate for sending changed snapshots including the empty one.
+/// How long an unchanged alive snapshot may go unreported before
+/// it is force-resent. The panel only counts device rows refreshed
+/// within its 300s online window, so hash-skipping a stable
+/// connection (same users, same IPs) forever makes it age out
+/// panel-side: dashboard online users/devices drop to zero, user
+/// online_count is cleared, and the device limit stops counting,
+/// even though traffic keeps flowing. 120s leaves ample margin
+/// inside the panel's 300s window. Applies to both report paths
+/// (WS device report and REST report).
+pub(crate) const ALIVE_FORCE_RESEND_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Whether the snapshot with `hash` must be (re)sent: it changed
+/// since the last confirmed send, was never sent, or the last
+/// confirmed send is at least `ALIVE_FORCE_RESEND_INTERVAL` old.
+pub(crate) fn alive_snapshot_due(
+    hash: &str,
+    last: Option<(&str, std::time::Instant)>,
+    now: std::time::Instant,
+) -> bool {
+    match last {
+        None => true,
+        Some((last_hash, _)) if last_hash != hash => true,
+        Some((_, sent_at)) => now.duration_since(sent_at) >= ALIVE_FORCE_RESEND_INTERVAL,
+    }
+}
+
 pub(crate) fn alive_snapshot_hash(alive: &HashMap<i64, Vec<String>>) -> String {
     use sha2::{Digest, Sha256};
     let mut entries: Vec<(&i64, &Vec<String>)> = alive.iter().collect();

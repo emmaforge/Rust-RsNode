@@ -170,6 +170,42 @@ fn alive_hash_is_deterministic_and_empty_differs() {
 }
 
 #[test]
+fn alive_snapshot_due_force_resends_stale_unchanged() {
+    // Panel device rows expire after 300s without a refresh, so an
+    // unchanged snapshot must be force-resent well inside that.
+    assert!(ALIVE_FORCE_RESEND_INTERVAL < Duration::from_secs(300));
+    let now = std::time::Instant::now();
+    // Never sent / changed: always due.
+    assert!(alive_snapshot_due("a", None, now));
+    assert!(alive_snapshot_due("b", Some(("a", now)), now));
+    // Unchanged and fresh: skipped.
+    assert!(!alive_snapshot_due(
+        "a",
+        Some(("a", now - Duration::from_secs(1))),
+        now
+    ));
+    assert!(!alive_snapshot_due(
+        "a",
+        Some((
+            "a",
+            now - ALIVE_FORCE_RESEND_INTERVAL + Duration::from_secs(1)
+        )),
+        now
+    ));
+    // Unchanged but stale: force-resent.
+    assert!(alive_snapshot_due(
+        "a",
+        Some(("a", now - ALIVE_FORCE_RESEND_INTERVAL)),
+        now
+    ));
+    assert!(alive_snapshot_due(
+        "a",
+        Some(("a", now - Duration::from_secs(600))),
+        now
+    ));
+}
+
+#[test]
 fn adaptive_interval_selection() {
     // Normal: fixed push interval (default 60s), hint or not.
     assert_eq!(effective_push_interval_seconds(60, true, false), 60);
