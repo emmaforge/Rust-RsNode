@@ -2,9 +2,6 @@
 set -euo pipefail
 
 BIN_NAME="${BIN_NAME:-rsnode}"
-# Pre-rename name, only for the legacy release-asset alias below
-# so already-installed old upgraders can still fetch a bundle.
-OLD_NAME="noders"
 RELEASE_TAG=""
 TARGET=""
 ASSET_SUFFIX=""
@@ -63,18 +60,3 @@ cp packaging/systemd/rsnode.service "$package_dir/packaging/systemd/rsnode.servi
 chmod +x "$package_dir/install.sh" "$package_dir/install-openrc.sh" "$package_dir/upgrade.sh" "$package_dir/rsnode"
 tar -C dist -czf "${package_dir}.tar.gz" "$(basename "$package_dir")"
 (cd dist && sha256sum "$(basename "${package_dir}.tar.gz")") > "${package_dir}.tar.gz.sha256"
-
-# Legacy asset name: an already-installed pre-rename upgrader
-# downloads <old>-<tag>-<suffix>.tar.gz and expects that exact
-# top-level directory inside it, then runs the bundle's (new)
-# upgrade.sh, which migrates the install to rsnode paths, units
-# and service user. Publish the same bundle under the old asset
-# name so those installs can upgrade.
-legacy_package_dir="dist/${OLD_NAME}-${RELEASE_TAG}-${ASSET_SUFFIX}"
-if [[ "$legacy_package_dir" != "$package_dir" ]]; then
-  rm -rf "$legacy_package_dir"
-  cp -R "$package_dir" "$legacy_package_dir"
-  chmod +x "$legacy_package_dir/install.sh" "$legacy_package_dir/install-openrc.sh" "$legacy_package_dir/upgrade.sh" "$legacy_package_dir/rsnode"
-  tar -C dist -czf "${legacy_package_dir}.tar.gz" "$(basename "$legacy_package_dir")"
-  (cd dist && sha256sum "$(basename "${legacy_package_dir}.tar.gz")") > "${legacy_package_dir}.tar.gz.sha256"
-fi
