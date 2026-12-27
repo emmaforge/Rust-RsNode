@@ -58,6 +58,13 @@ pub(crate) struct MachineRuntime {
     nodes: RwLock<HashMap<i64, Arc<ManagedNode>>>,
     machine_base_config: RwLock<Option<BaseConfig>>,
     machine_pull_interval: AtomicU64,
+    /// ETag of the last machine node list plus the supported
+    /// node ids it named. The ids matter: a node whose
+    /// initialize failed is retried by the next poll, so the
+    /// ETag is only sent while every desired node is actually
+    /// running — otherwise a 304 would starve that retry until
+    /// the panel list happened to change.
+    machine_nodes_etag: Mutex<Option<(String, HashSet<i64>)>>,
     reconcile_lock: AsyncMutex<()>,
     task_handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -174,6 +181,7 @@ impl MachineRuntime {
             nodes: RwLock::new(HashMap::new()),
             machine_base_config: RwLock::new(None),
             machine_pull_interval: AtomicU64::new(default_pull_interval),
+            machine_nodes_etag: Mutex::new(None),
             reconcile_lock: AsyncMutex::new(()),
             task_handles: Mutex::new(Vec::new()),
         })
@@ -434,7 +442,37 @@ impl MachineRuntime {
         }
         let _guard = self.reconcile_lock.lock().await;
         let panel = self.panel.clone().expect("panel client in machine mode");
-        let response = panel.fetch_machine_nodes().await?;
+        let etag = {
+            let stored = self
+                .machine_nodes_etag
+                .lock()
+                .expect("machine nodes etag lock poisoned");
+            match &*stored {
+                Some((etag, desired_ids))
+                    if desired_ids.iter().all(|id| self.node(*id).is_some()) =>
+                {
+                    Some(etag.clone())
+                }
+                _ => None,
+            }
+        };
+        let (response, new_etag) = match panel.fetch_machine_nodes(etag.as_deref()).await? {
+            FetchState::Modified(response, new_etag) => (response, new_etag),
+            // Unchanged node list and every desired node running:
+            // intervals/base config are unchanged too (they ride
+            // the same body), so the reconcile pass is skipped.
+            FetchState::NotModified => return Ok(()),
+        };
+        let desired_ids = response
+            .nodes
+            .iter()
+            .filter(|node| ProtocolKind::parse(&node.node_type).is_some())
+            .map(|node| node.id)
+            .collect::<HashSet<_>>();
+        *self
+            .machine_nodes_etag
+            .lock()
+            .expect("machine nodes etag lock poisoned") = new_etag.map(|etag| (etag, desired_ids));
         let base_config = response.base_config.clone();
 
         self.machine_pull_interval.store(
@@ -944,7 +982,7 @@ impl ManagedNode {
             return;
         }
         self.note_drained(&traffic);
-        if let Err(error) = panel.checkpoint_traffic(traffic.clone()).await {
+        if let Err(error) = panel.checkpoint_traffic(&traffic).await {
             self.accounting.restore_traffic(&traffic);
             warn!(node_id = self.node_id, %error, "traffic checkpoint failed; restored counters");
         }
@@ -1010,9 +1048,12 @@ impl ManagedNode {
             )
         };
 
-        let mut node_status = status::collect_status();
+        // One host sampling per report cycle, shared by the status
+        // payload and the metrics object (the /proc samplers are
+        // delta-based; sampling twice per cycle split the deltas).
+        let (mut node_status, host) = status::collect_status_and_host();
         node_status.kernel_status = Some(self.controller.listener_running().await);
-        let metrics = self.build_metrics(&snapshots, &online).await;
+        let metrics = self.build_metrics(&snapshots, &online, &host).await;
         let extras = ReportExtras {
             alive: alive_changed.then_some(&alive),
             online: Some(&online),
@@ -1020,7 +1061,7 @@ impl ManagedNode {
             metrics: Some(&metrics),
         };
         let panel = self.panel.clone().expect("panel checked above");
-        match panel.report_traffic_batch(traffic.clone(), extras).await {
+        match panel.report_traffic_batch(&traffic, extras).await {
             Ok(()) => {
                 if alive_changed {
                     *self
@@ -1063,16 +1104,19 @@ impl ManagedNode {
         &self,
         snapshots: &[::aerion::core::TrafficSnapshot],
         online: &HashMap<i64, u64>,
+        host: &status::HostMetrics,
     ) -> serde_json::Map<String, serde_json::Value> {
-        let host = status::collect_host_metrics();
-        let users = self
+        // Count in place: cloning the whole user list (every
+        // credential string) per report cycle just to count
+        // speed-limited users was the largest reporting alloc.
+        let limited_users = self
             .sync_state
             .lock()
             .await
             .users
-            .clone()
-            .unwrap_or_default();
-        let limited_users = users.iter().filter(|user| user.speed_limit > 0).count();
+            .as_ref()
+            .map(|users| users.iter().filter(|user| user.speed_limit > 0).count())
+            .unwrap_or(0);
         let (api_success, api_failure) = self
             .panel
             .as_ref()
@@ -1235,7 +1279,6 @@ impl ManagedNode {
                     return Ok(());
                 }
                 self.replace_users(users).await?;
-                self.sync_state.lock().await.users = Some(users.clone());
             }
             return Ok(());
         }
@@ -1261,9 +1304,7 @@ impl ManagedNode {
                 return Ok(());
             }
             self.replace_users(&users).await?;
-            let mut sync_state = self.sync_state.lock().await;
-            sync_state.user_etag = etag;
-            sync_state.users = Some(users);
+            self.sync_state.lock().await.user_etag = etag;
         }
 
         Ok(())
@@ -1365,7 +1406,7 @@ impl ManagedNode {
             // Standalone: no final report exists to deliver.
             return Ok(());
         };
-        match panel.report_final_traffic(traffic.clone()).await {
+        match panel.report_final_traffic(&traffic).await {
             Ok(()) => Ok(()),
             Err(TrafficReportError::Definite(error)) => {
                 self.accounting.restore_traffic(&traffic);
@@ -1391,6 +1432,12 @@ impl ManagedNode {
                 // still (fail-closed) in force, so its hint state
                 // must stay too.
                 self.note_near_quota(users);
+                // Sole funnel: WS sync.users, HTTP pull and
+                // standalone applies all record the applied set
+                // here, so the next poll does not re-apply the
+                // same users and metrics stay fresh. Only on
+                // success (failure keeps the old applied set).
+                self.sync_state.lock().await.users = Some(users.to_vec());
                 Ok(())
             }
             Err(error) => {
@@ -1527,8 +1574,10 @@ pub(crate) fn alive_snapshot_hash(alive: &HashMap<i64, Vec<String>>) -> String {
     let mut hasher = Sha256::new();
     for (uid, ips) in entries {
         hasher.update(uid.to_le_bytes());
-        let mut sorted = ips.clone();
-        sorted.sort();
+        // Sort references, not cloned strings: this runs every
+        // report/device tick even when nothing changed.
+        let mut sorted: Vec<&String> = ips.iter().collect();
+        sorted.sort_unstable();
         for ip in sorted {
             hasher.update(ip.as_bytes());
             hasher.update(b"\n");

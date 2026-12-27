@@ -54,10 +54,26 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 | `--key <token>` | Machine key from the selected panel |
 | `--machine-id <id>` | Machine ID; targeted uninstall removes that ID's instances within the selected panel type |
 | `--machine <url> <key> <id>` | Add one machine triplet, may be repeated; with `--uninstall`, removes exactly that instance |
-| `--uninstall` | Remove installed services, binaries, and related files |
-| `--all` | With `--uninstall`, remove all nodes and all data |
+| `--node-id <id>` | Node ID for node mode (`--key` carries the server_token); with `--uninstall`, removes that node ID's local instances |
+| `--node-type <type>` | Optional node type hint for node mode |
+| `--node <url> <key> <id>` | Add one node triplet (node mode), may be repeated; with `--uninstall`, removes exactly that instance |
+| `--instance-id <id>` | With `--uninstall`, remove exactly this instance ID |
+| `--health-port <port>` | Local `/healthz` port written to instance configs, default `65530` (next free port for extra instances; `0` disables) |
+| `--skip-panel-check` | Do not validate panel reachability/machine key before installing (offline installs) |
+| `--allow-insecure-panel` | Allow `http://` panel addresses (local testing only) |
+| `--log-dir <path>` | Log directory (OpenRC), default `/var/log/rsnode` |
+| `--run-dir <path>` | Run/pid directory (OpenRC), default `/run/rsnode` |
+| `--openrc-dir <path>` | OpenRC service directory, default `/etc/init.d` |
+| `--uninstall` | Remove installed services, binaries, and related files (configs and state are preserved by default, see below) |
+| `--all` | With `--uninstall`, remove all instances |
+| `--purge` | With `--uninstall`, also delete configs and state (preserved by default for reinstall) |
+| `--yes` | With `--uninstall`, do not ask for confirmation |
 | `--no-service` | Install files only, skip service registration |
 | `-h, --help` | Show help |
+
+With no binding arguments the installer installs only the binary and the manager ("install first, bind later"): afterwards run `rsnode` and pick menu 1 (bind node) or 2 (bind machine). Partial binding arguments are refused. On a non-systemd host with OpenRC available, `install.sh` switches to the OpenRC installer automatically.
+
+Uninstall preserves configs and state by default so a reinstall can reuse them; add `--purge` to delete them. `--all` means "all instances", not "all data".
 
 When run from the repo or a raw URL the script downloads the release bundle automatically; when run inside an already-unpacked release bundle it installs from local files without downloading.
 
@@ -76,6 +92,26 @@ The override selects the release source for that command without changing the pa
 Installs made before the RsNode rename (old default directories, unit names, support directory and service user) migrate automatically on the next install or upgrade: just run `rsnode update` or the installer as usual. Config, state, certificates and logs are copied to `/etc/rsnode/anytls`, `/var/lib/rsnode/anytls`, `/var/log/rsnode` and `/run/rsnode`, support files move to `$PREFIX/lib/rsnode`, units become `rsnode-<instance>` and the service user becomes `rsnode` (a customized service user is preserved). Absolute paths inside instance configs are rewritten to the new directories.
 
 The old files are kept until the migrated services restart healthy, so a failed upgrade rolls back to the old units and binary; a backup of the old units and install metadata is left under the new state directory as `.pre-rename-backup-*`. With `--no-service`, `--no-restart` or a non-root run the old layout is kept for the still-running processes and the script says so; re-running install/upgrade with service restart finishes the cleanup. The old service account is kept for rollback and removed by a purge uninstall. Environment variables are now spelled `RSNODE_*`; the old spellings are still read as a fallback.
+
+## Logs and rotation (OpenRC note)
+
+On systemd installs, logs go to journald and are rotated by the system. On OpenRC installs, each instance writes to `/var/log/rsnode/rsnode-<instance>.log` (directory `0700`, file `0600`, owned by the `rsnode` service user; `--log-dir` changes the directory).
+
+**The installer does not currently install a logrotate config**, so OpenRC logs grow without bound unless you add rotation yourself. For example, on a host with logrotate, create `/etc/logrotate.d/rsnode`:
+
+```
+/var/log/rsnode/*.log {
+    daily
+    rotate 7
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su rsnode rsnode
+}
+```
+
+`copytruncate` matters because supervise-daemon keeps the log file open; rename-based rotation would leave it writing to the old file. If you used a custom `--log-dir` or service user, adjust the path and the `su` line. On Alpine, install logrotate first and make sure a cron job actually runs it.
 
 ## Local Config File
 
@@ -142,7 +178,7 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
   --machine https://api.example.com MACHINE_KEY 1
 ```
 
-Wipe RsNode from this host:
+Remove every instance from this host (configs and state are still preserved; add `--purge --yes` to delete the data too):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \

@@ -9,18 +9,6 @@ pub struct HostMetrics {
     pub net: NetSpeedStat,
 }
 
-pub fn collect_host_metrics() -> HostMetrics {
-    #[cfg(target_os = "linux")]
-    {
-        linux::collect_host_metrics()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        HostMetrics::default()
-    }
-}
-
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Seconds since process start (metrics `uptime`).
@@ -32,14 +20,30 @@ pub fn process_uptime_secs() -> u64 {
 }
 
 pub fn collect_status() -> StatusPayload {
+    collect_status_and_host().0
+}
+
+/// Status payload and host metrics from one sampling pass.
+///
+/// The CPU/network figures are deltas between samples held in
+/// process-global samplers. Sampling separately for the status
+/// payload and the metrics object (and again per node in machine
+/// mode) split those deltas across near-simultaneous calls, so
+/// each caller reported a slice of the interval instead of the
+/// interval, on top of re-reading `/proc/stat`, `/proc/meminfo`,
+/// `/proc/loadavg` and `/proc/net/dev` every time. One pass is
+/// cached for two seconds — report cycles are at least five
+/// seconds apart per node — and shared by every caller in the
+/// window.
+pub fn collect_status_and_host() -> (StatusPayload, HostMetrics) {
     #[cfg(target_os = "linux")]
     {
-        linux::collect_status()
+        linux::collect_status_and_host()
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        StatusPayload::default()
+        (StatusPayload::default(), HostMetrics::default())
     }
 }
 
@@ -55,16 +59,28 @@ mod linux {
 
     static CPU_SAMPLER: OnceLock<Mutex<CpuSampler>> = OnceLock::new();
 
-    pub fn collect_status() -> StatusPayload {
-        let host = collect_host_metrics();
-        StatusPayload {
-            cpu: cpu_usage(),
-            mem: memory(),
-            swap: swap(),
-            disk: disk(),
-            net: Some(host.net),
-            kernel_status: None,
+    pub fn collect_status_and_host() -> (StatusPayload, HostMetrics) {
+        static CACHE: OnceLock<Mutex<Option<(std::time::Instant, StatusPayload, HostMetrics)>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        let mut cached = cache.lock().expect("status cache poisoned");
+        if let Some((at, status, host)) = cached.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(2)
+        {
+            return (status.clone(), host.clone());
         }
+        let host = collect_host_metrics();
+        let meminfo = read_meminfo();
+        let status = StatusPayload {
+            cpu: cpu_usage(),
+            mem: memory(&meminfo),
+            swap: swap(&meminfo),
+            disk: disk(),
+            net: Some(host.net.clone()),
+            kernel_status: None,
+        };
+        *cached = Some((std::time::Instant::now(), status.clone(), host.clone()));
+        (status, host)
     }
 
     fn cpu_usage() -> f64 {
@@ -75,8 +91,7 @@ mod linux {
             .unwrap_or_default()
     }
 
-    fn memory() -> MemoryStat {
-        let meminfo = read_meminfo();
+    fn memory(meminfo: &std::collections::HashMap<&'static str, u64>) -> MemoryStat {
         let total = meminfo.get("MemTotal").copied().unwrap_or(0);
         let available = meminfo
             .get("MemAvailable")
@@ -95,8 +110,7 @@ mod linux {
         }
     }
 
-    fn swap() -> MemoryStat {
-        let meminfo = read_meminfo();
+    fn swap(meminfo: &std::collections::HashMap<&'static str, u64>) -> MemoryStat {
         let total = meminfo.get("SwapTotal").copied().unwrap_or(0);
         let free = meminfo.get("SwapFree").copied().unwrap_or(0);
         MemoryStat {

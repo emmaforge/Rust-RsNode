@@ -867,7 +867,9 @@ fn parse_duration_secs(value: &serde_json::Value, field: &str) -> anyhow::Result
                 };
                 let amount: f64 = amount.parse().map_err(|_| invalid())?;
                 ensure!(amount.is_finite() && amount >= 0.0, "{}", invalid());
-                total_nanos += (amount * unit_nanos as f64) as u128;
+                total_nanos = total_nanos
+                    .checked_add((amount * unit_nanos as f64) as u128)
+                    .ok_or_else(invalid)?;
                 rest = tail;
             }
             u64::try_from(total_nanos.div_ceil(1_000_000_000))

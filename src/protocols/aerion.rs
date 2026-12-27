@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
-use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 mod flux;
@@ -51,10 +50,26 @@ pub struct ServerController {
     /// user until the next sync.
     replace_lock: AsyncMutex<()>,
     watched_tls_files: Mutex<WatchedTlsFiles>,
+    /// Fingerprint of the last config that applied successfully
+    /// and is still serving. Re-applying the identical config
+    /// (WS replay, resume, poll/WS race) used to restart the
+    /// listener and cancel live sessions; the runtime-level
+    /// equality gate does not cover every entry point (resume
+    /// calls the controller directly). Cleared whenever the
+    /// listener stops, so a dead/stopped listener is never
+    /// gated away from recovery.
+    applied_config_fingerprint: Mutex<Option<String>>,
+    /// Fingerprint of the last user set that replaced
+    /// successfully. A duplicate sync.users used to clone the
+    /// whole previous set, flush traffic twice and rebuild core
+    /// users for no change. Only recorded on success: a failed
+    /// replacement must retry in full (fail-closed revocation
+    /// state included), never be gated as "already applied".
+    applied_users_fingerprint: Mutex<Option<String>>,
     inner: AsyncMutex<Option<RunningServer>>,
     routing: RoutingConfig,
     geo_dir: PathBuf,
-    outbound_handles: Mutex<Vec<JoinHandle<()>>>,
+    outbound_tasks: Mutex<Option<Arc<crate::task_registry::TaskRegistry>>>,
     last_geo_check: Mutex<Option<Instant>>,
 }
 
@@ -103,10 +118,12 @@ impl ServerController {
             flush_lock: AsyncMutex::new(()),
             replace_lock: AsyncMutex::new(()),
             watched_tls_files: Mutex::new(Vec::new()),
+            applied_config_fingerprint: Mutex::new(None),
+            applied_users_fingerprint: Mutex::new(None),
             inner: AsyncMutex::new(None),
             routing,
             geo_dir,
-            outbound_handles: Mutex::new(Vec::new()),
+            outbound_tasks: Mutex::new(None),
             last_geo_check: Mutex::new(None),
         }
     }
@@ -119,6 +136,22 @@ impl ServerController {
         let _replace_guard = self.replace_lock.lock().await;
         reject_unimplemented_security_config(self.protocol.as_str(), remote)?;
         ignore_unmapped_fallbacks(self.protocol.as_str(), remote);
+        // Fingerprint gate: identical config already serving ->
+        // no listener restart, no session cancellation. The
+        // listener must actually be running (or legitimately
+        // stopped for an empty user set); a dead listener falls
+        // through to a full restart attempt.
+        let fingerprint = config_fingerprint(remote);
+        let already_applied = self
+            .applied_config_fingerprint
+            .lock()
+            .expect("config fingerprint lock poisoned")
+            .as_deref()
+            == Some(fingerprint.as_str());
+        if already_applied && (self.listener_running().await || self.users.read().await.is_empty())
+        {
+            return Ok(());
+        }
         // Stored only after a successful apply (inside restart):
         // a bind/cert failure leaves the old config serving and
         // reported as failure, never success.
@@ -156,6 +189,23 @@ impl ServerController {
 
     pub async fn replace_users(&self, users: &[PanelUser]) -> anyhow::Result<()> {
         let _replace_guard = self.replace_lock.lock().await;
+        // Fingerprint gate before cloning the previous set:
+        // duplicate syncs (WS replay + poll) skip the clone, the
+        // double traffic flush and the core rebuild. Billing is
+        // unaffected — the periodic track flush still runs, and
+        // shutdown flushes separately. A non-empty set with no
+        // listener running is NOT gated: replacement is also the
+        // recovery path that respawns it.
+        let fingerprint = users_fingerprint(users);
+        let already_applied = self
+            .applied_users_fingerprint
+            .lock()
+            .expect("users fingerprint lock poisoned")
+            .as_deref()
+            == Some(fingerprint.as_str());
+        if already_applied && (users.is_empty() || self.listener_running().await) {
+            return Ok(());
+        }
         let previous_users = self.users.read().await.clone();
         let active = users
             .iter()
@@ -217,6 +267,12 @@ impl ServerController {
             .lock()
             .expect("Aerion traffic lock poisoned")
             .retain(|uid, _| active.contains(uid));
+        if result.is_ok() {
+            *self
+                .applied_users_fingerprint
+                .lock()
+                .expect("users fingerprint lock poisoned") = Some(fingerprint);
+        }
         result
     }
 
@@ -238,7 +294,7 @@ impl ServerController {
         }
         if inner.is_some() {
             if protocol_requires_listener_user_reload(self.protocol)
-                && credentials_changed(self.protocol, &remote, previous_users, users)
+                && credentials_changed_from(self.protocol, &remote, previous_users, &core_users)
             {
                 info!(
                     protocol = self.protocol.as_str(),
@@ -345,7 +401,9 @@ impl ServerController {
     /// Weekly geo refresh: checked at most hourly from the asset
     /// refresh tick; data files older than 7 days are re-downloaded
     /// inside `build_router`, and the router is hot-swapped (no
-    /// listener restart) only when content actually changed.
+    /// listener restart) only when content actually changed. The
+    /// fingerprint gate (`geo_refresh_due`) skips the rebuild
+    /// entirely while every loaded file is unchanged and fresh.
     async fn refresh_geo_data(&self) {
         {
             let mut last = self.last_geo_check.lock().expect("geo check lock poisoned");
@@ -357,6 +415,12 @@ impl ServerController {
         let Some(remote) = self.remote.read().await.clone() else {
             return;
         };
+        // Skip the full recompile when every geo file the build
+        // would load is unchanged, fresh, and loaded cleanly last
+        // time: the rebuilt table would be identical and aborted.
+        if !crate::routing::geo_refresh_due(&remote, &self.routing, &self.geo_dir).await {
+            return;
+        }
         match crate::routing::build_router(&remote, &self.routing, &self.geo_dir, false).await {
             Ok(built) => {
                 if built.geo_changed {
@@ -381,15 +445,15 @@ impl ServerController {
 
     fn install_router(&self, built: crate::routing::BuiltRouter) {
         self.core.set_server_router(Some(built.router));
-        let old = std::mem::replace(
-            &mut *self
-                .outbound_handles
-                .lock()
-                .expect("outbound handles lock poisoned"),
-            built.handles,
-        );
-        for handle in old {
-            handle.abort();
+        let old = self
+            .outbound_tasks
+            .lock()
+            .expect("outbound tasks lock poisoned")
+            .replace(built.tasks);
+        // Abort the replaced router's whole task tree, in-flight
+        // per-connection children included (see TaskRegistry).
+        if let Some(old) = old {
+            old.abort_all();
         }
     }
 
@@ -397,12 +461,12 @@ impl ServerController {
         self.core.set_server_router(None);
         let old = std::mem::take(
             &mut *self
-                .outbound_handles
+                .outbound_tasks
                 .lock()
-                .expect("outbound handles lock poisoned"),
+                .expect("outbound tasks lock poisoned"),
         );
-        for handle in old {
-            handle.abort();
+        if let Some(old) = old {
+            old.abort_all();
         }
     }
 
@@ -417,30 +481,9 @@ impl ServerController {
             .last_traffic
             .lock()
             .expect("Aerion traffic lock poisoned");
-        let active = snapshots
-            .iter()
-            .map(|snapshot| snapshot.user_id.clone())
-            .collect::<HashSet<_>>();
-        for snapshot in snapshots {
-            let uid = snapshot
-                .user_id
-                .parse::<i64>()
-                .with_context(|| format!("parse Aerion user id {}", snapshot.user_id))?;
-            let previous = last.entry(snapshot.user_id).or_insert([0, 0]);
-            // Counter reset (user removed and re-added with a fresh
-            // state, or retired final followed by the new state in
-            // the same snapshot): the whole current value is new
-            // traffic, not zero.
-            let upload = counter_delta(snapshot.upload_bytes, previous[0]);
-            let download = counter_delta(snapshot.download_bytes, previous[1]);
-            previous[0] = snapshot.upload_bytes;
-            previous[1] = snapshot.download_bytes;
-            let counter = self.accounting.traffic_counter(uid);
-            counter.record_upload(upload);
-            counter.record_download(download);
-        }
-        last.retain(|uid, _| active.contains(uid));
-        Ok(())
+        account_traffic_snapshots(&snapshots, &mut last, |uid, upload, download| {
+            self.accounting.record_traffic(uid, upload, download);
+        })
     }
 
     pub async fn snapshot_alive(&self) -> anyhow::Result<HashMap<i64, Vec<String>>> {
@@ -521,6 +564,10 @@ impl ServerController {
                 .expect("watched TLS files lock poisoned")
                 .clear();
             self.core.replace_users(Vec::new())?;
+            *self
+                .applied_config_fingerprint
+                .lock()
+                .expect("config fingerprint lock poisoned") = Some(config_fingerprint(&remote));
             *self.remote.write().await = Some(remote);
             *self.applied.write().await = None;
             return Ok(());
@@ -587,6 +634,10 @@ impl ServerController {
             .watched_tls_files
             .lock()
             .expect("watched TLS files lock poisoned") = watched;
+        *self
+            .applied_config_fingerprint
+            .lock()
+            .expect("config fingerprint lock poisoned") = Some(config_fingerprint(&remote));
         *self.remote.write().await = Some(remote.clone());
         *self.applied.write().await = Some((remote, users));
         info!(
@@ -646,7 +697,15 @@ impl ServerController {
                 // desired-state bookkeeping so the next sync
                 // retries the failed change instead of diffing
                 // against users that never took effect.
+                *self
+                    .applied_users_fingerprint
+                    .lock()
+                    .expect("users fingerprint lock poisoned") = Some(users_fingerprint(&users));
                 *self.users.write().await = users;
+                *self
+                    .applied_config_fingerprint
+                    .lock()
+                    .expect("config fingerprint lock poisoned") = Some(config_fingerprint(&remote));
                 error!(
                     protocol = self.protocol.as_str(),
                     "config apply failed; previous listener restored"
@@ -659,6 +718,14 @@ impl ServerController {
                     "config apply failed and rollback also failed; node is down until next sync"
                 );
                 *self.applied.write().await = None;
+                *self
+                    .applied_config_fingerprint
+                    .lock()
+                    .expect("config fingerprint lock poisoned") = None;
+                *self
+                    .applied_users_fingerprint
+                    .lock()
+                    .expect("users fingerprint lock poisoned") = None;
                 self.clear_router();
             }
         }
@@ -671,6 +738,10 @@ impl ServerController {
 
     async fn stop_locked(&self, inner: &mut Option<RunningServer>) {
         self.stop_listeners_locked(inner, false).await;
+        *self
+            .applied_config_fingerprint
+            .lock()
+            .expect("config fingerprint lock poisoned") = None;
         self.clear_router();
     }
 
@@ -710,6 +781,142 @@ impl ServerController {
                 }
             }
         }
+    }
+}
+
+/// SHA-256 over the `Debug` rendering, streamed into the
+/// hasher so no full-size string is allocated. `NodeConfigResponse`
+/// has no `Serialize` derive; Debug covers every field, and any
+/// ordering nondeterminism inside `Value` maps can only cause a
+/// false "changed" (one extra restart), never a false "same".
+fn config_fingerprint(remote: &NodeConfigResponse) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    struct HasherWriter(Sha256);
+    impl std::fmt::Write for HasherWriter {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.update(text.as_bytes());
+            Ok(())
+        }
+    }
+    let mut writer = HasherWriter(Sha256::new());
+    let _ = write!(writer, "{remote:?}");
+    format!("{:x}", writer.0.finalize())
+}
+
+/// SHA-256 over every user field that can affect the core or
+/// accounting, hashed field-by-field without cloning the set.
+/// Order-sensitive on purpose: a reordered list is treated as
+/// changed (full replacement), the safe direction.
+fn users_fingerprint(users: &[PanelUser]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((users.len() as u64).to_le_bytes());
+    for user in users {
+        hasher.update(user.id.to_le_bytes());
+        for text in [&user.uuid, &user.password, &user.email] {
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        for number in [
+            user.alter_id,
+            user.speed_limit,
+            user.device_limit,
+            user.connection_limit,
+        ] {
+            hasher.update(number.to_le_bytes());
+        }
+        for hint in [
+            &user.near_quota,
+            &user.remaining_bytes,
+            &user.quota_bytes,
+            &user.remaining_ratio,
+            &user.remaining_percent,
+        ] {
+            match hint {
+                Some(value) => {
+                    hasher.update([1u8]);
+                    hasher.update(value.to_string().as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Account one drained traffic snapshot against the baselines.
+///
+/// Every user id is parsed BEFORE any accounting happens. The
+/// snapshot is drained from the core (`take_traffic_snapshot`),
+/// so a parse failure part-way through the old loop aborted the
+/// flush and permanently lost every entry after the bad one —
+/// including retired users' final counters, which never appear
+/// again. Now unparseable ids are collected and reported after
+/// every parseable entry has been accounted in snapshot order
+/// (order matters: a retired final followed by the same user's
+/// fresh state must diff sequentially). Baselines advance only
+/// for accounted entries, so a caller retrying the flush after
+/// the error re-diffs against the new baselines and cannot
+/// double-count; the unparseable entry's bytes are the only
+/// loss, and they are named in the returned error.
+fn account_traffic_snapshots(
+    snapshots: &[::aerion::core::TrafficSnapshot],
+    last: &mut HashMap<String, [u64; 2]>,
+    mut record: impl FnMut(i64, u64, u64),
+) -> anyhow::Result<()> {
+    // Parse/validate all ids up front, before touching
+    // baselines or accounting.
+    let parsed: Vec<Result<i64, String>> = snapshots
+        .iter()
+        .map(|snapshot| {
+            snapshot
+                .user_id
+                .parse::<i64>()
+                .map_err(|_| snapshot.user_id.clone())
+        })
+        .collect();
+    // Borrowed active set: cloning every user id string per
+    // flush (10s track tick) was pure allocation churn.
+    let active = snapshots
+        .iter()
+        .map(|snapshot| snapshot.user_id.as_str())
+        .collect::<HashSet<_>>();
+    let mut errors: Vec<String> = Vec::new();
+    for (snapshot, uid) in snapshots.iter().zip(parsed) {
+        let uid = match uid {
+            Ok(uid) => uid,
+            Err(user_id) => {
+                errors.push(format!(
+                    "parse Aerion user id {user_id} ({} upload / {} download bytes unaccounted)",
+                    snapshot.upload_bytes, snapshot.download_bytes
+                ));
+                continue;
+            }
+        };
+        let previous = match last.get_mut(&snapshot.user_id) {
+            Some(previous) => previous,
+            None => last.entry(snapshot.user_id.clone()).or_insert([0, 0]),
+        };
+        // Counter reset (user removed and re-added with a fresh
+        // state, or retired final followed by the new state in
+        // the same snapshot): the whole current value is new
+        // traffic, not zero.
+        let upload = counter_delta(snapshot.upload_bytes, previous[0]);
+        let download = counter_delta(snapshot.download_bytes, previous[1]);
+        previous[0] = snapshot.upload_bytes;
+        previous[1] = snapshot.download_bytes;
+        record(uid, upload, download);
+    }
+    last.retain(|uid, _| active.contains(uid.as_str()));
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "traffic flush accounted all parseable users but {} user id(s) failed: {}",
+            errors.len(),
+            errors.join("; ")
+        )
     }
 }
 
@@ -2183,17 +2390,30 @@ pub(super) fn protocol_requires_listener_user_reload(protocol: ProtocolKind) -> 
     )
 }
 
+#[cfg(test)]
 pub(super) fn credentials_changed(
     protocol: ProtocolKind,
     remote: &NodeConfigResponse,
     previous_users: &[PanelUser],
     current_users: &[PanelUser],
 ) -> bool {
-    let old_creds = match core_users(protocol, remote, previous_users) {
+    let new_creds = match core_users(protocol, remote, current_users) {
         Ok(users) => users,
         Err(_) => return true,
     };
-    let new_creds = match core_users(protocol, remote, current_users) {
+    credentials_changed_from(protocol, remote, previous_users, &new_creds)
+}
+
+/// Same check with the new core-user set already computed by the
+/// caller, so a user sync does not derive every credential
+/// (Shadowsocks key material included) twice.
+fn credentials_changed_from(
+    protocol: ProtocolKind,
+    remote: &NodeConfigResponse,
+    previous_users: &[PanelUser],
+    new_creds: &[::aerion::core::CoreUser],
+) -> bool {
+    let old_creds = match core_users(protocol, remote, previous_users) {
         Ok(users) => users,
         Err(_) => return true,
     };

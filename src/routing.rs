@@ -25,10 +25,9 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::config::RoutingConfig;
@@ -43,16 +42,23 @@ use ::aerion::server_routing::{
 };
 
 const MAX_GEO_BYTES: usize = 64 * 1024 * 1024;
+/// sha256 sidecar cap: 64 hex chars plus an optional filename.
+/// Anything larger is not a checksum file.
+const MAX_SIDECAR_BYTES: usize = 4 * 1024;
 const GEO_STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_RULES: usize = 10_000;
 const MAX_MATCH_ENTRIES: usize = 10_000;
 const SUPPORTED_PROTOCOLS: &[&str] = &["tls", "http", "bittorrent", "ssh", "dns"];
 
-/// A compiled router plus the outbound client tasks it depends on.
-/// Dropping/aborting the handles stops the loopback SOCKS listeners.
+/// A compiled router plus every task it spawned (outbound
+/// listeners, chain relays, dns-direct) in one registry.
+/// Aborting cancels the whole tree — including per-connection
+/// children, which bare listener `JoinHandle`s never reached:
+/// a replaced router's dns-direct/chain connections used to keep
+/// serving the old configuration until they idled out.
 pub struct BuiltRouter {
     pub router: Arc<ServerRouter>,
-    pub handles: Vec<JoinHandle<()>>,
+    pub tasks: Arc<crate::task_registry::TaskRegistry>,
     /// True when geo data content changed during this build (used by
     /// the weekly refresh to decide whether to hot-swap).
     pub geo_changed: bool,
@@ -60,10 +66,158 @@ pub struct BuiltRouter {
 
 impl BuiltRouter {
     pub fn abort(self) {
-        for handle in self.handles {
-            handle.abort();
+        self.tasks.abort_all();
+    }
+}
+
+/// (len, mtime) identity of a data file on disk.
+type FileFingerprint = (u64, SystemTime);
+
+fn fingerprint_of(meta: &std::fs::Metadata) -> Option<FileFingerprint> {
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+async fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    fingerprint_of(&tokio::fs::metadata(path).await.ok()?)
+}
+
+/// Process-wide cache of parsed `.srs` rule sets, keyed by file
+/// path and validated by (len, mtime). Geo files are megabytes of
+/// compiled domain/IP rules; without this every router build
+/// (config apply per node, hourly refresh check) re-read and
+/// re-parsed every set, and nodes sharing one geo dir each kept
+/// their own copy. The `Arc` is shared into every route table
+/// that references the set, so one parse serves all nodes.
+struct CachedGeo {
+    fingerprint: FileFingerprint,
+    rules: Arc<Vec<HeadlessRule>>,
+}
+
+fn geo_parse_cache() -> &'static Mutex<HashMap<PathBuf, CachedGeo>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedGeo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_geo(path: &Path, fingerprint: FileFingerprint) -> Option<Arc<Vec<HeadlessRule>>> {
+    let cache = geo_parse_cache().lock().expect("geo parse cache poisoned");
+    cache
+        .get(path)
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .map(|entry| entry.rules.clone())
+}
+
+fn store_geo_cache(path: &Path, fingerprint: FileFingerprint, rules: &Arc<Vec<HeadlessRule>>) {
+    let mut cache = geo_parse_cache().lock().expect("geo parse cache poisoned");
+    // Bound the cache: panel-driven category churn must not pin
+    // every set ever loaded. Clearing only drops the cache's own
+    // Arc; live route tables keep their sets alive.
+    if cache.len() >= 128 && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(
+        path.to_path_buf(),
+        CachedGeo {
+            fingerprint,
+            rules: rules.clone(),
+        },
+    );
+}
+
+/// What the last successful router build for one (geo dir, routing
+/// input) pair observed on disk. The hourly geo refresh compares
+/// against this registry and skips the full recompile (rule
+/// compilation plus spawning and aborting every outbound client
+/// listener) when nothing it would load has changed, gone stale,
+/// or previously failed. A failed load stays `failed` so the
+/// hourly retry of an unavailable set is preserved exactly.
+#[derive(Clone)]
+struct GeoFileState {
+    fingerprint: Option<FileFingerprint>,
+    failed: bool,
+    /// Geo data files trigger a rebuild once older than
+    /// `GEO_STALE_AFTER` (the weekly re-download); the operator
+    /// custom_config file only triggers on change.
+    stale_triggers: bool,
+}
+
+type GeoRegistry = HashMap<(PathBuf, String), Vec<(PathBuf, GeoFileState)>>;
+
+fn geo_registry() -> &'static Mutex<GeoRegistry> {
+    static REGISTRY: OnceLock<Mutex<GeoRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Identity of the routing inputs that decide which geo files a
+/// build loads: panel routes/custom routes/custom outbounds plus
+/// the local routing settings (toggles, custom_config path, raw
+/// custom routes/outbounds). The custom_config *contents* are
+/// tracked separately by file fingerprint in the registry.
+fn router_config_key(remote: &NodeConfigResponse, settings: &RoutingConfig) -> String {
+    use sha2::{Digest, Sha256};
+    // Stream Debug output into the hasher instead of building one
+    // large intermediate String for big custom routing inputs.
+    struct HashWriter<'a>(&'a mut Sha256);
+    impl std::fmt::Write for HashWriter<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
         }
     }
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    let _ = write!(
+        HashWriter(&mut hasher),
+        "{:?}|{:?}|{:?}|{:?}",
+        remote.routes,
+        remote.custom_routes,
+        remote.custom_outbounds,
+        settings
+    );
+    format!("{:x}", hasher.finalize())
+}
+
+/// Whether the hourly geo refresh needs a full router rebuild:
+/// no build recorded for this routing input yet, a geo file that
+/// failed to load last time (retry), a file whose fingerprint
+/// changed or vanished, or a geo file past the weekly staleness
+/// bound (re-download). Everything else would recompile to the
+/// identical table and be aborted, so it is skipped.
+pub async fn geo_refresh_due(
+    remote: &NodeConfigResponse,
+    settings: &RoutingConfig,
+    geo_dir: &Path,
+) -> bool {
+    let key = (geo_dir.to_path_buf(), router_config_key(remote, settings));
+    let entries = {
+        let registry = geo_registry().lock().expect("geo registry poisoned");
+        match registry.get(&key) {
+            Some(entries) => entries.clone(),
+            None => return true,
+        }
+    };
+    for (path, state) in &entries {
+        if state.failed {
+            return true;
+        }
+        let current = file_fingerprint(path).await;
+        if current != state.fingerprint {
+            return true;
+        }
+        if state.stale_triggers {
+            match current {
+                Some((_, modified)) => {
+                    let stale = SystemTime::now()
+                        .duration_since(modified)
+                        .map_or(true, |age| age > GEO_STALE_AFTER);
+                    if stale {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
+        }
+    }
+    false
 }
 
 /// One downloadable `.srs` data file from a fixed upstream URL.
@@ -179,6 +333,10 @@ struct GeoStore {
     /// Operator rule-sets from custom_config `route.rule_set`
     /// (local .srs files / remote https), keyed by tag.
     local_sets: HashMap<String, Arc<Vec<HeadlessRule>>>,
+    /// Every geo file this build loaded (or tried to), with the
+    /// fingerprint observed afterwards; recorded into the geo
+    /// registry on a successful build for the hourly gate.
+    loaded: Vec<(PathBuf, GeoFileState)>,
 }
 
 impl GeoStore {
@@ -189,6 +347,7 @@ impl GeoStore {
             changed: false,
             cache: HashMap::new(),
             local_sets: HashMap::new(),
+            loaded: Vec::new(),
         }
     }
 
@@ -212,6 +371,15 @@ impl GeoStore {
             };
         }
         let result = self.load_uncached(spec).await;
+        let path = self.dir.join(&spec.file_name);
+        self.loaded.push((
+            path.clone(),
+            GeoFileState {
+                fingerprint: file_fingerprint(&path).await,
+                failed: result.is_err(),
+                stale_triggers: true,
+            },
+        ));
         match result {
             Ok(rules) => {
                 self.cache
@@ -242,26 +410,41 @@ impl GeoStore {
             .await
             .with_context(|| format!("create geo data dir {}", self.dir.display()))?;
         let path = self.dir.join(&spec.file_name);
-        let existing = tokio::fs::read(&path).await.ok();
-        let stale = match tokio::fs::metadata(&path).await {
-            Ok(meta) => meta
+        let meta = tokio::fs::metadata(&path).await.ok();
+        let fingerprint = meta.as_ref().and_then(fingerprint_of);
+        let stale = match &meta {
+            Some(meta) => meta
                 .modified()
                 .ok()
                 .and_then(|modified| SystemTime::now().duration_since(modified).ok())
                 .is_none_or(|age| age > GEO_STALE_AFTER),
-            Err(_) => true,
+            None => true,
         };
-        if let Some(bytes) = &existing
-            && !stale
-            && !self.force_refresh
-        {
-            match parse_geo(bytes, spec) {
-                Ok(rules) => return Ok(rules),
-                Err(error) => {
-                    warn!(file = %spec.file_name, %error, "cached geo data is corrupt; re-downloading");
+        if !stale && !self.force_refresh {
+            // Fresh file: serve the shared parsed set when another
+            // build (or node) already parsed this exact file.
+            if let Some(fingerprint) = fingerprint
+                && let Some(rules) = cached_geo(&path, fingerprint)
+            {
+                return Ok(rules);
+            }
+            if let Ok(bytes) = crate::file_read::read_capped(&path, MAX_GEO_BYTES).await {
+                match parse_geo(&bytes, spec) {
+                    Ok(rules) => {
+                        if let Some(fingerprint) = fingerprint {
+                            store_geo_cache(&path, fingerprint, &rules);
+                        }
+                        return Ok(rules);
+                    }
+                    Err(error) => {
+                        warn!(file = %spec.file_name, %error, "cached geo data is corrupt; re-downloading");
+                    }
                 }
             }
         }
+        let existing = crate::file_read::read_capped(&path, MAX_GEO_BYTES)
+            .await
+            .ok();
         match download_geo(spec).await {
             Ok(bytes) => {
                 let rules = parse_geo(&bytes, spec)?;
@@ -272,6 +455,9 @@ impl GeoStore {
                     // Refresh mtime so the weekly check does not
                     // re-download identical content every hour.
                     let _ = write_atomic(&path, &bytes).await;
+                }
+                if let Some(fingerprint) = file_fingerprint(&path).await {
+                    store_geo_cache(&path, fingerprint, &rules);
                 }
                 Ok(rules)
             }
@@ -352,26 +538,82 @@ async fn download_geo(spec: &GeoSpec) -> anyhow::Result<Vec<u8>> {
     }
     // Verify the published sha256 sidecar when the upstream provides
     // one; absence is not fatal (xbnode behaviour), mismatch is.
-    if let Ok(sidecar) = client.get(format!("{}.sha256", spec.url)).send().await
+    // The sidecar body is streamed under a 4 KiB cap instead of
+    // `text()`: a hostile or broken upstream answering the sidecar
+    // URL with an unbounded body must not be allocated whole.
+    // Oversize is fatal to the download (the caller keeps the
+    // previous geo data), not treated as "no sidecar" — otherwise
+    // padding the sidecar would silently downgrade away checksum
+    // verification of the payload.
+    if let Ok(mut sidecar) = client.get(format!("{}.sha256", spec.url)).send().await
         && sidecar.status().is_success()
-        && let Ok(text) = sidecar.text().await
-        && let Some(expected) = text.split_whitespace().next()
-        && expected.len() == 64
-        && expected.chars().all(|c| c.is_ascii_hexdigit())
     {
-        use sha2::Digest;
-        let actual = hex::encode(sha2::Sha256::digest(&bytes));
         ensure!(
-            actual.eq_ignore_ascii_case(expected),
-            "geo data {} sha256 mismatch",
-            spec.file_name
+            sidecar.url().scheme() == "https",
+            "geo sidecar {}.sha256 redirected to a non-https URL",
+            spec.url
         );
+        if let Some(length) = sidecar.content_length() {
+            ensure!(
+                length <= MAX_SIDECAR_BYTES as u64,
+                "geo data {} sha256 sidecar is too large ({length} bytes)",
+                spec.file_name
+            );
+        }
+        let mut body = Vec::new();
+        // A mid-body read error keeps the old `text()` behaviour
+        // (sidecar unusable, verification skipped); only oversize
+        // and non-https are fatal, per above.
+        let mut read_complete = true;
+        loop {
+            match sidecar.chunk().await {
+                Ok(Some(chunk)) => push_sidecar_chunk(&mut body, &chunk, &spec.file_name)?,
+                Ok(None) => break,
+                Err(_) => {
+                    read_complete = false;
+                    break;
+                }
+            }
+        }
+        if read_complete && let Some(expected) = sidecar_expected_hash(&body) {
+            use sha2::Digest;
+            let actual = hex::encode(sha2::Sha256::digest(&bytes));
+            ensure!(
+                actual.eq_ignore_ascii_case(expected),
+                "geo data {} sha256 mismatch",
+                spec.file_name
+            );
+        }
     }
     Ok(bytes)
 }
 
+/// Append one streamed sidecar chunk, rejecting (without
+/// appending) any chunk that would cross the cap, so a chunked
+/// or lying-Content-Length body is bounded exactly like a
+/// declared-oversize one.
+fn push_sidecar_chunk(body: &mut Vec<u8>, chunk: &[u8], file_name: &str) -> anyhow::Result<()> {
+    ensure!(
+        body.len() + chunk.len() <= MAX_SIDECAR_BYTES,
+        "geo data {file_name} sha256 sidecar exceeds size limit"
+    );
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// First whitespace-separated token of a sidecar body, when it is
+/// exactly a 64-char hex sha256. Anything else (HTML error page,
+/// empty body) means "no usable sidecar", as before.
+fn sidecar_expected_hash(body: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let expected = text.split_whitespace().next()?;
+    (expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit())).then_some(expected)
+}
+
 async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("srs.tmp");
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("srs.tmp-{}-{unique}", std::process::id()));
     tokio::fs::write(&tmp, bytes)
         .await
         .with_context(|| format!("write {}", tmp.display()))?;
@@ -1648,13 +1890,22 @@ struct CustomSections {
     rule_sets: Vec<(String, Arc<Vec<HeadlessRule>>)>,
     final_outbound: Option<String>,
     dns: Option<Arc<crate::dns_override::DnsOverride>>,
+    /// Local files this build read (operator rule_set `.srs`
+    /// files), with the fingerprint observed *before* reading.
+    /// Recorded into the geo registry so editing one triggers the
+    /// hourly rebuild gate exactly like editing custom_config
+    /// itself; previously only the custom_config file was tracked,
+    /// so a changed local rule-set silently never hot-swapped.
+    tracked_files: Vec<(PathBuf, Option<FileFingerprint>)>,
 }
 
 /// Load an operator custom config file (JSON or YAML). Missing or
 /// empty file is a warning + `None` (xbnode semantics); a present
 /// but unparseable file fails config apply loudly.
 pub(crate) async fn load_custom_config(path: &Path) -> anyhow::Result<Option<Value>> {
-    let raw = match tokio::fs::read(path).await {
+    // Size pre-check inside read_capped: an oversize custom
+    // config is refused from its metadata, not after a full read.
+    let raw = match crate::file_read::read_capped(path, crate::file_read::MAX_CONFIG_BYTES).await {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             warn!(path = %path.display(), "custom config file not found, skipping");
@@ -1664,11 +1915,6 @@ pub(crate) async fn load_custom_config(path: &Path) -> anyhow::Result<Option<Val
             return Err(error).with_context(|| format!("read custom config {}", path.display()));
         }
     };
-    ensure!(
-        raw.len() <= 4 * 1024 * 1024,
-        "custom config {} is too large",
-        path.display()
-    );
     let text = String::from_utf8(raw)
         .with_context(|| format!("custom config {} is not valid UTF-8", path.display()))?;
     if text.trim().is_empty() {
@@ -1791,9 +2037,12 @@ async fn parse_custom_route_section(
                     "custom_config route.rule_set has too many entries"
                 );
                 for definition in definitions {
-                    sections
-                        .rule_sets
-                        .push(load_rule_set_definition(definition, base_dir, geo_dir).await?);
+                    let (tag, rules, tracked) =
+                        load_rule_set_definition(definition, base_dir, geo_dir).await?;
+                    sections.rule_sets.push((tag, rules));
+                    if let Some(tracked) = tracked {
+                        sections.tracked_files.push(tracked);
+                    }
                 }
             }
             "final" => {
@@ -1862,7 +2111,11 @@ async fn load_rule_set_definition(
     definition: &Value,
     base_dir: &Path,
     geo_dir: &Path,
-) -> anyhow::Result<(String, Arc<Vec<HeadlessRule>>)> {
+) -> anyhow::Result<(
+    String,
+    Arc<Vec<HeadlessRule>>,
+    Option<(PathBuf, Option<FileFingerprint>)>,
+)> {
     let object = definition
         .as_object()
         .context("custom_config route.rule_set entries must be objects")?;
@@ -1890,9 +2143,28 @@ async fn load_rule_set_definition(
             } else {
                 PathBuf::from(&path)
             };
-            tokio::fs::read(&path).await.with_context(|| {
-                format!("read custom_config rule_set {tag:?} at {}", path.display())
-            })?
+            // Shared parsed cache, same as downloaded geo sets:
+            // unchanged operator files are not re-parsed per build.
+            // Fingerprint before reading: if the file changes
+            // mid-build, the registry records the older identity
+            // and the refresh gate stays due, instead of recording
+            // the new identity for a table built from old content.
+            let fingerprint = file_fingerprint(&path).await;
+            if let Some(fingerprint) = fingerprint
+                && let Some(rules) = cached_geo(&path, fingerprint)
+            {
+                return Ok((tag, rules, Some((path, Some(fingerprint)))));
+            }
+            let bytes = crate::file_read::read_capped(&path, MAX_GEO_BYTES)
+                .await
+                .with_context(|| {
+                    format!("read custom_config rule_set {tag:?} at {}", path.display())
+                })?;
+            let rules = parse_geo(&bytes, &spec)?;
+            if let Some(fingerprint) = fingerprint {
+                store_geo_cache(&path, fingerprint, &rules);
+            }
+            return Ok((tag, rules, Some((path, fingerprint))));
         }
         "remote" => {
             let url = string_field(object, "url")
@@ -1914,7 +2186,8 @@ async fn load_rule_set_definition(
                     let _ = write_atomic(&cache_path, &bytes).await;
                     bytes
                 }
-                Err(error) => match tokio::fs::read(&cache_path).await {
+                Err(error) => match crate::file_read::read_capped(&cache_path, MAX_GEO_BYTES).await
+                {
                     Ok(bytes) => {
                         warn!(tag = %tag, %error, "rule_set download failed; keeping cached copy");
                         bytes
@@ -1926,7 +2199,10 @@ async fn load_rule_set_definition(
         other => bail!("custom_config rule_set {tag:?} type {other:?} is not supported"),
     };
     let rules = parse_geo(&bytes, &spec)?;
-    Ok((tag, rules))
+    // Remote sets are re-downloaded on every build; the refresh
+    // gate tracks the custom_config file that names them, not the
+    // cache copy.
+    Ok((tag, rules, None))
 }
 
 /// Compile the full router for one node and spawn its proxy
@@ -1959,6 +2235,14 @@ pub async fn build_router(
     // merge after the private-IP block and block toggles, before
     // panel rules. Loaded on every build so edits apply on the
     // next config sync / geo refresh.
+    // Fingerprint before loading, for the same reason as local
+    // rule-sets above: an edit landing during this build must
+    // leave the refresh gate due, not be recorded as already
+    // applied to a table compiled from the previous contents.
+    let custom_fingerprint = match &settings.custom_config {
+        Some(path) => file_fingerprint(Path::new(path)).await,
+        None => None,
+    };
     let custom = match &settings.custom_config {
         Some(path) => load_custom_config(Path::new(path)).await?,
         None => None,
@@ -2076,7 +2360,7 @@ pub async fn build_router(
     // first so chained outbounds can dial their chain target
     // regardless of declaration order.
     let mut upstream_addrs: BTreeMap<String, SocketAddr> = BTreeMap::new();
-    let mut handles = Vec::new();
+    let tasks = crate::task_registry::TaskRegistry::new();
     let spawn_result = async {
         let mut listeners = Vec::new();
         for outbound in &outbounds {
@@ -2112,14 +2396,15 @@ pub async fn build_router(
                 .context("bind builtin chain target listener")?;
             let addr = listener.local_addr()?;
             builtin_chain_addrs.insert(key, addr);
-            handles.push(spawn_outbound_client(
+            spawn_outbound_client(
                 format!("chain:{chain}"),
                 listener,
                 ::aerion::SingBoxClientConfig::Route(::aerion::router::RouteClientConfig {
                     listen: addr,
                     default: decision,
                 }),
-            ));
+                &tasks,
+            );
         }
         let chain_addr = |chain: &str,
                           upstream_addrs: &BTreeMap<String, SocketAddr>,
@@ -2151,41 +2436,35 @@ pub async fn build_router(
                                 &peer.endpoint_host,
                                 peer.endpoint_port,
                             );
-                            let (relay_port, relay_handles) =
-                                spawn_chain_udp_relay(target_addr, original).await?;
-                            handles.extend(relay_handles);
+                            let relay_port =
+                                spawn_chain_udp_relay(target_addr, original, &tasks).await?;
                             peer.endpoint_host = "127.0.0.1".into();
                             peer.endpoint_port = relay_port;
                         }
                     }
                     let tag = outbound.tag.clone();
-                    handles.push(tokio::spawn(async move {
+                    tasks.spawn(async move {
                         if let Err(error) =
                             ::aerion::run_wireguard_client_listener(listener, config).await
                         {
                             warn!(outbound = %tag, %error, "wireguard outbound client exited");
                         }
-                    }));
+                    });
                 }
                 Some(CompiledClient::SingBox(json)) => {
                     let mut json = json.clone();
                     if let Some(chain) = &outbound.chain {
                         let target_addr = chain_addr(chain, &upstream_addrs, &builtin_chain_addrs)?;
-                        let (relay_port, relay_handles) =
-                            spawn_chain_relays(target_addr, &mut json, &outbound.tag).await?;
-                        handles.extend(relay_handles);
-                        let _ = relay_port;
+                        let _relay_port =
+                            spawn_chain_relays(target_addr, &mut json, &outbound.tag, &tasks)
+                                .await?;
                     }
                     let parsed: ::aerion::SingBoxOutbound = serde_json::from_value(json)
                         .with_context(|| {
                             format!("outbound {} is not a valid outbound", outbound.tag)
                         })?;
                     let config = parsed.to_client_config(addr)?;
-                    handles.push(spawn_outbound_client(
-                        outbound.tag.clone(),
-                        listener,
-                        config,
-                    ));
+                    spawn_outbound_client(outbound.tag.clone(), listener, config, &tasks);
                 }
                 None => {
                     let decision = outbound.builtin.clone().unwrap_or(RouteDecision::Direct);
@@ -2203,11 +2482,7 @@ pub async fn build_router(
                                 udp: true,
                             },
                         );
-                        handles.push(spawn_outbound_client(
-                            outbound.tag.clone(),
-                            listener,
-                            config,
-                        ));
+                        spawn_outbound_client(outbound.tag.clone(), listener, config, &tasks);
                     } else {
                         let config = ::aerion::SingBoxClientConfig::Route(
                             ::aerion::router::RouteClientConfig {
@@ -2215,11 +2490,7 @@ pub async fn build_router(
                                 default: decision,
                             },
                         );
-                        handles.push(spawn_outbound_client(
-                            outbound.tag.clone(),
-                            listener,
-                            config,
-                        ));
+                        spawn_outbound_client(outbound.tag.clone(), listener, config, &tasks);
                     }
                 }
             }
@@ -2228,9 +2499,7 @@ pub async fn build_router(
     }
     .await;
     if let Err(error) = spawn_result {
-        for handle in handles {
-            handle.abort();
-        }
+        tasks.abort_all();
         return Err(error);
     }
 
@@ -2240,18 +2509,52 @@ pub async fn build_router(
             .context("bind dns-direct outbound listener")?;
         let addr = listener.local_addr()?;
         upstream_addrs.insert(DNS_DIRECT_TAG.to_string(), addr);
-        handles.push(tokio::spawn(crate::dns_override::serve_dns_direct(
+        tasks.spawn(crate::dns_override::serve_dns_direct(
             listener,
             dns,
             settings.block_private,
-        )));
+            tasks.clone(),
+        ));
     }
 
     if let Err(error) = validate_outbounds(&table, &upstream_addrs) {
-        for handle in handles {
-            handle.abort();
-        }
+        tasks.abort_all();
         return Err(error);
+    }
+    // Record what this build observed on disk so the hourly geo
+    // refresh can skip recompiling an unchanged table. Only a
+    // successful build records: a failed build leaves the gate
+    // due so the refresh retries.
+    {
+        let mut entries = geo.loaded.clone();
+        if let Some(path) = &settings.custom_config {
+            entries.push((
+                PathBuf::from(path),
+                GeoFileState {
+                    fingerprint: custom_fingerprint,
+                    failed: false,
+                    stale_triggers: false,
+                },
+            ));
+        }
+        for (path, fingerprint) in &custom_sections.tracked_files {
+            entries.push((
+                path.clone(),
+                GeoFileState {
+                    fingerprint: *fingerprint,
+                    failed: false,
+                    stale_triggers: false,
+                },
+            ));
+        }
+        let mut registry = geo_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let key = (geo_dir.to_path_buf(), router_config_key(remote, settings));
+        // Bound panel-driven routing churn; clearing only forces
+        // one rebuild, geo gating semantics are preserved.
+        if registry.len() >= 128 && !registry.contains_key(&key) {
+            registry.clear();
+        }
+        registry.insert(key, entries);
     }
     info!(
         rules = table.rules.len(),
@@ -2265,7 +2568,7 @@ pub async fn build_router(
         router: Arc::new(
             ServerRouter::new(table, upstream_addrs).with_private_block(settings.block_private),
         ),
-        handles,
+        tasks,
         geo_changed: geo.changed,
     })
 }
@@ -2287,7 +2590,8 @@ async fn spawn_chain_relays(
     chain_addr: SocketAddr,
     json: &mut Value,
     tag: &str,
-) -> anyhow::Result<(u16, Vec<JoinHandle<()>>)> {
+    tasks: &Arc<crate::task_registry::TaskRegistry>,
+) -> anyhow::Result<u16> {
     let object = json
         .as_object_mut()
         .with_context(|| format!("outbound {tag} is not an object"))?;
@@ -2350,35 +2654,51 @@ async fn spawn_chain_relays(
     object.insert("server".into(), json!("127.0.0.1"));
     object.insert("server_port".into(), json!(relay_port));
 
-    let mut handles = Vec::new();
     {
         let target = target.clone();
-        handles.push(tokio::spawn(async move {
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(1024));
+        let child_tasks = tasks.clone();
+        tasks.spawn(async move {
             loop {
                 let (mut local, _peer) = match tcp_listener.accept().await {
                     Ok(pair) => pair,
                     Err(error) => {
-                        warn!(%error, "chain relay accept failed");
-                        return;
+                        // Transient accept errors (EMFILE) must not
+                        // kill the relay permanently.
+                        warn!(%error, "chain relay accept failed; retrying");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     }
                 };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let target = target.clone();
-                tokio::spawn(async move {
-                    match ::aerion::socks::connect_tcp(chain_addr, &target).await {
-                        Ok(mut remote) => {
+                child_tasks.spawn(async move {
+                    let _permit = permit;
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        ::aerion::socks::connect_tcp(chain_addr, &target),
+                    )
+                    .await
+                    {
+                        Ok(Ok(mut remote)) => {
                             let _ =
                                 tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                         }
-                        Err(error) => {
+                        Ok(Err(error)) => {
                             tracing::debug!(%error, "chain relay dial through chain outbound failed");
+                        }
+                        Err(_) => {
+                            tracing::debug!("chain relay dial timed out");
                         }
                     }
                 });
             }
-        }));
+        });
     }
-    handles.push(spawn_chain_udp_relay_task(chain_addr, target, udp_socket));
-    Ok((relay_port, handles))
+    spawn_chain_udp_relay_task(chain_addr, target, udp_socket, tasks);
+    Ok(relay_port)
 }
 
 /// UDP-only chain relay (WireGuard peer endpoints): bind a
@@ -2387,35 +2707,41 @@ async fn spawn_chain_relays(
 async fn spawn_chain_udp_relay(
     chain_addr: SocketAddr,
     target: ::aerion::protocol::ProxyTarget,
-) -> anyhow::Result<(u16, Vec<JoinHandle<()>>)> {
+    tasks: &Arc<crate::task_registry::TaskRegistry>,
+) -> anyhow::Result<u16> {
     let udp_socket = UdpSocket::bind(("127.0.0.1", 0))
         .await
         .context("bind wireguard chain UDP relay")?;
     let relay_port = udp_socket.local_addr()?.port();
-    Ok((
-        relay_port,
-        vec![spawn_chain_udp_relay_task(chain_addr, target, udp_socket)],
-    ))
+    spawn_chain_udp_relay_task(chain_addr, target, udp_socket, tasks);
+    Ok(relay_port)
 }
 
 fn spawn_chain_udp_relay_task(
     chain_addr: SocketAddr,
     target: ::aerion::protocol::ProxyTarget,
     udp_socket: UdpSocket,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    tasks: &Arc<crate::task_registry::TaskRegistry>,
+) {
+    let child_tasks = tasks.clone();
+    tasks.spawn(async move {
         let udp_socket = Arc::new(udp_socket);
         // One SOCKS UDP association per local peer (the chained
         // client), created lazily and dropped on idle/close so a
         // restarted chain outbound is re-associated.
         let mut peers: HashMap<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
+        // Global queued-bytes budget across all peers (channel
+        // depth alone allowed 256 peers x 256 x 64KiB).
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const CHAIN_UDP_QUEUE_BUDGET: usize = 8 * 1024 * 1024;
         let mut buffer = vec![0u8; 65535];
         loop {
             let (read, peer) = match udp_socket.recv_from(&mut buffer).await {
                 Ok(pair) => pair,
                 Err(error) => {
-                    warn!(%error, "chain UDP relay receive failed");
-                    return;
+                    warn!(%error, "chain UDP relay receive failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
                 }
             };
             if !peer.ip().is_loopback() {
@@ -2431,23 +2757,40 @@ fn spawn_chain_udp_relay_task(
                             continue;
                         }
                     }
-                    let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+                    let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
                     peers.insert(peer, sender.clone());
-                    tokio::spawn(chain_udp_peer_task(
+                    child_tasks.spawn(chain_udp_peer_task(
                         chain_addr,
                         target.clone(),
                         udp_socket.clone(),
                         peer,
                         receiver,
+                        queued_bytes.clone(),
                     ));
                     sender
                 }
             };
-            if sender.try_send(payload).is_err() {
-                peers.remove(&peer);
+            // Reserve against the global budget; full queue or
+            // budget drops this datagram (UDP semantics) without
+            // tearing down the association.
+            let len = payload.len();
+            let reserved = queued_bytes
+                .try_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |cur| (cur + len <= CHAIN_UDP_QUEUE_BUDGET).then_some(cur + len),
+                )
+                .is_ok();
+            if !reserved || sender.try_send(payload).is_err() {
+                if reserved {
+                    queued_bytes.fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
+                }
+                if sender.is_closed() {
+                    peers.remove(&peer);
+                }
             }
         }
-    })
+    });
 }
 
 async fn chain_udp_peer_task(
@@ -2456,31 +2799,40 @@ async fn chain_udp_peer_task(
     relay_socket: Arc<UdpSocket>,
     peer: SocketAddr,
     mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let association = match ::aerion::socks::udp_associate(chain_addr).await {
         Ok(association) => association,
         Err(error) => {
-            tracing::debug!(%error, "chain UDP relay association failed");
+            tracing::debug!(%error, "chain UDP relay association failed; backing off");
+            // Negative-cache: hold the peer slot briefly so a dead
+            // chain outbound is not re-associated per datagram.
+            // Drain (releasing budget) while backing off.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while let Ok(Some(payload)) = tokio::time::timeout_at(deadline, receiver.recv()).await {
+                queued_bytes.fetch_sub(payload.len(), std::sync::atomic::Ordering::AcqRel);
+            }
             return;
         }
     };
     let mut control = association.control;
     let mut buffer = vec![0u8; 65535];
     let mut control_byte = [0u8; 1];
-    loop {
+    'outer: loop {
         tokio::select! {
             payload = receiver.recv() => {
-                let Some(payload) = payload else { return };
+                let Some(payload) = payload else { break 'outer };
+                queued_bytes.fetch_sub(payload.len(), std::sync::atomic::Ordering::AcqRel);
                 let Ok(packet) = ::aerion::uot::encode_socks_udp_packet(&target, &payload)
                 else {
                     continue;
                 };
                 if association.udp.send_to(&packet, association.bind).await.is_err() {
-                    return;
+                    break 'outer;
                 }
             }
             received = association.udp.recv_from(&mut buffer) => {
-                let Ok((read, _from)) = received else { return };
+                let Ok((read, _from)) = received else { break 'outer };
                 if let Ok((_source, payload)) =
                     ::aerion::uot::parse_socks_udp_packet(&buffer[..read])
                 {
@@ -2490,14 +2842,19 @@ async fn chain_udp_peer_task(
             read = tokio::io::AsyncReadExt::read(&mut control, &mut control_byte) => {
                 // Control connection closed: association is dead.
                 if matches!(read, Ok(0) | Err(_)) {
-                    return;
+                    break 'outer;
                 }
             }
             _ = tokio::time::sleep(Duration::from_secs(180)) => {
                 // Idle association cleanup.
-                return;
+                break 'outer;
             }
         }
+    }
+    // Release budget for still-queued datagrams on exit.
+    receiver.close();
+    while let Ok(payload) = receiver.try_recv() {
+        queued_bytes.fetch_sub(payload.len(), std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -2505,8 +2862,9 @@ fn spawn_outbound_client(
     tag: String,
     listener: TcpListener,
     config: ::aerion::SingBoxClientConfig,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    tasks: &Arc<crate::task_registry::TaskRegistry>,
+) {
+    tasks.spawn(async move {
         use ::aerion::SingBoxClientConfig as Config;
         let result = match config {
             Config::Route(config) => ::aerion::run_route_client_listener(listener, config).await,
@@ -2537,7 +2895,7 @@ fn spawn_outbound_client(
         if let Err(error) = result {
             warn!(outbound = %tag, %error, "proxy outbound client exited");
         }
-    })
+    });
 }
 
 /// Default geo data directory for an instance config path:

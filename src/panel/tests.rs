@@ -1150,7 +1150,7 @@ async fn node_mode_uses_uniproxy_endpoints_and_node_auth() -> anyhow::Result<()>
         FetchState::NotModified => panic!("unexpected 304"),
     }
     // Machine-only operations refuse node mode instead of guessing.
-    assert!(panel.fetch_machine_nodes().await.is_err());
+    assert!(panel.fetch_machine_nodes(None).await.is_err());
     assert!(panel.managed_configuration().await?.is_none());
 
     let requests = requests.lock().expect("lock").clone();

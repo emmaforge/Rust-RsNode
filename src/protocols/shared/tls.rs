@@ -49,10 +49,11 @@ pub(crate) async fn load_source_materials(
             ensure_regular_file(cert_path, "certificate")?;
             ensure_regular_file(key_path, "private key")?;
             acme::tighten_key_file_sync(key_path);
-            let cert_pem = tokio::fs::read(cert_path)
-                .await
-                .with_context(|| format!("read certificate PEM {}", cert_path.display()))?;
-            let key_pem = tokio::fs::read(key_path)
+            let cert_pem =
+                crate::file_read::read_capped(cert_path, crate::file_read::MAX_CERT_BYTES)
+                    .await
+                    .with_context(|| format!("read certificate PEM {}", cert_path.display()))?;
+            let key_pem = crate::file_read::read_capped(key_path, crate::file_read::MAX_KEY_BYTES)
                 .await
                 .with_context(|| format!("read private key PEM {}", key_path.display()))?;
             Ok((cert_pem, key_pem))
@@ -70,10 +71,13 @@ pub(crate) async fn load_source_materials(
             acme::ensure_certificate(config, cert_path, key_path)
                 .await
                 .context("ensure ACME certificate")?;
-            let cert_pem = tokio::fs::read(cert_path)
-                .await
-                .with_context(|| format!("read ACME certificate PEM {}", cert_path.display()))?;
-            let key_pem = tokio::fs::read(key_path)
+            let cert_pem =
+                crate::file_read::read_capped(cert_path, crate::file_read::MAX_CERT_BYTES)
+                    .await
+                    .with_context(|| {
+                        format!("read ACME certificate PEM {}", cert_path.display())
+                    })?;
+            let key_pem = crate::file_read::read_capped(key_path, crate::file_read::MAX_KEY_BYTES)
                 .await
                 .with_context(|| format!("read ACME private key PEM {}", key_path.display()))?;
             Ok((cert_pem, key_pem))
@@ -103,8 +107,8 @@ async fn load_or_generate_self_signed(
     let cert_path = persist_dir.join("cert.pem");
     let key_path = persist_dir.join("key.pem");
     if let (Ok(cert_pem), Ok(key_pem)) = (
-        tokio::fs::read(&cert_path).await,
-        tokio::fs::read(&key_path).await,
+        crate::file_read::read_capped(&cert_path, crate::file_read::MAX_CERT_BYTES).await,
+        crate::file_read::read_capped(&key_path, crate::file_read::MAX_KEY_BYTES).await,
     ) {
         match acme::validate_persisted_self_signed(&cert_pem, &key_pem, subject_alt_names) {
             Ok(true) => {

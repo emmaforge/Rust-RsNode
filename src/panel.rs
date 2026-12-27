@@ -17,6 +17,44 @@ pub use cert::CertConfig;
 
 const DEFAULT_PANEL_TIMEOUT_SECONDS: u64 = 15;
 
+/// Read an HTTP response body with a hard byte cap (Content-Length
+/// pre-check plus streaming enforcement), so a fast hostile/broken
+/// endpoint cannot allocate unbounded memory inside the timeout.
+pub(crate) async fn read_body_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > limit as u64
+    {
+        bail!("response body {len} bytes exceeds {limit} byte cap");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            bail!("response body exceeds {limit} byte cap");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<T> {
+    let body = read_body_capped(response, limit).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+pub(crate) async fn read_text_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<String> {
+    let body = read_body_capped(response, limit).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchState<T> {
     Modified(T, Option<String>),
@@ -1093,25 +1131,54 @@ impl MachinePanelClient {
         let status = response.status();
         self.record_api_result(status.is_success());
         ensure_success(status, "fetch handshake")?;
-        response.json().await.context("decode Xboard handshake")
+        read_json_capped(response, 4 * 1024 * 1024)
+            .await
+            .context("decode Xboard handshake")
     }
 
-    pub async fn fetch_machine_nodes(&self) -> anyhow::Result<MachineNodesResponse> {
+    /// Machine node discovery poll, ETag-gated like the per-node
+    /// config/user fetches: the caller passes the last ETag and a
+    /// 304 returns `NotModified` so an unchanged node list skips
+    /// the reconcile pass entirely. Panels that never send an
+    /// ETag (or ignore `If-None-Match`) simply return the full
+    /// list every poll, exactly as before.
+    pub async fn fetch_machine_nodes(
+        &self,
+        etag: Option<&str>,
+    ) -> anyhow::Result<FetchState<MachineNodesResponse>> {
         self.ensure_machine_mode("machine node discovery")?;
         if let Some(panel) = &self.pxboard {
-            return panel.nodes().await;
+            return panel.nodes(etag).await;
         }
-        let response = self
+        let mut request = self
             .client
             .post(self.url("/api/v2/server/machine/nodes"))
-            .query(&self.auth_query())
-            .send()
-            .await
-            .context("request Xboard machine nodes")?;
+            .query(&self.auth_query());
+        if let Some(etag) = etag {
+            request = request.header("If-None-Match", etag);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_api_result(false);
+                return Err(error).context("request Xboard machine nodes");
+            }
+        };
         let status = response.status();
-        self.record_api_result(status.is_success());
+        self.record_api_result(status.is_success() || status == StatusCode::NOT_MODIFIED);
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(FetchState::NotModified);
+        }
         ensure_success(status, "fetch machine nodes")?;
-        response.json().await.context("decode machine nodes")
+        let new_etag = response
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string);
+        let decoded = read_json_capped(response, 16 * 1024 * 1024)
+            .await
+            .context("decode machine nodes")?;
+        Ok(FetchState::Modified(decoded, new_etag))
     }
 
     pub async fn report_machine_status(&self, payload: &StatusPayload) -> anyhow::Result<()> {
@@ -1152,7 +1219,7 @@ impl MachinePanelClient {
             .send()
             .await?;
         ensure_success(response.status(), "fetch managed configuration")?;
-        let body: Value = response.json().await?;
+        let body: Value = read_json_capped(response, 16 * 1024 * 1024).await?;
         serde_json::from_value(body["agent_config"]["managed_configuration"].clone())
             .context("decode managed machine configuration")
     }
@@ -1320,8 +1387,7 @@ impl NodePanelClient {
             .get("ETag")
             .and_then(|value| value.to_str().ok())
             .map(ToString::to_string);
-        let decoded = response
-            .json::<T>()
+        let decoded = read_json_capped::<T>(response, 64 * 1024 * 1024)
             .await
             .with_context(|| format!("decode {path} response"))?;
         Ok(FetchState::Modified(decoded, new_etag))

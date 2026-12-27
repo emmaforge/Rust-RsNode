@@ -24,6 +24,18 @@ use std::{
 use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
 
 const SNAPSHOT_CACHE_WINDOW: Duration = Duration::from_secs(5);
+/// Persisted traffic batches per node. At the cap new increments
+/// stay in the (per-user bounded) accounting counters via a
+/// Definite error instead of growing the outbox file unboundedly
+/// while PxBoard is unavailable.
+const OUTBOX_MAX_BATCHES: usize = 512;
+const OUTBOX_MAX_ACCOUNTS: usize = 262_144;
+/// On-disk outbox read cap. A legitimate full outbox (262,144
+/// accounts, each a JSON object of three integers) serializes
+/// to roughly 25 MiB worst case; 32 MiB admits that with
+/// headroom while refusing a foreign/corrupt multi-GB file at
+/// the outbox path instead of allocating it whole.
+const OUTBOX_MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 type Outboxes = Arc<Mutex<HashMap<i64, Arc<Mutex<Outbox>>>>>;
 #[derive(Clone)]
@@ -32,7 +44,7 @@ pub struct PxBoardClient {
     base: String,
     bearer: String,
     machine_id: i64,
-    snapshot: Arc<Mutex<Option<CachedPull>>>,
+    snapshot: Arc<Mutex<Option<Arc<CachedPull>>>>,
     outboxes: Outboxes,
 }
 #[derive(Deserialize)]
@@ -158,7 +170,9 @@ impl PxBoardClient {
             .with_context(|| format!("call PxBoard RPC nodes/{procedure}"))?;
         let status = response.status();
         if !status.is_success() {
-            let raw = response.text().await.unwrap_or_default();
+            let raw = crate::panel::read_text_capped(response, 64 * 1024)
+                .await
+                .unwrap_or_default();
             let detail = serde_json::from_str::<RpcErrorEnvelope>(&raw)
                 .ok()
                 .and_then(|env| env.error)
@@ -178,13 +192,14 @@ impl PxBoardClient {
             }
             bail!("PxBoard RPC nodes/{procedure}: HTTP {status} ({detail})");
         }
-        Ok(response
-            .json::<Envelope<T>>()
-            .await
-            .context("decode PxBoard response")?
-            .data)
+        Ok(
+            crate::panel::read_json_capped::<Envelope<T>>(response, 64 * 1024 * 1024)
+                .await
+                .context("decode PxBoard response")?
+                .data,
+        )
     }
-    async fn pull_snapshot(&self, max_age: Duration) -> anyhow::Result<CachedPull> {
+    async fn pull_snapshot(&self, max_age: Duration) -> anyhow::Result<Arc<CachedPull>> {
         let mut guard = self.snapshot.lock().await;
         if max_age > Duration::ZERO
             && let Some(cached) = guard.as_ref()
@@ -207,11 +222,12 @@ impl PxBoardClient {
             .await?;
         if resp.unchanged {
             if let Some(cached) = guard.as_mut() {
+                let cached = Arc::make_mut(cached);
                 cached.fetched_at = Instant::now();
                 cached.pull_interval_seconds = resp.pull_interval_seconds;
                 cached.push_interval_seconds = resp.push_interval_seconds;
                 cached.managed_configuration = resp.managed_configuration;
-                return Ok(cached.clone());
+                return Ok(guard.as_ref().expect("cached checked").clone());
             }
             resp = self
                 .rpc(
@@ -268,6 +284,7 @@ impl PxBoardClient {
             summaries,
             nodes,
         };
+        let fresh = Arc::new(fresh);
         *guard = Some(fresh.clone());
         Ok(fresh)
     }
@@ -289,7 +306,8 @@ impl PxBoardClient {
         Ok(self
             .pull_snapshot(SNAPSHOT_CACHE_WINDOW)
             .await?
-            .managed_configuration)
+            .managed_configuration
+            .clone())
     }
     pub async fn configuration_status(
         &self,
@@ -311,15 +329,28 @@ impl PxBoardClient {
         *self.snapshot.lock().await = None;
         Ok(())
     }
-    pub async fn nodes(&self) -> anyhow::Result<MachineNodesResponse> {
+    pub async fn nodes(
+        &self,
+        etag: Option<&str>,
+    ) -> anyhow::Result<FetchState<MachineNodesResponse>> {
+        // The pull itself is already revision-gated server-side
+        // (`knownRevision`); reporting the revision as the ETag
+        // additionally lets the caller skip its reconcile pass
+        // when nothing changed.
         let data = self.pull_snapshot(Duration::ZERO).await?;
-        Ok(MachineNodesResponse {
-            nodes: data.summaries,
-            base_config: Some(BaseConfig {
-                pull_interval: Some(json!(data.pull_interval_seconds)),
-                push_interval: Some(json!(data.push_interval_seconds)),
-            }),
-        })
+        if etag.is_some_and(|current| current == data.revision) {
+            return Ok(FetchState::NotModified);
+        }
+        Ok(FetchState::Modified(
+            MachineNodesResponse {
+                nodes: data.summaries.clone(),
+                base_config: Some(BaseConfig {
+                    pull_interval: Some(json!(data.pull_interval_seconds)),
+                    push_interval: Some(json!(data.push_interval_seconds)),
+                }),
+            },
+            Some(data.revision.clone()),
+        ))
     }
     pub async fn config(
         &self,
@@ -410,7 +441,7 @@ impl PxBoardClient {
             URL_SAFE_NO_PAD.encode(self.base.as_bytes()),
             self.machine_id
         ));
-        let batches = match fs::read(&path).await {
+        let batches = match crate::file_read::read_capped(&path, OUTBOX_MAX_FILE_BYTES).await {
             Ok(raw) => serde_json::from_slice(&raw).context("read PxBoard traffic outbox")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => VecDeque::new(),
             Err(e) => return Err(e.into()),
@@ -429,7 +460,11 @@ impl PxBoardClient {
             .await
             .map_err(TrafficReportError::Definite)?;
         let mut outbox = outbox.lock().await;
-        if !traffic.is_empty() {
+        let queued_accounts: usize = outbox.batches.iter().map(|b| b.accounts.len()).sum();
+        let withheld = !traffic.is_empty()
+            && (outbox.batches.len() >= OUTBOX_MAX_BATCHES
+                || queued_accounts + traffic.len() > OUTBOX_MAX_ACCOUNTS);
+        if !traffic.is_empty() && !withheld {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| TrafficReportError::Definite(e.into()))?
@@ -454,21 +489,41 @@ impl PxBoardClient {
                 return Err(TrafficReportError::Definite(e));
             }
         }
-        while let Some(batch) = outbox.batches.front().cloned() {
+        let mut drain_error: Option<TrafficReportError> = None;
+        while let Some(batch) = outbox.batches.front() {
             let body = json!({
                 "machineId": self.machine_id,
                 "nodeId": id,
                 "batchId": batch.batch_id,
                 "accounts": batch.accounts,
             });
-            self.rpc::<Value>("server.traffic", body)
-                .await
-                .map_err(TrafficReportError::Uncertain)?;
-            outbox.batches.pop_front();
+            if let Err(e) = self.rpc::<Value>("server.traffic", body).await {
+                drain_error = Some(TrafficReportError::Uncertain(e));
+                break;
+            }
+            let batch = outbox.batches.pop_front().expect("front checked");
             if let Err(e) = outbox.save().await {
                 outbox.batches.push_front(batch);
-                return Err(TrafficReportError::Uncertain(e));
+                drain_error = Some(TrafficReportError::Uncertain(e));
+                break;
             }
+        }
+        if let Some(error) = drain_error {
+            if !withheld {
+                return Err(error);
+            }
+            // Withheld increment was never persisted, so it is
+            // Definite for the caller even though draining older
+            // batches is Uncertain; otherwise it would be lost.
+            tracing::warn!("PxBoard outbox drain failed while full; increment retained by caller");
+        }
+        if withheld {
+            // Existing queue drained (or is empty) but this
+            // increment was not persisted: Definite lets the
+            // caller restore it to accounting counters.
+            return Err(TrafficReportError::Definite(anyhow::anyhow!(
+                "PxBoard traffic outbox full; increment retained by caller"
+            )));
         }
         Ok(())
     }
@@ -738,6 +793,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    // The file cap must admit a legitimate full outbox: worst
+    // entry is 107 bytes (full-width i64/u64 integers incl.
+    // separator), batch header ~63 bytes. Compile-time so a
+    // constants edit cannot silently start refusing full outboxes.
+    const _: () =
+        assert!(OUTBOX_MAX_FILE_BYTES >= OUTBOX_MAX_ACCOUNTS * 107 + OUTBOX_MAX_BATCHES * 64);
+
     #[test]
     fn formats_machine_bearer_without_double_prefix() {
         assert_eq!(
@@ -852,7 +914,10 @@ mod tests {
         })?;
 
         client.handshake().await?;
-        let nodes = client.nodes().await?;
+        let (nodes, nodes_etag) = match client.nodes(None).await? {
+            FetchState::Modified(nodes, etag) => (nodes, etag),
+            FetchState::NotModified => panic!("unexpected NotModified"),
+        };
         assert_eq!(nodes.nodes.len(), 1);
         assert_eq!(nodes.nodes[0].id, 11);
         assert_eq!(pull_calls.load(Ordering::SeqCst), 1);
@@ -878,7 +943,10 @@ mod tests {
         assert_eq!(pull_calls.load(Ordering::SeqCst), 1);
 
         // Matching ETags return NotModified; nodes() forces a server.pull with knownRevision.
-        let _ = client.nodes().await?;
+        assert!(matches!(
+            client.nodes(nodes_etag.as_deref()).await?,
+            FetchState::NotModified
+        ));
         assert_eq!(pull_calls.load(Ordering::SeqCst), 2);
         assert!(matches!(
             client.config(11, Some(&cfg_etag)).await?,

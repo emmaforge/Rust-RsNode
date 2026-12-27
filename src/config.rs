@@ -2,7 +2,6 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-use tokio::fs;
 
 /// Default local health-check port (xbnode parity). `0` disables the
 /// `/healthz` listener entirely.
@@ -155,7 +154,8 @@ impl RoutingConfig {
 
 impl AppConfig {
     pub async fn load(path: &Path) -> anyhow::Result<Self> {
-        let raw = fs::read_to_string(path).await?;
+        let raw = crate::file_read::read_to_string_capped(path, crate::file_read::MAX_CONFIG_BYTES)
+            .await?;
         Self::parse(path, &raw)
     }
 

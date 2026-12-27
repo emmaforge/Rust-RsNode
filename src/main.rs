@@ -1,8 +1,13 @@
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod accounting;
 mod acme;
 mod config;
 mod config_init;
 mod dns_override;
+mod file_read;
 mod logging;
 mod management;
 mod panel;
@@ -12,6 +17,7 @@ mod routing;
 mod runtime;
 mod standalone;
 mod status;
+mod task_registry;
 mod ws;
 mod yaml_config;
 
@@ -45,7 +51,7 @@ The agent serves GET /healthz -> {\"status\":\"ok\"} on 127.0.0.1:<health_port>
 /// only grows to the connection peak and never falls back. Cap the
 /// arena count, lower the trim threshold, and periodically return
 /// free top-of-heap pages to the OS. No-op off Linux/glibc.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
 fn tune_allocator() {
     // SAFETY: mallopt/malloc_trim are thread-safe glibc calls with
     // plain integer arguments; results are advisory and ignored.
@@ -64,7 +70,7 @@ fn tune_allocator() {
     });
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc"))))]
 fn tune_allocator() {}
 
 #[tokio::main]
@@ -128,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    logging::init();
+    let _log_guard = logging::init();
 
     if argument == Some("--migrate-panel") {
         anyhow::ensure!(
@@ -309,7 +315,12 @@ async fn panel_check(path: PathBuf) -> anyhow::Result<()> {
         client.fetch_handshake().await?;
         match config.panel.mode() {
             config::BindingMode::Machine => {
-                let nodes = client.fetch_machine_nodes().await?;
+                let nodes = match client.fetch_machine_nodes(None).await? {
+                    panel::FetchState::Modified(nodes, _) => nodes,
+                    panel::FetchState::NotModified => {
+                        anyhow::bail!("panel returned 304 for the initial machine node fetch")
+                    }
+                };
                 Ok::<String, anyhow::Error>(format!("{} node(s) bound", nodes.nodes.len()))
             }
             config::BindingMode::Node => {
@@ -483,6 +494,28 @@ fn health_response_ok(response: &[u8]) -> bool {
         && body.contains("\"status\":\"ok\"")
 }
 
+/// Concurrent /healthz connections served at once. The endpoint
+/// is loopback-only and a probe is a single short request, so a
+/// small cap is plenty; it exists so a local process flooding
+/// idle connections cannot spawn unbounded 5-second tasks (each
+/// holding an 8 KiB request buffer). Excess connections are
+/// dropped immediately, never queued.
+const HEALTH_MAX_CONCURRENT: usize = 32;
+
+/// Re-read the configured health port, or `None` to keep the
+/// current one. The config is read through the same 4 MiB cap
+/// as the startup load: the supervisor re-reads every 5 seconds
+/// for the process lifetime, so an oversize file planted at the
+/// config path must not be allocated whole on every tick.
+async fn read_health_port(config_path: &Path) -> Option<u16> {
+    let raw = file_read::read_to_string_capped(config_path, file_read::MAX_CONFIG_BYTES)
+        .await
+        .ok()?;
+    config::AppConfig::parse(config_path, &raw)
+        .ok()
+        .map(|config| config.health_port)
+}
+
 /// Owns the /healthz listener for the process lifetime. Re-reads the
 /// config file periodically: a changed health_port binds the new
 /// listener before dropping the old one (xbnode semantics), a failed
@@ -532,19 +565,25 @@ async fn health_supervisor(config_path: PathBuf, initial_port: u16) {
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Ok(raw) = tokio::fs::read_to_string(&config_path).await
-            && let Ok(config) = config::AppConfig::parse(&config_path, &raw)
-        {
-            desired_port = config.health_port;
+        if let Some(port) = read_health_port(&config_path).await {
+            desired_port = port;
         }
     }
 }
 
 async fn serve_health(listener: TcpListener) {
+    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(HEALTH_MAX_CONCURRENT));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(handle_health_connection(stream));
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    tracing::debug!("health check connection limit reached; dropping connection");
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_health_connection(stream).await;
+                });
             }
             Err(error) => {
                 tracing::warn!(%error, "health check accept failed");
@@ -640,6 +679,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(down, "probe still ok after server stopped");
+    }
+
+    #[tokio::test]
+    async fn health_concurrency_limit_drops_excess_and_recovers() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(serve_health(listener));
+        assert!(probe_health(port).await);
+
+        // Saturate every permit with idle connections (request
+        // never completed), plus a margin so the accept loop has
+        // certainly taken them all.
+        let mut idle = Vec::new();
+        for _ in 0..HEALTH_MAX_CONCURRENT + 8 {
+            idle.push(
+                TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect"),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !probe_health(port).await,
+            "excess connection must be dropped at the cap"
+        );
+
+        drop(idle);
+        let mut recovered = false;
+        for _ in 0..50 {
+            if probe_health(port).await {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server.abort();
+        assert!(recovered, "probe must recover once permits return");
+    }
+
+    #[tokio::test]
+    async fn health_port_reread_is_capped() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsnode-health-reread-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+        let path = dir.join("config.toml");
+        tokio::fs::write(
+            &path,
+            "health_port = 65531\n[panel]\napi = \"https://xboard.example.com\"\nkey = \"k\"\nmachine_id = 1\n",
+        )
+        .await
+        .expect("write config");
+        assert_eq!(read_health_port(&path).await, Some(65531));
+
+        // Oversize: refused by the 4 MiB cap, so the supervisor
+        // keeps its current port instead of allocating the file
+        // whole every tick.
+        tokio::fs::write(&path, vec![b'x'; file_read::MAX_CONFIG_BYTES + 1])
+            .await
+            .expect("write oversize");
+        assert_eq!(read_health_port(&path).await, None);
+        assert_eq!(read_health_port(&dir.join("missing.toml")).await, None);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]

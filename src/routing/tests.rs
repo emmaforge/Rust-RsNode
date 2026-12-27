@@ -976,3 +976,187 @@ fn xhttp_mux_encryption_outbound_shapes_compile() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn geo_refresh_gate_skips_unchanged_and_detects_change() {
+    let dir = temp_geo_dir();
+    copy_fixture(&dir, "geosite-cn.srs");
+    let remote = NodeConfigResponse {
+        routes: vec![RouteConfig {
+            id: 1,
+            match_value: Some(RouteMatch::String("geosite:cn".into())),
+            action: "block".into(),
+            action_value: String::new(),
+        }],
+        ..Default::default()
+    };
+    let settings = settings();
+    // No build recorded yet: refresh is due.
+    assert!(geo_refresh_due(&remote, &settings, &dir).await);
+    let built = build_router(&remote, &settings, &dir, false)
+        .await
+        .expect("build router");
+    built.abort();
+    // Unchanged and fresh: the hourly rebuild is skipped.
+    assert!(!geo_refresh_due(&remote, &settings, &dir).await);
+    // A changed geo file makes it due again.
+    let path = dir.join("geosite-cn.srs");
+    let mut bytes = std::fs::read(&path).expect("read fixture");
+    bytes.push(0);
+    std::fs::write(&path, &bytes).expect("rewrite geo file");
+    assert!(geo_refresh_due(&remote, &settings, &dir).await);
+    // A vanished geo file is due (rebuild re-downloads / errors).
+    std::fs::remove_file(&path).expect("remove geo file");
+    assert!(geo_refresh_due(&remote, &settings, &dir).await);
+}
+
+#[tokio::test]
+async fn geo_refresh_gate_tracks_custom_config_and_local_rule_set() {
+    let dir = temp_geo_dir();
+    copy_fixture(&dir, "local-ads.srs");
+    let custom_path = dir.join("custom.json");
+    std::fs::write(
+        &custom_path,
+        json!({
+            "route": {
+                "rule_set": [
+                    {"tag": "local-ads", "type": "local", "format": "binary", "path": "local-ads.srs"}
+                ],
+                "rules": [
+                    {"rule_set": ["local-ads"], "outbound": "block"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write custom config");
+    let remote = NodeConfigResponse::default();
+    let settings = RoutingConfig {
+        block_private: false,
+        custom_config: Some(custom_path.to_string_lossy().into_owned()),
+        ..RoutingConfig::default()
+    };
+    let built = build_router(&remote, &settings, &dir, false)
+        .await
+        .expect("build router");
+    built.abort();
+    // Nothing changed: hourly rebuild is skipped.
+    assert!(!geo_refresh_due(&remote, &settings, &dir).await);
+    // Editing the local rule-set file alone must make the gate
+    // due; previously only custom_config itself was tracked, so
+    // this change never hot-swapped.
+    let set_path = dir.join("local-ads.srs");
+    let mut bytes = std::fs::read(&set_path).expect("read rule set");
+    bytes.push(0);
+    std::fs::write(&set_path, &bytes).expect("rewrite rule set");
+    assert!(geo_refresh_due(&remote, &settings, &dir).await);
+}
+
+#[tokio::test]
+async fn geo_refresh_gate_retries_failed_and_stale() {
+    let dir = temp_geo_dir();
+    copy_fixture(&dir, "geosite-cn.srs");
+    let remote = NodeConfigResponse::default();
+    let settings = settings();
+    let path = dir.join("geosite-cn.srs");
+    let fingerprint = file_fingerprint(&path).await.expect("fingerprint");
+    let key = (dir.clone(), router_config_key(&remote, &settings));
+    // Failed load last build: hourly retry is preserved.
+    geo_registry().lock().expect("registry").insert(
+        key.clone(),
+        vec![(
+            path.clone(),
+            GeoFileState {
+                fingerprint: Some(fingerprint),
+                failed: true,
+                stale_triggers: true,
+            },
+        )],
+    );
+    assert!(geo_refresh_due(&remote, &settings, &dir).await);
+    // Fresh and clean: not due.
+    geo_registry().lock().expect("registry").insert(
+        key.clone(),
+        vec![(
+            path.clone(),
+            GeoFileState {
+                fingerprint: Some(fingerprint),
+                failed: false,
+                stale_triggers: true,
+            },
+        )],
+    );
+    assert!(!geo_refresh_due(&remote, &settings, &dir).await);
+    // Same file aged past the weekly bound: due for re-download.
+    let old = SystemTime::now() - GEO_STALE_AFTER - Duration::from_secs(60);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open geo file");
+    file.set_modified(old).expect("age geo file");
+    drop(file);
+    let aged = file_fingerprint(&path).await.expect("aged fingerprint");
+    geo_registry().lock().expect("registry").insert(
+        key,
+        vec![(
+            path,
+            GeoFileState {
+                fingerprint: Some(aged),
+                failed: false,
+                stale_triggers: true,
+            },
+        )],
+    );
+    assert!(geo_refresh_due(&remote, &settings, &dir).await);
+}
+
+#[tokio::test]
+async fn parsed_geo_cache_shares_across_builds() {
+    let dir = temp_geo_dir();
+    copy_fixture(&dir, "geosite-cn.srs");
+    let spec = geosite_spec("cn").expect("spec");
+    let mut first = GeoStore::new(dir.clone(), false);
+    let rules = first.load(&spec, true).await.expect("load").expect("rules");
+    // A second store (another node / rebuild) gets the same Arc
+    // instead of re-reading and re-parsing the file.
+    let mut second = GeoStore::new(dir, false);
+    let shared = second
+        .load(&spec, true)
+        .await
+        .expect("load")
+        .expect("rules");
+    assert!(Arc::ptr_eq(&rules, &shared));
+}
+
+#[test]
+fn sidecar_body_is_capped_across_chunks() {
+    let mut body = Vec::new();
+    // Exactly at the cap across two chunks is admitted.
+    push_sidecar_chunk(&mut body, &vec![b'a'; MAX_SIDECAR_BYTES - 1], "geo.srs")
+        .expect("under cap");
+    push_sidecar_chunk(&mut body, b"b", "geo.srs").expect("at cap");
+    assert_eq!(body.len(), MAX_SIDECAR_BYTES);
+    // One more byte is rejected and not appended.
+    let error = push_sidecar_chunk(&mut body, b"c", "geo.srs").expect_err("over cap");
+    assert!(error.to_string().contains("exceeds size limit"), "{error}");
+    assert_eq!(body.len(), MAX_SIDECAR_BYTES);
+    // A single oversize chunk is rejected whole.
+    let mut body = Vec::new();
+    assert!(push_sidecar_chunk(&mut body, &vec![b'a'; MAX_SIDECAR_BYTES + 1], "geo.srs").is_err());
+    assert!(body.is_empty());
+}
+
+#[test]
+fn sidecar_hash_token_parsing() {
+    let hash = "a".repeat(64);
+    assert_eq!(
+        sidecar_expected_hash(format!("{hash}  geosite-cn.srs\n").as_bytes()),
+        Some(hash.as_str())
+    );
+    assert_eq!(sidecar_expected_hash(hash.as_bytes()), Some(hash.as_str()));
+    // No usable sidecar: empty, HTML error page, short/non-hex.
+    assert_eq!(sidecar_expected_hash(b""), None);
+    assert_eq!(sidecar_expected_hash(b"<html>not found</html>"), None);
+    assert_eq!(sidecar_expected_hash(b"abc123"), None);
+    assert_eq!(sidecar_expected_hash(&[0xff; 64]), None);
+}

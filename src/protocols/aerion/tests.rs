@@ -1157,6 +1157,90 @@ async fn removed_and_readded_user_counters_not_lost_or_doubled() -> anyhow::Resu
     Ok(())
 }
 
+fn traffic_snapshot(user_id: &str, upload: u64, download: u64) -> ::aerion::core::TrafficSnapshot {
+    ::aerion::core::TrafficSnapshot {
+        user_id: user_id.to_string(),
+        upload_bytes: upload,
+        download_bytes: download,
+        online_sessions: 0,
+        online_ips: 0,
+        online_ip_list: Vec::new(),
+        quota_bytes: None,
+        quota_remaining_bytes: None,
+        max_online_sessions: None,
+        max_online_ips: None,
+    }
+}
+
+#[test]
+fn flush_parse_failure_does_not_lose_retired_tail_or_double_count() {
+    // A bad id in the middle of a drained snapshot: entries
+    // before AND after it (the retired tail) must be accounted
+    // exactly once, the failure collected and reported.
+    let snapshots = vec![
+        traffic_snapshot("7", 1_000, 500),
+        traffic_snapshot("not-a-number", 9_999, 9_999),
+        // Retired final counters after the bad entry.
+        traffic_snapshot("8", 2_000, 700),
+        traffic_snapshot("also-bad", 1, 1),
+        traffic_snapshot("9", 300, 100),
+    ];
+    let mut last: HashMap<String, [u64; 2]> = HashMap::from([
+        ("7".to_string(), [400, 500]),
+        ("8".to_string(), [2_000, 200]),
+        ("stale".to_string(), [1, 1]),
+    ]);
+    let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
+    let error = account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
+        recorded.push((uid, up, down));
+    })
+    .expect_err("unparseable ids must be reported");
+    let message = format!("{error:#}");
+    assert!(message.contains("not-a-number"), "{message}");
+    assert!(message.contains("also-bad"), "{message}");
+    assert!(message.contains("2 user id(s)"), "{message}");
+    // Deltas only, in snapshot order, tail included.
+    assert_eq!(recorded, vec![(7, 600, 0), (8, 0, 500), (9, 300, 100)]);
+    // Baselines advanced for accounted users; stale pruned.
+    assert_eq!(last.get("7"), Some(&[1_000, 500]));
+    assert_eq!(last.get("8"), Some(&[2_000, 700]));
+    assert_eq!(last.get("9"), Some(&[300, 100]));
+    assert!(!last.contains_key("stale"));
+
+    // Caller retries after the error with the same cumulative
+    // counters: nothing is double-counted.
+    let mut recorded_again: Vec<(i64, u64, u64)> = Vec::new();
+    let _ = account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
+        recorded_again.push((uid, up, down));
+    })
+    .expect_err("bad ids still reported on retry");
+    assert_eq!(
+        recorded_again,
+        vec![(7, 0, 0), (8, 0, 0), (9, 0, 0)],
+        "retry must not double-count"
+    );
+}
+
+#[test]
+fn flush_accounts_retired_then_fresh_same_user_in_order() {
+    // Retired final (cumulative 1000) followed by the re-added
+    // user's fresh state (50) in one snapshot, with a bad id
+    // between them: sequential diffing bills 1000 then 50.
+    let snapshots = vec![
+        traffic_snapshot("7", 1_000, 0),
+        traffic_snapshot("bad", 5, 5),
+        traffic_snapshot("7", 50, 10),
+    ];
+    let mut last: HashMap<String, [u64; 2]> = HashMap::new();
+    let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
+    let _ = account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
+        recorded.push((uid, up, down));
+    })
+    .expect_err("bad id reported");
+    assert_eq!(recorded, vec![(7, 1_000, 0), (7, 50, 10)]);
+    assert_eq!(last.get("7"), Some(&[50, 10]));
+}
+
 #[tokio::test]
 async fn occupied_new_port_keeps_old_listener_and_config() -> anyhow::Result<()> {
     let (controller, _accounting) = ss_controller();
@@ -1518,4 +1602,37 @@ fn shadowsocks_legacy_multi_user_config() {
         );
         assert!(shadowsocks::build_config(&remote, &users[..1]).is_ok());
     }
+}
+
+#[test]
+fn config_and_users_fingerprints_are_stable_and_sensitive() {
+    let remote = NodeConfigResponse {
+        protocol: "vless".to_string(),
+        server_port: 443,
+        ..Default::default()
+    };
+    assert_eq!(
+        config_fingerprint(&remote),
+        config_fingerprint(&remote.clone())
+    );
+    let mut changed = remote.clone();
+    changed.server_port = 8443;
+    assert_ne!(config_fingerprint(&remote), config_fingerprint(&changed));
+
+    let users = vec![PanelUser {
+        id: 1,
+        uuid: "u1".to_string(),
+        device_limit: 2,
+        ..Default::default()
+    }];
+    assert_eq!(users_fingerprint(&users), users_fingerprint(&users.clone()));
+    // Credential rotation and device-limit changes must both
+    // break the gate (full replacement, fail-closed revocation).
+    let mut rotated = users.clone();
+    rotated[0].uuid = "u2".to_string();
+    assert_ne!(users_fingerprint(&users), users_fingerprint(&rotated));
+    let mut limited = users.clone();
+    limited[0].device_limit = 1;
+    assert_ne!(users_fingerprint(&users), users_fingerprint(&limited));
+    assert_ne!(users_fingerprint(&users), users_fingerprint(&[]));
 }

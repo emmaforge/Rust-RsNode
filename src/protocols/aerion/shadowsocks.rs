@@ -354,14 +354,13 @@ fn user_materials<'a>(
 /// the wire; trial decryption / EIH would bill the first match.
 /// Reject at config-apply time (ids only, never the secret).
 fn reject_duplicate_credentials(materials: &[UserMaterial<'_>]) -> anyhow::Result<()> {
-    for (index, material) in materials.iter().enumerate() {
-        if let Some(other) = materials[..index]
-            .iter()
-            .find(|other| other.credential == material.credential)
-        {
+    let mut seen: std::collections::HashMap<&str, i64> =
+        std::collections::HashMap::with_capacity(materials.len());
+    for material in materials {
+        if let Some(first_id) = seen.insert(material.credential.as_str(), material.user.id) {
             bail!(
                 "Shadowsocks users {} and {} share the same credential; billing attribution would be ambiguous",
-                other.user.id,
+                first_id,
                 material.user.id
             );
         }

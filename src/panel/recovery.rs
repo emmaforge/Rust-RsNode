@@ -45,6 +45,15 @@ use tokio::{fs, io::AsyncWriteExt};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Per-record read cap. One record is one node's traffic batch
+/// (a uid -> [up, down] map); 32 MiB holds well over half a
+/// million account entries, far beyond one flush. Oversize (or
+/// non-regular, e.g. a FIFO planted at a record name, which an
+/// uncapped read would block on forever) is quarantined like
+/// any other unparseable record instead of being allocated
+/// whole or wedging every later report.
+const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
+
 /// In-memory per-node report state (see module docs).
 #[derive(Default)]
 pub struct ReportState {
@@ -83,6 +92,10 @@ impl RecoveryRecord {
 
 impl NodePanelClient {
     /// Send one flushed batch with full idempotency handling.
+    /// The batch is borrowed: it is cloned only into the durable
+    /// record (or the PxBoard outbox), never at the call site,
+    /// where the caller still needs it to restore counters on a
+    /// definite failure.
     /// Pending/checkpoint records from earlier cycles (or a
     /// previous process) are replayed first; if one cannot be
     /// delivered, the new batch is NOT sent and `Definite` is
@@ -90,7 +103,7 @@ impl NodePanelClient {
     /// (bounded accumulation while the panel is unreachable).
     pub async fn report_traffic_batch(
         &self,
-        traffic: HashMap<i64, [u64; 2]>,
+        traffic: &HashMap<i64, [u64; 2]>,
         extras: super::ReportExtras<'_>,
     ) -> Result<(), TrafficReportError> {
         if let Some(panel) = &self.machine.pxboard {
@@ -102,7 +115,7 @@ impl NodePanelClient {
                     .await
                     .map_err(TrafficReportError::Definite)?;
             }
-            return panel.traffic(self.node_id, traffic).await;
+            return panel.traffic(self.node_id, traffic.clone()).await;
         }
         let mut state = self.report_state.lock().await;
         self.replay_pending_locked(&mut state).await?;
@@ -114,7 +127,7 @@ impl NodePanelClient {
                 return Ok(());
             }
             return self
-                .send_xboard_report(None, &traffic, &extras)
+                .send_xboard_report(None, traffic, &extras)
                 .await
                 .map_err(|error| match error {
                     TrafficReportError::Permanent(error) => TrafficReportError::Definite(error),
@@ -142,7 +155,7 @@ impl NodePanelClient {
             });
         }
         match self
-            .send_xboard_report(Some(&report_id), &traffic, &extras)
+            .send_xboard_report(Some(&report_id), traffic, &extras)
             .await
         {
             Ok(()) => {
@@ -174,12 +187,12 @@ impl NodePanelClient {
     /// into the node's existing never-attempted checkpoint record
     /// when present. On error the caller should restore the deltas
     /// to local counters (nothing was persisted).
-    pub async fn checkpoint_traffic(&self, traffic: HashMap<i64, [u64; 2]>) -> anyhow::Result<()> {
+    pub async fn checkpoint_traffic(&self, traffic: &HashMap<i64, [u64; 2]>) -> anyhow::Result<()> {
         if self.machine.pxboard.is_some() || traffic.is_empty() {
             return Ok(());
         }
         let _state = self.report_state.lock().await;
-        let records = read_records().await?;
+        let records = read_records_for_node(self.node_id).await?;
         for (path, mut record) in records {
             if record.matches_machine(&self.machine)
                 && record.node_id == self.node_id
@@ -187,15 +200,15 @@ impl NodePanelClient {
                 && !record.report_id.is_empty()
             {
                 for (uid, [upload, download]) in traffic {
-                    let entry = record.traffic.entry(uid).or_insert([0, 0]);
-                    entry[0] = entry[0].saturating_add(upload);
-                    entry[1] = entry[1].saturating_add(download);
+                    let entry = record.traffic.entry(*uid).or_insert([0, 0]);
+                    entry[0] = entry[0].saturating_add(*upload);
+                    entry[1] = entry[1].saturating_add(*download);
                 }
                 return write_record(&path, &record).await;
             }
         }
         let path = record_path("xboard-traffic", self.node_id)?;
-        let record = self.recovery_record(traffic, "checkpoint", new_report_id());
+        let record = self.recovery_record(traffic.clone(), "checkpoint", new_report_id());
         write_record(&path, &record).await
     }
 
@@ -206,7 +219,9 @@ impl NodePanelClient {
         &self,
         _state: &mut ReportState,
     ) -> Result<(), TrafficReportError> {
-        let records = read_records().await.map_err(TrafficReportError::Definite)?;
+        let records = read_records_for_node(self.node_id)
+            .await
+            .map_err(TrafficReportError::Definite)?;
         for (path, mut record) in records {
             if !record.matches_machine(&self.machine)
                 || record.node_id != self.node_id
@@ -266,17 +281,19 @@ impl NodePanelClient {
     /// restore them except on a `Definite` persist failure.
     pub async fn report_final_traffic(
         &self,
-        traffic: HashMap<i64, [u64; 2]>,
+        traffic: &HashMap<i64, [u64; 2]>,
     ) -> Result<(), TrafficReportError> {
         if let Some(panel) = &self.machine.pxboard {
-            return panel.traffic(self.node_id, traffic).await;
+            return panel.traffic(self.node_id, traffic.clone()).await;
         }
         let mut state = self.report_state.lock().await;
         if !traffic.is_empty() {
             // Merge into a never-attempted checkpoint if one
             // exists; otherwise persist as its own batch, reusing
             // a retained ID when the deltas include that batch.
-            let records = read_records().await.map_err(TrafficReportError::Definite)?;
+            let records = read_records_for_node(self.node_id)
+                .await
+                .map_err(TrafficReportError::Definite)?;
             let mut merged = false;
             for (path, mut record) in records {
                 if record.matches_machine(&self.machine)
@@ -284,7 +301,7 @@ impl NodePanelClient {
                     && record.status == "checkpoint"
                     && !record.report_id.is_empty()
                 {
-                    for (uid, [upload, download]) in &traffic {
+                    for (uid, [upload, download]) in traffic {
                         let entry = record.traffic.entry(*uid).or_insert([0, 0]);
                         entry[0] = entry[0].saturating_add(*upload);
                         entry[1] = entry[1].saturating_add(*download);
@@ -303,7 +320,7 @@ impl NodePanelClient {
                     .unwrap_or_else(new_report_id);
                 let path = record_path("xboard-traffic", self.node_id)
                     .map_err(TrafficReportError::Definite)?;
-                let record = self.recovery_record(traffic, "pending", report_id);
+                let record = self.recovery_record(traffic.clone(), "pending", report_id);
                 if let Err(error) = write_record(&path, &record).await {
                     return Err(if fs::try_exists(&path).await.unwrap_or(true) {
                         TrafficReportError::Uncertain(error)
@@ -441,6 +458,20 @@ fn record_path(prefix: &str, node_id: i64) -> anyhow::Result<PathBuf> {
 }
 
 async fn read_records() -> anyhow::Result<Vec<(PathBuf, RecoveryRecord)>> {
+    read_records_filtered(None).await
+}
+
+/// Per-node records only: filename carries the node id for current
+/// records; legacy final/unconfirmed names are still read (their
+/// format predates node-id filenames and migration checks need
+/// them discoverable).
+async fn read_records_for_node(node_id: i64) -> anyhow::Result<Vec<(PathBuf, RecoveryRecord)>> {
+    read_records_filtered(Some(node_id)).await
+}
+
+async fn read_records_filtered(
+    node_id: Option<i64>,
+) -> anyhow::Result<Vec<(PathBuf, RecoveryRecord)>> {
     let mut entries = fs::read_dir(std::env::current_dir()?).await?;
     let mut records = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
@@ -453,13 +484,24 @@ async fn read_records() -> anyhow::Result<Vec<(PathBuf, RecoveryRecord)>> {
         {
             continue;
         }
+        if let Some(node_id) = node_id
+            && name.starts_with("xboard-traffic-")
+            && !name.starts_with(&format!("xboard-traffic-node-{node_id}-"))
+        {
+            continue;
+        }
         let path = entry.path();
-        let raw = match fs::read(&path).await {
-            Ok(raw) => raw,
+        let parsed = match crate::file_read::read_capped(&path, MAX_RECORD_BYTES).await {
+            Ok(raw) => serde_json::from_slice(&raw).map_err(anyhow::Error::from),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Oversize / non-regular: same quarantine path as an
+            // unparseable record below.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(anyhow::Error::from(error))
+            }
             Err(error) => return Err(error.into()),
         };
-        let record = match serde_json::from_slice(&raw) {
+        let record = match parsed {
             Ok(record) => record,
             Err(error) => {
                 // Records are written by atomic rename, so an

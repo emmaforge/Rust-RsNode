@@ -279,7 +279,29 @@ pub(crate) async fn run_config_init(arguments: &[String]) -> anyhow::Result<()> 
         "config init writes TOML; choose a .toml --output path (YAML configs are read, not generated)"
     );
 
-    if let Ok(raw) = tokio::fs::read_to_string(output).await {
+    // Existing config is read through the same 4 MiB cap as the
+    // startup load. Only a genuinely absent file means "create
+    // fresh": an existing file that cannot be read (oversize,
+    // non-regular, non-UTF-8, unreadable) must not fall through
+    // to a silent overwrite that bypasses the different-binding
+    // protection below — that takes an explicit --force.
+    let existing_raw = match crate::file_read::read_to_string_capped(
+        output,
+        crate::file_read::MAX_CONFIG_BYTES,
+    )
+    .await
+    {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) if !args.force => {
+            bail!(
+                "{} exists but could not be read ({error}); refusing to overwrite without --force",
+                output.display()
+            );
+        }
+        Err(_) => None,
+    };
+    if let Some(raw) = existing_raw {
         match AppConfig::parse(output, &raw) {
             Ok(existing) if same_binding(&existing, &config) => {
                 let was_standalone = existing.is_standalone();
@@ -452,6 +474,59 @@ mod tests {
         .expect("build");
         assert!(config.is_standalone());
         assert_eq!(config.standalone.as_ref().unwrap().users.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn oversize_existing_config_is_not_silently_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsnode-config-init-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+        let output = dir.join("config.toml");
+        let oversize = vec![b'x'; crate::file_read::MAX_CONFIG_BYTES + 1];
+        tokio::fs::write(&output, &oversize)
+            .await
+            .expect("seed oversize");
+
+        let base = [
+            "--mode",
+            "node",
+            "--panel-url",
+            "https://panel.example.com",
+            "--token",
+            "server-token",
+            "--node-id",
+            "7",
+            "--output",
+        ];
+        let mut arguments = args(&base);
+        arguments.push(output.to_string_lossy().into_owned());
+        let error = run_config_init(&arguments)
+            .await
+            .expect_err("oversize existing config must refuse without --force");
+        assert!(
+            format!("{error:#}").contains("without --force"),
+            "{error:#}"
+        );
+        assert_eq!(
+            tokio::fs::read(&output).await.expect("read back"),
+            oversize,
+            "oversize file preserved byte for byte"
+        );
+
+        // With --force the operator explicitly replaces it.
+        arguments.push("--force".to_string());
+        run_config_init(&arguments).await.expect("force init");
+        let written = tokio::fs::read_to_string(&output)
+            .await
+            .expect("read written");
+        assert!(written.contains("node_id = 7"), "{written}");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]

@@ -424,9 +424,9 @@ async fn send_json(
         )
     })?;
     let status = response.status();
-    let body = response.text().await.map_err(|error| {
-        anyhow::anyhow!("read {provider} {action} response: {}", error.without_url())
-    })?;
+    let body = crate::panel::read_text_capped(response, 4 * 1024 * 1024)
+        .await
+        .map_err(|error| anyhow::anyhow!("read {provider} {action} response: {error:#}"))?;
     if body.trim().is_empty() {
         return Ok((status, Value::Null));
     }
@@ -447,9 +447,9 @@ async fn send_text(
         )
     })?;
     let status = response.status();
-    let body = response.text().await.map_err(|error| {
-        anyhow::anyhow!("read {provider} {action} response: {}", error.without_url())
-    })?;
+    let body = crate::panel::read_text_capped(response, 4 * 1024 * 1024)
+        .await
+        .map_err(|error| anyhow::anyhow!("read {provider} {action} response: {error:#}"))?;
     Ok((status, body))
 }
 
@@ -813,7 +813,10 @@ impl TencentProvider {
     async fn resolve_zone(&self, fqdn: &str) -> anyhow::Result<String> {
         let mut domains = Vec::new();
         let mut offset = 0u64;
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let response = self
                 .call(
                     "DescribeDomainList",
@@ -984,7 +987,10 @@ impl Route53Provider {
         }
         let mut zones: Vec<(String, String)> = Vec::new();
         let mut marker: Option<String> = None;
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let mut params = vec![("maxitems".to_string(), "100".to_string())];
             if let Some(marker) = &marker {
                 params.push(("marker".to_string(), marker.clone()));
@@ -1576,7 +1582,10 @@ impl DigitalOceanProvider {
             "{}/v2/domains?per_page=200",
             self.base.trim_end_matches('/')
         );
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let (status, value) = send_json(
                 "digitalocean",
                 "list domains",
@@ -1677,7 +1686,10 @@ impl LinodeProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut zones: Vec<(String, String)> = Vec::new();
         let mut page = 1u64;
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let (status, value) = send_json(
                 "linode",
                 "list domains",
@@ -1789,7 +1801,10 @@ impl HetznerProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut zones: Vec<(String, String)> = Vec::new();
         let mut page = 1u64;
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let (status, value) = send_json(
                 "hetzner",
                 "list zones",
@@ -2208,7 +2223,10 @@ impl BunnyProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut zones: Vec<(String, String)> = Vec::new();
         let mut page = 1u64;
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let (status, value) = send_json(
                 "bunny",
                 "list DNS zones",
@@ -2354,7 +2372,10 @@ impl VultrProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut domains = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut _pages = 0u32;
         loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
             let mut url = format!("{}/domains?per_page=500", self.base.trim_end_matches('/'));
             if let Some(cursor) = &cursor {
                 url.push_str(&format!("&cursor={}", encode_segment(cursor)));
@@ -2975,11 +2996,22 @@ fn rsa_sha256_sign(private_key_pem: &str, data: &[u8]) -> anyhow::Result<Vec<u8>
 }
 
 /// Resolve the xbnode `GCE_SERVICE_ACCOUNT_FILE` value: raw JSON or
-/// a path to the key file. A path must name a regular file; a
-/// world-readable key file is tightened like other key material.
+/// a path to the key file. A path must name a regular file within
+/// the service-account size cap, checked before the file is
+/// chmod-tightened or read — an oversize or non-regular path is
+/// refused untouched, never tightened-then-read whole. A
+/// world-readable key file within the cap is tightened like
+/// other key material, then read through the capped reader (the
+/// cap is re-enforced against growth between stat and read).
 fn resolve_service_account_json(value: &str) -> anyhow::Result<String> {
     let value = value.trim();
     if value.starts_with('{') {
+        ensure!(
+            value.len() <= crate::file_read::MAX_SERVICE_ACCOUNT_BYTES,
+            "googleclouddns service account JSON is {} bytes, exceeding the {} byte cap",
+            value.len(),
+            crate::file_read::MAX_SERVICE_ACCOUNT_BYTES
+        );
         return Ok(value.to_string());
     }
     let path = std::path::Path::new(value);
@@ -2994,13 +3026,21 @@ fn resolve_service_account_json(value: &str) -> anyhow::Result<String> {
         "googleclouddns service account path {} is not a regular file",
         path.display()
     );
+    ensure!(
+        metadata.len() <= crate::file_read::MAX_SERVICE_ACCOUNT_BYTES as u64,
+        "googleclouddns service account file {} is {} bytes, exceeding the {} byte cap",
+        path.display(),
+        metadata.len(),
+        crate::file_read::MAX_SERVICE_ACCOUNT_BYTES
+    );
     super::tighten_key_file_sync(path);
-    std::fs::read_to_string(path).with_context(|| {
-        format!(
-            "read googleclouddns service account file {}",
-            path.display()
-        )
-    })
+    crate::file_read::read_to_string_capped_sync(path, crate::file_read::MAX_SERVICE_ACCOUNT_BYTES)
+        .with_context(|| {
+            format!(
+                "read googleclouddns service account file {}",
+                path.display()
+            )
+        })
 }
 
 // ─── Huawei Cloud DNS (SDK-HMAC-SHA256) ────────────────────────────
@@ -4139,6 +4179,93 @@ mod tests {
         );
         assert!(provider.label("_acme-challenge.example.com").is_err());
         assert!(provider.label("_acme-challenge.a.b.duckdns.org").is_err());
+    }
+
+    #[test]
+    fn service_account_file_is_capped_and_regular_before_chmod() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsnode-service-account-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Oversize: refused, and the cap check runs before the
+        // chmod-tighten, so a world-readable oversize file keeps
+        // its mode untouched.
+        let oversize = dir.join("oversize.json");
+        std::fs::write(
+            &oversize,
+            vec![b'x'; crate::file_read::MAX_SERVICE_ACCOUNT_BYTES + 1],
+        )
+        .expect("write oversize");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&oversize, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod oversize");
+        }
+        let error = resolve_service_account_json(&oversize.to_string_lossy())
+            .expect_err("oversize service account file must be refused");
+        assert!(format!("{error:#}").contains("exceeding"), "{error:#}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&oversize)
+                .expect("stat oversize")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o644, "cap refusal must precede chmod-tighten");
+        }
+
+        // A directory is not a regular file: refused, not read.
+        let error = resolve_service_account_json(&dir.to_string_lossy())
+            .expect_err("directory must be refused");
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+
+        // Within the cap: read back, and a world-readable key
+        // file is tightened to 0600 as before.
+        let small = dir.join("account.json");
+        std::fs::write(&small, "{\"client_email\":\"svc@example.com\"}").expect("write small");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&small, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod small");
+        }
+        let resolved =
+            resolve_service_account_json(&small.to_string_lossy()).expect("resolve small");
+        assert!(resolved.contains("svc@example.com"), "{resolved}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&small)
+                .expect("stat small")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "in-cap key file still tightened");
+        }
+
+        // Inline JSON is capped too; a normal inline value passes.
+        let huge_inline = format!(
+            "{{{}}}",
+            "x".repeat(crate::file_read::MAX_SERVICE_ACCOUNT_BYTES)
+        );
+        assert!(resolve_service_account_json(&huge_inline).is_err());
+        assert_eq!(
+            resolve_service_account_json(" {\"a\":1} ").expect("inline"),
+            "{\"a\":1}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

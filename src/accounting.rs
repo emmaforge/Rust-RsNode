@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -37,6 +37,10 @@ impl UsageCounter {
         Some([upload, download])
     }
 
+    fn is_zero(&self) -> bool {
+        self.upload.load(Ordering::Relaxed) == 0 && self.download.load(Ordering::Relaxed) == 0
+    }
+
     fn restore(&self, upload: u64, download: u64) {
         if upload > 0 {
             self.upload.fetch_add(upload, Ordering::Release);
@@ -50,6 +54,14 @@ impl UsageCounter {
 #[derive(Debug, Default)]
 pub struct Accounting {
     traffic: RwLock<HashMap<i64, Arc<UsageCounter>>>,
+    active: RwLock<Option<HashSet<i64>>>,
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Accounting {
@@ -58,13 +70,19 @@ impl Accounting {
     }
 
     pub fn replace_users(&self, users: &[PanelUser]) {
-        let mut traffic = self.traffic.write().expect("traffic lock poisoned");
+        let active: HashSet<i64> = users.iter().map(|u| u.id).collect();
+        let mut traffic = write_lock(&self.traffic);
         for user in users {
             traffic
                 .entry(user.id)
                 .or_insert_with(|| Arc::new(UsageCounter::default()));
         }
-        // Removed users can still have usage awaiting the next report.
+        // Removed users keep counters only while unreported usage
+        // remains; snapshot drains them at min=0 and the next
+        // replace reclaims the entry (no unbounded churn growth).
+        traffic.retain(|uid, counter| active.contains(uid) || !counter.is_zero());
+        drop(traffic);
+        *write_lock(&self.active) = Some(active);
     }
 
     pub fn traffic_counter(&self, uid: i64) -> Arc<UsageCounter> {
@@ -77,25 +95,52 @@ impl Accounting {
         {
             return counter;
         }
-        let mut guard = self.traffic.write().expect("traffic lock poisoned");
+        let mut guard = write_lock(&self.traffic);
         guard
             .entry(uid)
             .or_insert_with(|| Arc::new(UsageCounter::default()))
             .clone()
     }
 
-    pub fn snapshot_traffic(&self, min_traffic_bytes: u64) -> HashMap<i64, [u64; 2]> {
-        let counters = self
+    /// Record flushed deltas without cloning the counter `Arc`
+    /// out of the map (the flush path runs per user per tick).
+    pub fn record_traffic(&self, uid: i64, upload: u64, download: u64) {
+        if upload == 0 && download == 0 {
+            return;
+        }
+        if let Some(counter) = self
             .traffic
             .read()
             .expect("traffic lock poisoned")
-            .iter()
-            .map(|(uid, counter)| (*uid, counter.clone()))
-            .collect::<Vec<_>>();
+            .get(&uid)
+        {
+            counter.record_upload(upload);
+            counter.record_download(download);
+            return;
+        }
+        let counter = self.traffic_counter(uid);
+        counter.record_upload(upload);
+        counter.record_download(download);
+    }
+
+    pub fn snapshot_traffic(&self, min_traffic_bytes: u64) -> HashMap<i64, [u64; 2]> {
+        // Drain under the read lock: counters are atomics and the
+        // swap loop takes no other lock, so writers (new-user
+        // inserts only) wait microseconds. This avoids collecting
+        // a Vec of cloned counter Arcs on every report/checkpoint
+        // tick.
+        let counters = read_lock(&self.traffic);
+        let active = read_lock(&self.active);
         let mut snapshot = HashMap::new();
-        for (uid, counter) in counters {
-            if let Some(usage) = counter.snapshot_if_ready(min_traffic_bytes) {
-                snapshot.insert(uid, usage);
+        for (uid, counter) in counters.iter() {
+            // Deleted users drain fully (even below the report
+            // threshold) so their counters can be reclaimed.
+            let min = match &*active {
+                Some(set) if !set.contains(uid) => 0,
+                _ => min_traffic_bytes,
+            };
+            if let Some(usage) = counter.snapshot_if_ready(min) {
+                snapshot.insert(*uid, usage);
             }
         }
         snapshot
@@ -129,6 +174,30 @@ mod tests {
         assert_eq!(accounting.snapshot_traffic(0).get(&1), Some(&[100, 0]));
         accounting.traffic_counter(2).record_download(40);
         assert_eq!(accounting.snapshot_traffic(0).get(&2), Some(&[0, 40]));
+    }
+
+    #[test]
+    fn deleted_user_small_usage_drains_and_reclaims() {
+        let accounting = Accounting::new();
+        accounting.replace_users(&[PanelUser {
+            id: 1,
+            ..Default::default()
+        }]);
+        accounting.traffic_counter(1).record_upload(5);
+        accounting.replace_users(&[PanelUser {
+            id: 2,
+            ..Default::default()
+        }]);
+        // Below a large threshold, deleted user still drains.
+        assert_eq!(
+            accounting.snapshot_traffic(1_000_000).get(&1),
+            Some(&[5, 0])
+        );
+        accounting.replace_users(&[PanelUser {
+            id: 2,
+            ..Default::default()
+        }]);
+        assert!(!read_lock(&accounting.traffic).contains_key(&1));
     }
 
     #[test]

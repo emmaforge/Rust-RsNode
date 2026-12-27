@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -37,6 +37,16 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_POLL_ATTEMPTS: usize = 90;
 const HTTP_BUFFER_SIZE: usize = 8192;
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Concurrent HTTP-01 connections served at once. The challenge
+/// listener is typically internet-facing on port 80 while an
+/// order is pending, and each connection holds a task plus an
+/// 8 KiB buffer for up to `HTTP_REQUEST_TIMEOUT` — without a cap
+/// a slow-loris flood spawns unbounded tasks. Legitimate
+/// validation is a handful of parallel fetches (multi-perspective
+/// validation included), so 64 is generous; excess connections
+/// are dropped immediately rather than queued, since a queued
+/// validator would just time out behind the flood.
+const HTTP01_MAX_CONCURRENT: usize = 64;
 const DNS_PROPAGATION_RESOLVERS: &[&str] = &[
     "1.1.1.1:53",
     "[2606:4700:4700::1111]:53",
@@ -212,11 +222,58 @@ pub(crate) fn default_cert_dir(config_path: &Path) -> PathBuf {
     parent.join(format!("{stem}.certs"))
 }
 
+/// Process-wide issuance locks keyed by file path. The asset
+/// refresh tick (60s per node), config apply and multiple nodes
+/// sharing one certificate could all enter `ensure_certificate`
+/// concurrently: duplicate orders burn CA rate limits, and
+/// `load_or_create_account_key`'s check-then-write race could
+/// leave the account registered under a key that was then
+/// overwritten. Issuance for one cert/account pair is therefore
+/// serialized; unrelated certificates still issue in parallel.
+/// Weak refs keep the map from pinning every path ever seen.
+fn issuance_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("ACME issuance lock map poisoned");
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    // Opportunistically drop dead entries so the map stays
+    // proportional to in-flight issuances.
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 pub async fn ensure_certificate(
     config: &AcmeConfig,
     cert_path: &Path,
     key_path: &Path,
 ) -> anyhow::Result<bool> {
+    // Lock the certificate, the domain key and the account key
+    // (sorted, so issuances sharing any of them cannot
+    // deadlock). The domain key is included because
+    // `load_or_create_domain_key` is check-then-write too: two
+    // nodes sharing a domain key under different cert/account
+    // paths could otherwise race it. The renewal check runs
+    // inside the lock: a waiter whose peer just renewed sees
+    // the fresh certificate and returns without placing a
+    // second order.
+    let mut lock_paths = vec![
+        cert_path.to_path_buf(),
+        key_path.to_path_buf(),
+        config.account_key_path.clone(),
+    ];
+    lock_paths.sort();
+    lock_paths.dedup();
+    let locks: Vec<_> = lock_paths.iter().map(|path| issuance_lock(path)).collect();
+    let mut _guards = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _guards.push(lock.lock().await);
+    }
     validate_directory_url(&config.directory_url)?;
     if let AcmeChallengeConfig::Http01 { listen } = &config.challenge {
         validate_challenge_listen(listen)?;
@@ -302,7 +359,7 @@ async fn needs_renewal(
     {
         return Ok(true);
     }
-    let cert_pem = tokio::fs::read(cert_path)
+    let cert_pem = crate::file_read::read_capped(cert_path, crate::file_read::MAX_CERT_BYTES)
         .await
         .with_context(|| format!("read certificate {}", cert_path.display()))?;
     if !certificate_matches_domains(&cert_pem, domains)? {
@@ -924,7 +981,9 @@ impl AcmeClient {
         response
             .error_for_status_ref()
             .context("request ACME certificate chain")?;
-        response.text().await.context("read ACME certificate chain")
+        crate::panel::read_text_capped(response, 1024 * 1024)
+            .await
+            .context("read ACME certificate chain")
     }
     async fn signed_request(
         &self,
@@ -950,7 +1009,9 @@ impl AcmeClient {
                 return Ok(response);
             }
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::panel::read_text_capped(response, 64 * 1024)
+                .await
+                .unwrap_or_default();
             if body.contains("badNonce") {
                 continue;
             }
@@ -1052,10 +1113,30 @@ impl Http01ChallengeServer {
                 .map(|(token, body)| (format!("/.well-known/acme-challenge/{token}"), body))
                 .collect::<HashMap<_, _>>(),
         );
+        let conn_limit = Arc::new(tokio::sync::Semaphore::new(HTTP01_MAX_CONCURRENT));
         let handle = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        // Transient accept errors (EMFILE under a
+                        // connection flood) must not kill the
+                        // challenge server for the rest of the
+                        // order; back off briefly and keep serving.
+                        tracing::debug!(%error, "ACME http-01 accept failed; retrying");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    // At the concurrency cap: drop immediately
+                    // (closing the socket) instead of queueing.
+                    tracing::debug!("ACME http-01 connection limit reached; dropping connection");
+                    continue;
+                };
                 let responses = responses.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(error) = serve_http_request(stream, responses).await {
                         tracing::debug!(%error, "serve ACME http-01 request failed");
                     }
@@ -1113,10 +1194,41 @@ async fn serve_http_request(
         .context("flush HTTP challenge response")?;
     Ok(())
 }
+/// Read an existing key file for `load_or_create_*`.
+///
+/// Only a genuinely absent file (`NotFound`) means "create a
+/// new key". An existing file that cannot be read — corrupt,
+/// oversize (the P2 size cap), non-UTF-8, non-regular,
+/// unreadable — is an error, never a reason to silently
+/// generate a replacement and overwrite it: overwriting a
+/// corrupt-but-recoverable account key orphans the registered
+/// ACME account, and overwriting a domain key breaks the
+/// existing certificate pairing. The file is preserved byte
+/// for byte; the operator moves it aside explicitly if a fresh
+/// key is really wanted. (A dangling symlink reads as
+/// `NotFound` here, but `write_atomic` refuses to write
+/// through it, so it is preserved too.)
+async fn read_existing_key(path: &Path, kind: &str) -> anyhow::Result<Option<String>> {
+    match crate::file_read::read_to_string_capped(path, crate::file_read::MAX_KEY_BYTES).await {
+        Ok(existing) => Ok(Some(existing)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "existing ACME {kind} key {} could not be read; refusing to overwrite it (move it aside manually to generate a fresh key)",
+                path.display()
+            )
+        }),
+    }
+}
+
 async fn load_or_create_account_key(path: &Path) -> anyhow::Result<SigningKey> {
-    if let Ok(existing) = tokio::fs::read_to_string(path).await
-        && let Ok(key) = parse_account_key(existing).await
-    {
+    if let Some(existing) = read_existing_key(path, "account").await? {
+        let key = parse_account_key(existing).await.with_context(|| {
+            format!(
+                "existing ACME account key {} is corrupt or not a P-256 PKCS#8 key; refusing to overwrite it (move it aside manually to register a fresh account key)",
+                path.display()
+            )
+        })?;
         tighten_key_file(path).await;
         return Ok(key);
     }
@@ -1145,9 +1257,13 @@ async fn write_account_key(path: &Path, key: &SigningKey) -> anyhow::Result<()> 
     write_atomic(path, pem.as_bytes()).await
 }
 async fn load_or_create_domain_key(path: &Path) -> anyhow::Result<KeyPair> {
-    if let Ok(existing) = tokio::fs::read_to_string(path).await
-        && let Ok(key) = parse_domain_key(existing).await
-    {
+    if let Some(existing) = read_existing_key(path, "domain").await? {
+        let key = parse_domain_key(existing).await.with_context(|| {
+            format!(
+                "existing ACME domain key {} is corrupt or unparseable; refusing to overwrite it (move it aside manually to generate a fresh domain key)",
+                path.display()
+            )
+        })?;
         tighten_key_file(path).await;
         return Ok(key);
     }
@@ -1294,14 +1410,20 @@ pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()
         }
     }
     let temp_path = temp_path.context("could not allocate a temporary file name")?;
-    if tokio::fs::metadata(path).await.is_ok() {
-        tokio::fs::remove_file(path)
-            .await
-            .with_context(|| format!("remove existing file {}", path.display()))?;
-    }
+    // Rename directly over the target (atomic on POSIX): deleting
+    // first left a window with no cert/key and lost the old file
+    // if rename then failed.
     tokio::fs::rename(&temp_path, path)
         .await
-        .with_context(|| format!("move {} to {}", temp_path.display(), path.display()))
+        .with_context(|| format!("move {} to {}", temp_path.display(), path.display()))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
 
 fn temp_path_for(path: &Path, attempt: u32) -> PathBuf {
@@ -1409,6 +1531,10 @@ fn parse_der_time(tag: u8, bytes: &[u8]) -> anyhow::Result<u64> {
 fn parse_time_string(text: &str, generalized: bool) -> anyhow::Result<u64> {
     ensure!(text.ends_with('Z'), "certificate time must end with Z");
     let body = &text[..text.len() - 1];
+    ensure!(
+        body.bytes().all(|b| b.is_ascii_digit()),
+        "certificate time must be ASCII digits"
+    );
     let (year, rest) = if generalized {
         ensure!(body.len() == 14, "invalid GeneralizedTime length");
         (body[0..4].parse::<i32>()?, &body[4..])
@@ -1474,7 +1600,7 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
+        .map(|secs| Duration::from_secs(secs.min(60)))
         .unwrap_or(DEFAULT_POLL_INTERVAL)
 }
 fn summarize_problem(body: &str) -> String {
@@ -1533,7 +1659,10 @@ impl<'a> DerReader<'a> {
             .ok_or_else(|| anyhow!("unexpected end of DER input"))?;
         self.position += 1;
         let length = self.read_length()?;
-        let end = self.position + length;
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or_else(|| anyhow!("DER length overflow"))?;
         ensure!(end <= self.bytes.len(), "DER length exceeds input");
         let content = &self.bytes[self.position..end];
         self.position = end;
@@ -1574,6 +1703,116 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use tokio::net::{TcpListener, TcpStream};
+    #[tokio::test]
+    async fn issuance_lock_serializes_same_path_only() {
+        let cert = Path::new("test-issuance-lock-cert.pem");
+        let other = Path::new("test-issuance-lock-other.pem");
+        let first = issuance_lock(cert);
+        let same = issuance_lock(cert);
+        assert!(Arc::ptr_eq(&first, &same), "same path shares one lock");
+        let guard = first.lock().await;
+        assert!(
+            same.try_lock().is_err(),
+            "concurrent issuance for one cert must wait"
+        );
+        assert!(
+            issuance_lock(other).try_lock().is_ok(),
+            "unrelated certs issue in parallel"
+        );
+        drop(guard);
+        assert!(same.try_lock().is_ok());
+    }
+    fn acme_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rsnode-acme-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create acme test dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn corrupt_existing_keys_fail_closed_and_are_preserved() {
+        let dir = acme_test_dir("corrupt");
+        for (name, contents) in [
+            ("account.key", b"not a pem at all".as_slice()),
+            (
+                "domain.key",
+                b"-----BEGIN PRIVATE KEY-----\ngarbage\n".as_slice(),
+            ),
+            ("empty.key", b"".as_slice()),
+        ] {
+            let path = dir.join(name);
+            tokio::fs::write(&path, contents).await.expect("seed key");
+            let account_error = load_or_create_account_key(&path)
+                .await
+                .expect_err("corrupt account key must fail, not be replaced");
+            assert!(
+                format!("{account_error:#}").contains("refusing to overwrite"),
+                "{account_error:#}"
+            );
+            let domain_error = load_or_create_domain_key(&path)
+                .await
+                .expect_err("corrupt domain key must fail, not be replaced");
+            assert!(
+                format!("{domain_error:#}").contains("refusing to overwrite"),
+                "{domain_error:#}"
+            );
+            assert_eq!(
+                tokio::fs::read(&path).await.expect("read back"),
+                contents,
+                "existing key file must be preserved byte for byte"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn oversize_existing_key_fails_closed_and_is_preserved() {
+        // The P2 size cap refuses the read; that refusal must not
+        // become a silent overwrite either.
+        let dir = acme_test_dir("oversize");
+        let path = dir.join("account.key");
+        let contents = vec![b'x'; crate::file_read::MAX_KEY_BYTES + 1];
+        tokio::fs::write(&path, &contents).await.expect("seed key");
+        let error = load_or_create_account_key(&path)
+            .await
+            .expect_err("oversize key must fail");
+        assert!(
+            format!("{error:#}").contains("refusing to overwrite"),
+            "{error:#}"
+        );
+        assert_eq!(tokio::fs::read(&path).await.expect("read back"), contents);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn missing_keys_are_created_and_reloaded_unchanged() {
+        let dir = acme_test_dir("create");
+        let account_path = dir.join("account.key");
+        let created = load_or_create_account_key(&account_path)
+            .await
+            .expect("create account key");
+        let reloaded = load_or_create_account_key(&account_path)
+            .await
+            .expect("reload account key");
+        assert_eq!(created.verifying_key(), reloaded.verifying_key());
+
+        let domain_path = dir.join("domain.key");
+        let created = load_or_create_domain_key(&domain_path)
+            .await
+            .expect("create domain key");
+        let reloaded = load_or_create_domain_key(&domain_path)
+            .await
+            .expect("reload domain key");
+        assert_eq!(created.serialize_pem(), reloaded.serialize_pem());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     #[test]
     fn builds_key_authorization() {
         assert_eq!(build_key_authorization("token", "thumb"), "token.thumb");
@@ -1662,5 +1901,62 @@ mod tests {
         server.stop();
         assert!(response.contains("HTTP/1.1 200 OK"));
         assert!(response.ends_with("abc.thumb"));
+    }
+    #[tokio::test]
+    async fn http01_concurrency_limit_drops_excess_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let server = Http01ChallengeServer::start(
+            &address.to_string(),
+            HashMap::from([("abc".to_string(), "abc.thumb".to_string())]),
+        )
+        .await
+        .unwrap();
+
+        async fn fetch_token(address: std::net::SocketAddr) -> String {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /.well-known/acme-challenge/abc HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            // A dropped excess connection closes at once (empty
+            // response); the timeout only guards against a hang.
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+                    .await;
+            response
+        }
+
+        // Saturate every permit with idle slow-loris connections
+        // (connected, request never completed), plus a margin so
+        // the accept loop has certainly taken them all.
+        let mut idle = Vec::new();
+        for _ in 0..HTTP01_MAX_CONCURRENT + 16 {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let dropped = fetch_token(address).await;
+        assert!(
+            !dropped.contains("200 OK"),
+            "excess connection must be dropped at the cap, got: {dropped:?}"
+        );
+
+        // Once the idle connections go away the permits return
+        // and validation fetches succeed again.
+        drop(idle);
+        let mut recovered = String::new();
+        for _ in 0..50 {
+            recovered = fetch_token(address).await;
+            if recovered.contains("200 OK") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server.stop();
+        assert!(recovered.ends_with("abc.thumb"), "{recovered:?}");
     }
 }

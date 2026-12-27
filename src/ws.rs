@@ -2,7 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 use tokio_tungstenite::connect_async_with_config;
@@ -23,6 +23,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Device snapshot report cadence while connected.
 const DEVICE_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_QUEUE_CAPACITY: usize = 64;
+/// Byte budget for queued sync envelopes, in addition to the
+/// entry cap. Entries alone did not bound memory: 64 queued
+/// messages at the 10 MiB message cap is 640 MiB of raw text,
+/// more once parsed. Each envelope is charged the larger of its
+/// raw length and an estimate of its parsed `Value` size (see
+/// `envelope_charge`), and the worker releases the charge when
+/// it picks the envelope up, so queued sync data stays within
+/// 32 MiB plus the one envelope being handled (itself bounded
+/// by `MAX_MESSAGE_SIZE`). 32 MiB still admits several maximal
+/// sync.users/config pushes back to back while a slow apply
+/// (route compile, geo fetch, ACME) drains the queue.
+const SYNC_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A connection that lived longer than this resets the backoff.
@@ -34,6 +48,76 @@ struct Envelope {
     event: String,
     #[serde(default)]
     data: serde_json::Value,
+}
+
+/// One queued sync envelope plus the bytes charged against
+/// [`SYNC_QUEUE_MAX_BYTES`] for it, released by the worker on
+/// pickup.
+struct QueuedEnvelope {
+    envelope: Envelope,
+    charged_bytes: usize,
+}
+
+/// What to do with an envelope that does not fit the sync queue,
+/// preserving the entry-cap semantics: coalescable events
+/// (sync.nodes / sync.user.delta, whose effect a later event or
+/// the REST re-sync reproduces) are dropped; anything else
+/// forces a reconnect so the post-connect re-sync recovers it.
+#[derive(Debug, PartialEq, Eq)]
+enum QueueAdmission {
+    Admit,
+    DropCoalescable,
+    Reconnect,
+}
+
+fn queue_admission(
+    queued_bytes: usize,
+    charged_bytes: usize,
+    budget: usize,
+    coalescable: bool,
+) -> QueueAdmission {
+    // An empty queue always admits one envelope: a single
+    // legitimate message (bounded by MAX_MESSAGE_SIZE) must not
+    // livelock the connection into reconnecting forever just
+    // because it alone exceeds the budget.
+    if queued_bytes == 0 || queued_bytes.saturating_add(charged_bytes) <= budget {
+        QueueAdmission::Admit
+    } else if coalescable {
+        QueueAdmission::DropCoalescable
+    } else {
+        QueueAdmission::Reconnect
+    }
+}
+
+/// Bytes to charge for an envelope: the larger of the raw frame
+/// length and an estimate of the parsed `data` tree. Raw length
+/// alone undercounts dense JSON (an array of small numbers
+/// expands several-fold into `Value`s), so each node is charged
+/// a flat overhead plus its string/key bytes. The walk is
+/// linear in nodes already allocated by the parse, and depth is
+/// bounded by serde_json's own recursion limit.
+fn envelope_charge(raw_len: usize, data: &serde_json::Value) -> usize {
+    fn value_bytes(value: &serde_json::Value) -> usize {
+        const NODE_OVERHEAD: usize = 48;
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                NODE_OVERHEAD
+            }
+            serde_json::Value::String(text) => NODE_OVERHEAD.saturating_add(text.len()),
+            serde_json::Value::Array(items) => items.iter().fold(NODE_OVERHEAD, |total, item| {
+                total.saturating_add(value_bytes(item))
+            }),
+            serde_json::Value::Object(map) => {
+                map.iter().fold(NODE_OVERHEAD, |total, (key, item)| {
+                    total
+                        .saturating_add(NODE_OVERHEAD)
+                        .saturating_add(key.len())
+                        .saturating_add(value_bytes(item))
+                })
+            }
+        }
+    }
+    raw_len.max(value_bytes(data))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -197,6 +281,31 @@ async fn run_connection(
     // First device report goes out promptly after connect.
     let mut read_deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut first_frame = true;
+    // Sync handlers (config apply may compile routes / fetch geo /
+    // ACME) run on a single bounded ordered worker so they cannot
+    // starve ping/device reporting in this loop.
+    let (sync_tx, mut sync_rx) = tokio::sync::mpsc::channel::<QueuedEnvelope>(SYNC_QUEUE_CAPACITY);
+    // Bytes currently charged to queued (not yet picked up)
+    // envelopes. Only this read loop reserves; only the worker
+    // releases, so the check-then-reserve below cannot overshoot
+    // the budget: between the load and the reservation the total
+    // can only shrink.
+    let sync_queued_bytes = Arc::new(AtomicUsize::new(0));
+    let sync_worker_bytes = sync_queued_bytes.clone();
+    let sync_worker_runtime = runtime.clone();
+    let sync_worker = tokio::spawn(async move {
+        while let Some(queued) = sync_rx.recv().await {
+            sync_worker_bytes.fetch_sub(queued.charged_bytes, Ordering::Relaxed);
+            handle_envelope(queued.envelope, &sync_worker_runtime).await;
+        }
+    });
+    struct AbortOnDrop(JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _sync_worker_guard = AbortOnDrop(sync_worker);
 
     loop {
         tokio::select! {
@@ -217,7 +326,10 @@ async fn run_connection(
                 first_frame = false;
                 match message {
                     Message::Ping(data) => {
-                        if socket.send(Message::Pong(data)).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Pong(data))).await,
+                            Ok(Ok(()))
+                        ) {
                             return;
                         }
                     }
@@ -230,19 +342,89 @@ async fn run_connection(
                         let Some(text) = decode_message(message) else {
                             continue;
                         };
-                        if !handle_envelope(&text, runtime, &mut socket).await {
-                            return;
+                        let envelope: Envelope = match serde_json::from_str(&text) {
+                            Ok(envelope) => envelope,
+                            Err(error) => {
+                                warn!(%error, "decode Xboard websocket event failed");
+                                continue;
+                            }
+                        };
+                        if envelope.event == "ping" {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    SEND_TIMEOUT,
+                                    socket.send(Message::Text(r#"{"event":"pong"}"#.into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                return;
+                            }
+                            continue;
+                        }
+                        let coalescable = matches!(
+                            envelope.event.as_str(),
+                            "sync.nodes" | "sync.user.delta"
+                        );
+                        let charged_bytes = envelope_charge(text.len(), &envelope.data);
+                        match queue_admission(
+                            sync_queued_bytes.load(Ordering::Relaxed),
+                            charged_bytes,
+                            SYNC_QUEUE_MAX_BYTES,
+                            coalescable,
+                        ) {
+                            QueueAdmission::Admit => {}
+                            QueueAdmission::DropCoalescable => {
+                                debug!(
+                                    "dropping coalescable websocket sync event; queue byte budget full"
+                                );
+                                continue;
+                            }
+                            QueueAdmission::Reconnect => {
+                                warn!(
+                                    "websocket sync queue byte budget full; reconnecting to resync"
+                                );
+                                return;
+                            }
+                        }
+                        sync_queued_bytes.fetch_add(charged_bytes, Ordering::Relaxed);
+                        match sync_tx.try_send(QueuedEnvelope {
+                            envelope,
+                            charged_bytes,
+                        }) {
+                            Ok(()) => {}
+                            Err(error) => {
+                                sync_queued_bytes.fetch_sub(charged_bytes, Ordering::Relaxed);
+                                match error {
+                                    tokio::sync::mpsc::error::TrySendError::Full(_)
+                                        if coalescable =>
+                                    {
+                                        debug!(
+                                            "dropping coalescable websocket sync event; queue full"
+                                        );
+                                    }
+                                    _ => {
+                                        warn!(
+                                            "websocket sync queue full/closed; reconnecting to resync"
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
             }
             _ = ping_ticker.tick() => {
-                if socket
-                    .send(Message::Ping(Vec::new().into()))
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    tokio::time::timeout(
+                        SEND_TIMEOUT,
+                        socket.send(Message::Ping(Vec::new().into())),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     warn!("Xboard websocket ping failed");
                     return;
                 }
@@ -293,39 +475,30 @@ where
             "event": "report.devices",
             "data": {"node_id": node.node_id(), "devices": devices},
         });
-        if let Err(error) = socket.send(Message::Text(payload.to_string().into())).await {
-            warn!(%error, "report devices over websocket failed");
-            return false;
+        match tokio::time::timeout(
+            SEND_TIMEOUT,
+            socket.send(Message::Text(payload.to_string().into())),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!(%error, "report devices over websocket failed");
+                return false;
+            }
+            Err(_) => {
+                warn!("report devices over websocket timed out");
+                return false;
+            }
         }
         hashes.insert(node.node_id(), (hash, std::time::Instant::now()));
     }
     true
 }
 
-/// Returns false when the socket should be torn down.
-async fn handle_envelope<S>(text: &str, runtime: &Arc<MachineRuntime>, socket: &mut S) -> bool
-where
-    S: SinkExt<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    let envelope: Envelope = match serde_json::from_str(text) {
-        Ok(envelope) => envelope,
-        Err(error) => {
-            warn!(%error, "decode Xboard websocket event failed");
-            return true;
-        }
-    };
-
+async fn handle_envelope(envelope: Envelope, runtime: &Arc<MachineRuntime>) {
     match envelope.event.as_str() {
-        "ping" => {
-            if let Err(error) = socket
-                .send(Message::Text(r#"{"event":"pong"}"#.into()))
-                .await
-            {
-                warn!(%error, "reply Xboard websocket pong failed");
-                return false;
-            }
-        }
+        "ping" => {}
         "auth.success" => {
             debug!("Xboard websocket authenticated");
         }
@@ -341,7 +514,7 @@ where
                 Ok(data) => data,
                 Err(error) => {
                     warn!(%error, "decode websocket sync.config failed");
-                    return true;
+                    return;
                 }
             };
             if let Err(error) = runtime.handle_sync_config(data.node_id, data.config).await {
@@ -357,7 +530,7 @@ where
                 Ok(data) => data,
                 Err(error) => {
                     warn!(%error, "decode websocket sync.users failed");
-                    return true;
+                    return;
                 }
             };
             if let Err(error) = runtime.handle_sync_users(data.node_id, data.users).await {
@@ -372,7 +545,7 @@ where
             let data: UserDeltaSyncData = serde_json::from_value(envelope.data).unwrap_or_default();
             if data.node_id == 0 {
                 warn!("websocket sync.user.delta missing node_id");
-                return true;
+                return;
             }
             if let Err(error) = runtime.refresh_node_users(data.node_id).await {
                 warn!(
@@ -387,7 +560,7 @@ where
                 Ok(data) => data,
                 Err(error) => {
                     warn!(%error, "decode websocket sync.devices failed");
-                    return true;
+                    return;
                 }
             };
             if let Err(error) = runtime.handle_sync_devices(data.node_id, data.users).await {
@@ -406,7 +579,6 @@ where
             debug!(event = other, "ignoring unsupported Xboard websocket event")
         }
     }
-    true
 }
 
 fn decode_message(message: Message) -> Option<String> {
@@ -447,6 +619,56 @@ mod tests {
         let _ = backoff.next_wait(Duration::from_secs(119));
         let second = backoff.next_wait(Duration::from_secs(119));
         assert!(second >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sync_queue_byte_budget_admission() {
+        let budget = 1024;
+        // Fits, exactly fits, and empty-queue single oversize.
+        assert_eq!(
+            queue_admission(0, 512, budget, false),
+            QueueAdmission::Admit
+        );
+        assert_eq!(
+            queue_admission(512, 512, budget, false),
+            QueueAdmission::Admit
+        );
+        assert_eq!(
+            queue_admission(0, budget * 4, budget, false),
+            QueueAdmission::Admit
+        );
+        // Over budget: coalescable drops, non-droppable reconnects.
+        assert_eq!(
+            queue_admission(1024, 1, budget, true),
+            QueueAdmission::DropCoalescable
+        );
+        assert_eq!(
+            queue_admission(1024, 1, budget, false),
+            QueueAdmission::Reconnect
+        );
+        assert_eq!(
+            queue_admission(1000, 100, budget, true),
+            QueueAdmission::DropCoalescable
+        );
+        // The real budget admits at least one maximal message
+        // and is far below the old entry-cap-only worst case
+        // (compile-time, so a constants edit cannot regress it).
+        const _: () = assert!(SYNC_QUEUE_MAX_BYTES >= MAX_MESSAGE_SIZE);
+        const _: () = assert!(SYNC_QUEUE_MAX_BYTES < SYNC_QUEUE_CAPACITY * MAX_MESSAGE_SIZE);
+    }
+
+    #[test]
+    fn envelope_charge_covers_parsed_expansion() {
+        // Dense small-number array: parsed tree is much larger
+        // than the raw text, and the charge must reflect that.
+        let raw = format!("[{}]", vec!["0"; 1000].join(","));
+        let data: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+        assert!(envelope_charge(raw.len(), &data) > raw.len() * 4);
+        // Long string: raw length dominates / is covered.
+        let data = serde_json::json!({"users": [{"uuid": "x".repeat(10_000)}]});
+        assert!(envelope_charge(10_100, &data) >= 10_000);
+        // Empty data still charges at least the raw frame.
+        assert!(envelope_charge(42, &serde_json::Value::Null) >= 42);
     }
 
     #[test]

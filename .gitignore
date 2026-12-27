@@ -29,3 +29,9 @@ __pycache__/
 certs/
 *.certs/
 acme/
+
+# Runtime traffic/final state snapshots (contain node state; never commit)
+xboard-*.json
+
+# Release bundles assembled by scripts/package-release-bundle.sh
+dist/

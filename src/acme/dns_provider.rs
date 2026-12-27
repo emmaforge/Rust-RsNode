@@ -283,8 +283,7 @@ impl CloudflareDnsProvider {
             )
         })?;
         let status = response.status();
-        let body = response
-            .text()
+        let body = crate::panel::read_text_capped(response, 4 * 1024 * 1024)
             .await
             .with_context(|| format!("read Cloudflare {context} response"))?;
         let value: Value = serde_json::from_str(&body)
@@ -435,8 +434,7 @@ impl AliDnsProvider {
                 anyhow::anyhow!("AliDNS {action} request failed: {}", error.without_url())
             })?;
         let status = response.status();
-        let body = response
-            .text()
+        let body = crate::panel::read_text_capped(response, 4 * 1024 * 1024)
             .await
             .with_context(|| format!("read AliDNS {action} response"))?;
         let value: Value = serde_json::from_str(&body)

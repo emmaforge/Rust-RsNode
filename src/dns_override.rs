@@ -20,10 +20,10 @@
 
 use anyhow::{Context, bail, ensure};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::warn;
@@ -37,19 +37,40 @@ struct DnsServer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DnsRule {
-    domains: Vec<String>,
-    domain_suffixes: Vec<String>,
+    /// Exact-match domains as a set: rule lists can carry
+    /// thousands of entries and every resolve used to linear-scan
+    /// them (`Vec::contains`) per rule.
+    domains: HashSet<String>,
+    /// Suffix-match domains as a set, probed by walking the
+    /// host's label-boundary suffixes (host, parent, grandparent,
+    /// ...) — O(labels) instead of O(suffixes) per rule.
+    domain_suffixes: HashSet<String>,
     server_tag: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct DnsOverride {
     servers: Vec<DnsServer>,
+    /// Tag -> address index so rule/final server selection does
+    /// not linear-scan `servers` on every resolve. First server
+    /// wins on a duplicate tag, matching the old `iter().find`.
+    servers_by_tag: HashMap<String, Option<SocketAddr>>,
     final_tag: Option<String>,
     hosts: HashMap<String, Vec<IpAddr>>,
     rules: Vec<DnsRule>,
     strategy: Strategy,
+    /// Short-TTL answer cache. Without it every connection
+    /// through the dns-direct outbound paid a fresh DNS round
+    /// trip (two, A and AAAA) before dialing; sing-box caches
+    /// by default for the same reason. Answers are cached
+    /// pre-ordering, successful non-empty results only, for
+    /// `DNS_CACHE_TTL` — well under typical CDN TTLs — and the
+    /// map is bounded so a hostile name stream cannot grow it.
+    cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
 }
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Strategy {
@@ -188,8 +209,14 @@ pub(crate) fn parse_dns_section(value: &Value) -> anyhow::Result<Option<DnsOverr
                 continue;
             };
             rules.push(DnsRule {
-                domains: string_list(rule, "domain")?,
-                domain_suffixes: string_list(rule, "domain_suffix")?,
+                domains: string_list(rule, "domain")?.into_iter().collect(),
+                domain_suffixes: string_list(rule, "domain_suffix")?
+                    .into_iter()
+                    // sing-box suffixes are bare ("cn"); tolerate a
+                    // leading dot (".cn") instead of never matching.
+                    .map(|suffix| suffix.trim_start_matches('.').to_string())
+                    .filter(|suffix| !suffix.is_empty())
+                    .collect(),
                 server_tag: server.trim().to_string(),
             });
         }
@@ -207,26 +234,32 @@ pub(crate) fn parse_dns_section(value: &Value) -> anyhow::Result<Option<DnsOverr
             .and_then(Value::as_str),
     )?;
 
+    let mut servers_by_tag: HashMap<String, Option<SocketAddr>> = HashMap::new();
+    for server in &servers {
+        servers_by_tag
+            .entry(server.tag.clone())
+            .or_insert(server.addr);
+    }
     let dns = DnsOverride {
         servers,
+        servers_by_tag,
         final_tag,
         hosts,
         rules,
         strategy,
+        cache: Mutex::new(HashMap::new()),
     };
     // Validate server references up front so a typo fails config
     // apply, not the first connection.
     if let Some(tag) = &dns.final_tag {
         ensure!(
-            dns.servers.iter().any(|server| &server.tag == tag),
+            dns.servers_by_tag.contains_key(tag),
             "custom_config dns.final references unknown server {tag:?}"
         );
     }
     for rule in &dns.rules {
         ensure!(
-            dns.servers
-                .iter()
-                .any(|server| server.tag == rule.server_tag),
+            dns.servers_by_tag.contains_key(&rule.server_tag),
             "custom_config dns rule references unknown server {:?}",
             rule.server_tag
         );
@@ -356,24 +389,43 @@ pub(crate) fn dns_outbound_routes(value: &Value) -> Vec<Value> {
     routes
 }
 
+/// Exact domain in the rule's set, or any label-boundary suffix
+/// of `host` (the host itself, then each parent domain) in the
+/// suffix set. Equivalent to the old
+/// `host == suffix || host.ends_with(".{suffix}")` scan.
+fn rule_matches(rule: &DnsRule, host: &str) -> bool {
+    if rule.domains.contains(host) {
+        return true;
+    }
+    if rule.domain_suffixes.is_empty() {
+        return false;
+    }
+    let mut candidate = host;
+    loop {
+        if rule.domain_suffixes.contains(candidate) {
+            return true;
+        }
+        match candidate.split_once('.') {
+            Some((_, parent)) if !parent.is_empty() => candidate = parent,
+            _ => return false,
+        }
+    }
+}
+
 impl DnsOverride {
     fn server_candidates(&self, host: &str) -> Vec<Option<SocketAddr>> {
         let host = normalize_host(host);
         for rule in &self.rules {
-            let matched = rule.domains.contains(&host)
-                || rule
-                    .domain_suffixes
-                    .iter()
-                    .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")));
-            if matched && let Some(server) = self.servers.iter().find(|s| s.tag == rule.server_tag)
+            if rule_matches(rule, &host)
+                && let Some(addr) = self.servers_by_tag.get(&rule.server_tag)
             {
-                return vec![server.addr];
+                return vec![*addr];
             }
         }
         if let Some(tag) = &self.final_tag
-            && let Some(server) = self.servers.iter().find(|s| &s.tag == tag)
+            && let Some(addr) = self.servers_by_tag.get(tag)
         {
-            return vec![server.addr];
+            return vec![*addr];
         }
         // xray shape: try servers in listed order.
         self.servers.iter().map(|server| server.addr).collect()
@@ -386,6 +438,9 @@ impl DnsOverride {
         }
         if let Ok(ip) = normalized.parse::<IpAddr>() {
             return Ok(vec![ip]);
+        }
+        if let Some(ips) = self.cached(&normalized) {
+            return Ok(order_ips(ips, self.strategy));
         }
         let candidates = self.server_candidates(host);
         ensure!(
@@ -402,7 +457,10 @@ impl DnsOverride {
                 Some(server) => query_dns(server, host, self.strategy).await,
             };
             match result {
-                Ok(ips) if !ips.is_empty() => return Ok(order_ips(ips, self.strategy)),
+                Ok(ips) if !ips.is_empty() => {
+                    self.store_cache(&normalized, &ips);
+                    return Ok(order_ips(ips, self.strategy));
+                }
                 Ok(_) => {
                     last_error = Some(anyhow::anyhow!("dns returned no addresses for {host}"));
                 }
@@ -410,6 +468,25 @@ impl DnsOverride {
             }
         }
         Err(last_error.expect("at least one candidate tried"))
+    }
+
+    fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let cache = self.cache.lock().expect("dns cache poisoned");
+        cache
+            .get(host)
+            .filter(|(at, _)| at.elapsed() < DNS_CACHE_TTL)
+            .map(|(_, ips)| ips.clone())
+    }
+
+    fn store_cache(&self, host: &str, ips: &[IpAddr]) {
+        let mut cache = self.cache.lock().expect("dns cache poisoned");
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES && !cache.contains_key(host) {
+            cache.retain(|_, (at, _)| at.elapsed() < DNS_CACHE_TTL);
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                return;
+            }
+        }
+        cache.insert(host.to_string(), (Instant::now(), ips.to_vec()));
     }
 }
 
@@ -423,7 +500,10 @@ fn order_ips(mut ips: Vec<IpAddr>, strategy: Strategy) -> Vec<IpAddr> {
         Strategy::PreferIpv6 => ip.is_ipv4(),
         _ => ip.is_ipv6(),
     });
-    ips.dedup();
+    // dedup() only removes adjacent duplicates; same-family
+    // duplicates can be separated after the stable sort.
+    let mut seen = std::collections::HashSet::new();
+    ips.retain(|ip| seen.insert(*ip));
     ips
 }
 
@@ -436,13 +516,25 @@ async fn query_dns(
     for _ in 0..4 {
         let mut ips = Vec::new();
         let mut cname = None;
-        let types: &[u16] = match strategy {
-            Strategy::Ipv4Only => &[1],
-            Strategy::Ipv6Only => &[28],
-            _ => &[1, 28],
+        // A and AAAA in parallel: sequentially they cost two DNS
+        // round trips on the connection-setup path.
+        let (a, aaaa) = match strategy {
+            Strategy::Ipv4Only => (query_once(server, &name, 1).await?, (Vec::new(), None)),
+            Strategy::Ipv6Only => ((Vec::new(), None), query_once(server, &name, 28).await?),
+            _ => {
+                let (a, aaaa) =
+                    tokio::join!(query_once(server, &name, 1), query_once(server, &name, 28));
+                // One family's failure must not discard the other's
+                // success; only both failing is an error.
+                match (a, aaaa) {
+                    (Ok(a), Ok(aaaa)) => (a, aaaa),
+                    (Ok(a), Err(_)) => (a, (Vec::new(), None)),
+                    (Err(_), Ok(aaaa)) => ((Vec::new(), None), aaaa),
+                    (Err(error), Err(_)) => return Err(error),
+                }
+            }
         };
-        for qtype in types {
-            let (answers, next) = query_once(server, &name, *qtype).await?;
+        for (answers, next) in [a, aaaa] {
             ips.extend(answers);
             if cname.is_none() {
                 cname = next;
@@ -589,45 +681,95 @@ fn read_name(packet: &[u8], mut offset: usize) -> anyhow::Result<String> {
     bail!("dns name has too many labels")
 }
 
+/// Extra non-unicast / reserved ranges blocked on top of
+/// Aerion's `PRIVATE_BLOCK_CIDRS`: "this network" (`0.0.0.0/8`
+/// reaches localhost on Linux), multicast, limited broadcast,
+/// the reserved `240.0.0.0/4` block, documentation ranges, and
+/// the IPv6 unspecified/multicast/documentation equivalents. A
+/// proxy target must never be any of these, and the previous
+/// hand-rolled predicate already refused most of them — dropping
+/// them while aligning to Aerion's list would have been a
+/// regression, not an alignment.
+const EXTRA_BLOCK_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "192.0.2.0/24",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "255.255.255.255/32",
+    "::/128",
+    "2001:db8::/32",
+    "ff00::/8",
+];
+
+/// Whether a resolved destination falls in the private block
+/// ranges. This is the DNS-override path's SSRF guard and must
+/// agree with Aerion's direct path, so it consumes Aerion's own
+/// `PRIVATE_BLOCK_CIDRS` (which includes `192.0.0.0/24` and the
+/// `198.18.0.0/15` benchmarking range the old predicate missed)
+/// instead of re-deriving a near-copy from `Ipv4Addr` helpers.
+/// The address is canonicalised first so IPv4-mapped forms —
+/// including Shadowrocket's nonstandard `::ffff:0:a.b.c.d` —
+/// cannot smuggle a blocked IPv4 address past the IPv4 CIDRs
+/// (`IpCidr::contains` canonicalises too; doing it here keeps
+/// the guarantee local to this guard).
 fn ip_blocked(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_multicast()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
-                || ip.octets()[0] == 0
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_multicast()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| ip_blocked(IpAddr::V4(v4)))
-        }
-    }
+    use ::aerion::routing::{IpCidr, PRIVATE_BLOCK_CIDRS};
+    // Parsed once: this runs per connection / UDP packet.
+    static PARSED: std::sync::OnceLock<Vec<IpCidr>> = std::sync::OnceLock::new();
+    let cidrs = PARSED.get_or_init(|| {
+        PRIVATE_BLOCK_CIDRS
+            .iter()
+            .chain(EXTRA_BLOCK_CIDRS)
+            .map(|cidr| {
+                IpCidr::parse(cidr)
+                    .unwrap_or_else(|error| panic!("invalid block CIDR {cidr}: {error}"))
+            })
+            .collect()
+    });
+    let ip = ::aerion::protocol::canonical_ip(ip);
+    cidrs.iter().any(|cidr| cidr.contains(ip))
 }
 
+/// Concurrent dns-direct connections (TCP relays + UDP
+/// associations). Each holds socket buffers (a UDP association
+/// allocates two ~64KiB datagram buffers), so an unbounded spawn
+/// per accept let a connection flood grow memory without limit;
+/// excess connections are dropped at accept, like the chain
+/// relay's 1024 cap.
+const DNS_DIRECT_MAX_CONNECTIONS: usize = 512;
+/// Budget for the SOCKS greeting + request + resolve + connect
+/// phase. Established relays/associations are not timed out
+/// (long-lived proxy connections are legitimate); only a client
+/// that never finishes negotiating is cut.
+const DNS_DIRECT_NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Serve the internal DNS-direct SOCKS5 outbound on `listener`.
+/// Per-connection failures log at debug (like the chain relays):
+/// at warn, a scan or a dead upstream floods the journal with one
+/// line per connection attempt. Connection tasks register in
+/// `tasks` so replacing the router cancels in-flight children,
+/// not just this listener.
 pub(crate) async fn serve_dns_direct(
     listener: TcpListener,
     dns: Arc<DnsOverride>,
     block_private: bool,
+    tasks: Arc<crate::task_registry::TaskRegistry>,
 ) {
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(DNS_DIRECT_MAX_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    tracing::debug!("dns-direct connection limit reached; dropping connection");
+                    continue;
+                };
                 let dns = dns.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _permit = permit;
                     if let Err(error) = handle_socks(stream, dns, block_private).await {
-                        warn!(%error, "dns-direct outbound connection failed");
+                        tracing::debug!(%error, "dns-direct outbound connection failed");
                     }
                 });
             }
@@ -639,11 +781,38 @@ pub(crate) async fn serve_dns_direct(
     }
 }
 
+enum Negotiated {
+    Connect(TcpStream, TcpStream),
+    UdpAssociate(TcpStream),
+}
+
 async fn handle_socks(
-    mut stream: TcpStream,
+    stream: TcpStream,
     dns: Arc<DnsOverride>,
     block_private: bool,
 ) -> anyhow::Result<()> {
+    let negotiated = tokio::time::timeout(
+        DNS_DIRECT_NEGOTIATE_TIMEOUT,
+        negotiate_socks(stream, &dns, block_private),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("dns-direct SOCKS negotiation timed out"))??;
+    match negotiated {
+        Negotiated::Connect(mut local, mut remote) => {
+            tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+            Ok(())
+        }
+        Negotiated::UdpAssociate(control) => {
+            handle_udp_associate(control, dns, block_private).await
+        }
+    }
+}
+
+async fn negotiate_socks(
+    mut stream: TcpStream,
+    dns: &Arc<DnsOverride>,
+    block_private: bool,
+) -> anyhow::Result<Negotiated> {
     let mut greeting = [0u8; 2];
     stream.read_exact(&mut greeting).await?;
     ensure!(greeting[0] == 5, "dns-direct expects SOCKS5");
@@ -669,7 +838,7 @@ async fn handle_socks(
         };
         let mut rest = vec![0u8; addr_len + 2];
         stream.read_exact(&mut rest).await?;
-        return handle_udp_associate(stream, dns, block_private).await;
+        return Ok(Negotiated::UdpAssociate(stream));
     }
     ensure!(
         head[1] == 1,
@@ -729,7 +898,7 @@ async fn handle_socks(
             Err(_) => last_error = Some(anyhow::anyhow!("connect timed out")),
         }
     }
-    let mut remote = match remote {
+    let remote = match remote {
         Some(remote) => remote,
         None => {
             stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -737,8 +906,7 @@ async fn handle_socks(
         }
     };
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
-    Ok(())
+    Ok(Negotiated::Connect(stream, remote))
 }
 
 /// SOCKS UDP ASSOCIATE relay for the dns-direct outbound: client
@@ -832,7 +1000,7 @@ async fn handle_udp_associate(
                     (Some(host), _) => match dns.resolve(&host).await {
                         Ok(ips) => ips,
                         Err(error) => {
-                            warn!(%host, %error, "dns-direct UDP resolve failed");
+                            tracing::debug!(%host, %error, "dns-direct UDP resolve failed");
                             continue;
                         }
                     },
@@ -853,7 +1021,7 @@ async fn handle_udp_associate(
                     _ => dest,
                 };
                 if let Err(error) = outbound.send_to(payload, dest).await {
-                    warn!(%dest, %error, "dns-direct UDP send failed");
+                    tracing::debug!(%dest, %error, "dns-direct UDP send failed");
                 }
             }
             #[allow(unreachable_code)]
@@ -959,6 +1127,40 @@ mod tests {
     }
 
     #[test]
+    fn suffix_rules_match_label_boundaries_only() {
+        let dns = parse_dns_section(&json!({
+            "servers": [
+                {"tag": "remote", "type": "udp", "server": "8.8.8.8"},
+                {"tag": "local", "type": "local"}
+            ],
+            "rules": [
+                {"domain": ["exact.example"], "domain_suffix": [".cn", "example.org"], "server": "local"}
+            ],
+            "final": "remote"
+        }))
+        .expect("parse")
+        .expect("override");
+        // Suffix set probed via host label suffixes.
+        assert_eq!(dns.server_candidates("a.b.cn"), vec![None]);
+        assert_eq!(dns.server_candidates("cn"), vec![None]);
+        assert_eq!(dns.server_candidates("www.example.org"), vec![None]);
+        assert_eq!(dns.server_candidates("exact.example"), vec![None]);
+        // No partial-label matches.
+        assert_eq!(
+            dns.server_candidates("evilcn"),
+            vec![Some("8.8.8.8:53".parse().unwrap())]
+        );
+        assert_eq!(
+            dns.server_candidates("notexample.org.evil.com"),
+            vec![Some("8.8.8.8:53".parse().unwrap())]
+        );
+        assert_eq!(
+            dns.server_candidates("sub.exact.example"),
+            vec![Some("8.8.8.8:53".parse().unwrap())]
+        );
+    }
+
+    #[test]
     fn rejects_doh_and_unknown_refs() {
         assert!(parse_dns_section(&json!({"servers": ["https://dns.example/dns-query"]})).is_err());
         assert!(
@@ -986,6 +1188,29 @@ mod tests {
         let ips = dns.resolve("PINNED.example.").await.expect("resolve");
         assert_eq!(ips.len(), 2);
         assert!(ips[0].is_ipv4());
+    }
+
+    #[test]
+    fn dns_cache_hits_and_stays_bounded() {
+        let dns = parse_dns_section(&json!({
+            "servers": ["8.8.8.8"]
+        }))
+        .expect("parse")
+        .expect("override");
+        let ips = vec!["203.0.113.7".parse::<IpAddr>().unwrap()];
+        assert!(dns.cached("example.com").is_none());
+        dns.store_cache("example.com", &ips);
+        assert_eq!(dns.cached("example.com"), Some(ips));
+        for index in 0..(DNS_CACHE_MAX_ENTRIES + 10) {
+            dns.store_cache(
+                &format!("host-{index}.example"),
+                &["203.0.113.8".parse::<IpAddr>().unwrap()],
+            );
+        }
+        assert!(
+            dns.cache.lock().expect("cache").len() <= DNS_CACHE_MAX_ENTRIES,
+            "cache must stay bounded under a hostile name stream"
+        );
     }
 
     #[test]
@@ -1023,5 +1248,73 @@ mod tests {
         let (ips, cname) = parse_dns_response(&packet, 0x1234).expect("parse");
         assert_eq!(ips, vec!["203.0.113.9".parse::<IpAddr>().unwrap()]);
         assert_eq!(cname.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn ip_blocked_aligns_with_aerion_private_block_cidrs() {
+        // Every Aerion PRIVATE_BLOCK_CIDRS range, incl. the
+        // 192.0.0.0/24 and 198.18.0.0/15 ranges the old
+        // hand-rolled predicate let through.
+        for ip in [
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.0.254",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "fc00::1",
+            "fd00::1",
+            "fe80::1",
+            "::1",
+            // Extra non-unicast / reserved ranges.
+            "0.0.0.0",
+            "0.1.2.3",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.254",
+            "255.255.255.255",
+            "::",
+            "2001:db8::1",
+            "ff02::1",
+            // IPv4-mapped and Shadowrocket nonstandard mapped
+            // forms of blocked addresses.
+            "::ffff:127.0.0.1",
+            "::ffff:192.0.0.1",
+            "::ffff:198.18.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:192.168.1.1",
+            "::ffff:0:0.0.0.0",
+            "::ffff:0:224.0.0.1",
+            "::ffff:0:240.0.0.1",
+        ] {
+            assert!(ip_blocked(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+        // Public addresses, incl. just outside each blocked
+        // range's boundary, stay dialable.
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "192.0.1.1",
+            "198.20.0.1",
+            "198.17.255.254",
+            "223.255.255.254",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+            "::ffff:0:8.8.8.8",
+        ] {
+            assert!(!ip_blocked(ip.parse().unwrap()), "{ip} must be allowed");
+        }
     }
 }

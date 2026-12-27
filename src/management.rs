@@ -29,6 +29,60 @@ struct Receipt {
     message: String,
 }
 
+/// Remembers which managed-configuration revision this process
+/// has already applied (and which revision it already warned
+/// about for YAML configs), keyed by the source panel binding.
+///
+/// Without this, the sync loop re-applied the panel's desired
+/// revision every 30s forever: once the receipt was delivered
+/// and deleted, nothing recorded that the revision was done, so
+/// each tick found candidate == current, logged "panel
+/// configuration applied and saved", rewrote the receipt and
+/// redelivered it. A revision is only skipped while the
+/// candidate still matches the running configuration — if the
+/// operator edits the local config afterwards, the same
+/// revision is applied again instead of being gated away. A
+/// NEW revision always applies. Failed revisions are not
+/// recorded: they keep retrying on the next tick.
+#[derive(Default)]
+struct ManagedRevisionTracker {
+    applied: Option<(PanelConfig, u64)>,
+    yaml_warned: Option<(PanelConfig, u64)>,
+}
+
+impl ManagedRevisionTracker {
+    fn already_applied(
+        &self,
+        source: &PanelConfig,
+        revision: u64,
+        candidate_matches_current: bool,
+    ) -> bool {
+        candidate_matches_current
+            && self
+                .applied
+                .as_ref()
+                .is_some_and(|(panel, applied)| panel == source && *applied == revision)
+    }
+
+    fn record_applied(&mut self, source: PanelConfig, revision: u64) {
+        self.applied = Some((source, revision));
+    }
+
+    /// True the first time a revision is seen for a YAML local
+    /// config (log it), false for repeats of the same revision
+    /// (stay quiet instead of warning every 30s).
+    fn should_warn_yaml(&mut self, source: &PanelConfig, revision: u64) -> bool {
+        let already = self
+            .yaml_warned
+            .as_ref()
+            .is_some_and(|(panel, warned)| panel == source && *warned == revision);
+        if !already {
+            self.yaml_warned = Some((source.clone(), revision));
+        }
+        !already
+    }
+}
+
 #[derive(Debug)]
 struct RollbackFailed(anyhow::Error);
 
@@ -70,14 +124,31 @@ fn resolve_local_paths(config: &mut AppConfig, path: &Path) {
 pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
     resolve_local_paths(&mut config, path);
     crate::acme::set_cert_state_dir(crate::acme::default_cert_dir(path));
-    let mut raw = fs::read_to_string(path).await?;
+    let mut raw =
+        crate::file_read::read_to_string_capped(path, crate::file_read::MAX_CONFIG_BYTES).await?;
     let mut runtime = MachineRuntime::start(config.clone(), geo_dir_for(path, &config)).await?;
     let receipt_path = suffixed(path, ".configuration-status.json");
-    let mut receipt: Option<Receipt> = match fs::read(&receipt_path).await {
-        Ok(raw) => Some(serde_json::from_slice(&raw).context("read configuration status receipt")?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let mut receipt: Option<Receipt> =
+        match crate::file_read::read_capped(&receipt_path, crate::file_read::MAX_RECEIPT_BYTES)
+            .await
+        {
+            Ok(raw) => {
+                Some(serde_json::from_slice(&raw).context("read configuration status receipt")?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+    // Seed from a persisted receipt: a revision applied before
+    // a restart (receipt not yet delivered) must not be
+    // re-applied/receipted again once delivery succeeds. The
+    // candidate-matches-current check in the loop keeps this
+    // from gating a config that no longer matches.
+    let mut revisions = ManagedRevisionTracker::default();
+    if let Some(result) = &receipt
+        && result.status == "applied"
+    {
+        revisions.record_applied(result.source.clone(), result.revision);
+    }
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let signal = shutdown_signal();
@@ -99,13 +170,16 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
             receipt = None;
         }
 
-        let local_raw = match fs::read_to_string(path).await {
-            Ok(raw) => raw,
-            Err(error) => {
-                warn!(%error, "cannot read local configuration; keeping active configuration");
-                continue;
-            }
-        };
+        let local_raw =
+            match crate::file_read::read_to_string_capped(path, crate::file_read::MAX_CONFIG_BYTES)
+                .await
+            {
+                Ok(raw) => raw,
+                Err(error) => {
+                    warn!(%error, "cannot read local configuration; keeping active configuration");
+                    continue;
+                }
+            };
         let mut local_config: AppConfig = match AppConfig::parse(path, &local_raw) {
             Ok(config) => config,
             Err(_) => {
@@ -143,12 +217,17 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
                 })
             {
                 // Never overwrite an operator YAML config with a
-                // rendered TOML managed candidate.
-                warn!(
-                    "panel managed configuration ignored for YAML local config;                      convert the instance config to TOML to enable managed sync"
-                );
+                // rendered TOML managed candidate. Warn once per
+                // revision, not every 30s tick.
+                if revisions.should_warn_yaml(&config.panel, desired.revision) {
+                    warn!(
+                        revision = desired.revision,
+                        "panel managed configuration ignored for YAML local config; convert the instance config to TOML to enable managed sync"
+                    );
+                }
                 continue;
             }
+            let desired_revision = desired.revision;
             let mut desired_config = desired.config;
             // Operator-local fields are never panel-owned: routing
             // toggles/custom_config and the health port survive a
@@ -160,8 +239,17 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
             desired_config.pull_interval = config.pull_interval;
             desired_config.adaptive_traffic_reporting = config.adaptive_traffic_reporting;
             resolve_local_paths(&mut desired_config, path);
+            // Same revision already applied and still the running
+            // configuration: skip re-apply, receipt and log spam.
+            // A new revision, a different source panel, or a
+            // candidate that no longer matches (operator edited
+            // the local config) falls through and applies.
+            if revisions.already_applied(&config.panel, desired_revision, desired_config == config)
+            {
+                continue;
+            }
             let candidate_raw = toml::to_string_pretty(&desired_config)?;
-            (desired_config, candidate_raw, Some(desired.revision))
+            (desired_config, candidate_raw, Some(desired_revision))
         };
         let source = config.panel.clone();
         let outcome = if candidate == config {
@@ -192,6 +280,14 @@ pub async fn run(path: &Path, mut config: AppConfig) -> anyhow::Result<()> {
             }
         };
         if let Some(revision) = revision {
+            if status == "applied" {
+                // Remember locally before the receipt is written/
+                // delivered: delivery deletes the receipt, and
+                // this record is what stops the next tick from
+                // re-applying the same revision. Failures are
+                // deliberately not recorded, so they retry.
+                revisions.record_applied(source.clone(), revision);
+            }
             let result = Receipt {
                 source,
                 revision,
@@ -319,7 +415,12 @@ async fn validate_target(config: &AppConfig) -> anyhow::Result<()> {
                 .context("fetch bound node users")?;
         }
         crate::config::BindingMode::Machine => {
-            let nodes = client.fetch_machine_nodes().await?;
+            let nodes = match client.fetch_machine_nodes(None).await? {
+                crate::panel::FetchState::Modified(nodes, _) => nodes,
+                crate::panel::FetchState::NotModified => {
+                    bail!("panel returned 304 for the initial machine node fetch")
+                }
+            };
             for node in nodes.nodes {
                 if ProtocolKind::parse(&node.node_type).is_none() {
                     bail!("target node {} uses unsupported protocol", node.id);
@@ -340,8 +441,11 @@ async fn validate_target(config: &AppConfig) -> anyhow::Result<()> {
 }
 
 pub async fn migrate_file(current: &Path, target: &Path) -> anyhow::Result<()> {
-    let raw = fs::read(current).await?;
-    let target_raw = fs::read(target).await?;
+    // Both sides are instance configs: cap at the config limit
+    // before either is allocated whole or backed up.
+    let raw = crate::file_read::read_capped(current, crate::file_read::MAX_CONFIG_BYTES).await?;
+    let target_raw =
+        crate::file_read::read_capped(target, crate::file_read::MAX_CONFIG_BYTES).await?;
     let config = AppConfig::parse(target, std::str::from_utf8(&target_raw)?)?;
     validate_target(&config).await?;
     let backup_path = backup(current, &raw).await?;
@@ -374,6 +478,29 @@ async fn backup(path: &Path, raw: &[u8]) -> anyhow::Result<PathBuf> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let target = suffixed(path, &format!(".backup-{nonce}"));
     write_private(&target, raw).await?;
+    // Retain only the newest few backups per config path.
+    if let Some(parent) = path.parent() {
+        let prefix = format!(
+            "{}.backup-",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            let mut backups: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|candidate| {
+                    candidate
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                })
+                .collect();
+            backups.sort();
+            while backups.len() > 5 {
+                let oldest = backups.remove(0);
+                let _ = std::fs::remove_file(oldest);
+            }
+        }
+    }
     Ok(target)
 }
 
@@ -403,4 +530,88 @@ async fn write_atomic(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
         directory.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel(api: &str) -> PanelConfig {
+        PanelConfig {
+            api: api.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_applied_revision_is_skipped_new_revision_applies() {
+        let source = panel("https://panel.example");
+        let mut revisions = ManagedRevisionTracker::default();
+        // Nothing applied yet: first sight of a revision applies
+        // even if it already matches the running config (the
+        // panel still gets its one receipt).
+        assert!(!revisions.already_applied(&source, 5, true));
+        revisions.record_applied(source.clone(), 5);
+        // Same revision, still running: skip re-apply/receipt/log.
+        assert!(revisions.already_applied(&source, 5, true));
+        assert!(revisions.already_applied(&source, 5, true));
+        // New revision applies.
+        assert!(!revisions.already_applied(&source, 6, true));
+        assert!(!revisions.already_applied(&source, 6, false));
+        revisions.record_applied(source.clone(), 6);
+        assert!(revisions.already_applied(&source, 6, true));
+        // Same revision number from a different panel binding is
+        // not the applied revision.
+        let other = panel("https://other.example");
+        assert!(!revisions.already_applied(&other, 6, true));
+    }
+
+    #[test]
+    fn applied_revision_reapplies_when_candidate_no_longer_matches() {
+        // Operator edited the local config after revision 5 was
+        // applied: the panel candidate no longer matches the
+        // running config, so it must not be gated away.
+        let source = panel("https://panel.example");
+        let mut revisions = ManagedRevisionTracker::default();
+        revisions.record_applied(source.clone(), 5);
+        assert!(!revisions.already_applied(&source, 5, false));
+    }
+
+    #[tokio::test]
+    async fn migrate_file_refuses_oversize_config_before_touching_current() {
+        let dir =
+            std::env::temp_dir().join(format!("rsnode-management-migrate-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+        let current = dir.join("current.toml");
+        let target = dir.join("target.toml");
+        tokio::fs::write(&current, b"original")
+            .await
+            .expect("write");
+        tokio::fs::write(&target, vec![b'x'; crate::file_read::MAX_CONFIG_BYTES + 1])
+            .await
+            .expect("write oversize target");
+        let error = migrate_file(&current, &target)
+            .await
+            .expect_err("oversize target must be refused");
+        assert!(error.to_string().contains("exceeding"), "{error}");
+        // Refused before backup/write: current is untouched.
+        assert_eq!(
+            tokio::fs::read(&current).await.expect("read back"),
+            b"original"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn yaml_warning_fires_once_per_revision() {
+        let source = panel("https://panel.example");
+        let mut revisions = ManagedRevisionTracker::default();
+        assert!(revisions.should_warn_yaml(&source, 5));
+        assert!(!revisions.should_warn_yaml(&source, 5));
+        assert!(!revisions.should_warn_yaml(&source, 5));
+        // A new revision warns again; another panel does too.
+        assert!(revisions.should_warn_yaml(&source, 6));
+        assert!(!revisions.should_warn_yaml(&source, 6));
+        assert!(revisions.should_warn_yaml(&panel("https://other.example"), 6));
+    }
 }
