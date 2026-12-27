@@ -67,7 +67,7 @@ rsnode log -f
 
 正常情况下可以看到节点配置拉取成功、各协议开始监听端口。回到面板的节点列表，节点应显示为在线。
 
-再用客户端实测一次连通性：[XBClient](https://github.com/MoeclubM/XBClient)（Android / Windows / Linux）或任何支持上述协议的客户端，导入订阅后连接节点即可。
+再用客户端实测一次连通性：[上游客户端 XBClient](https://github.com/MoeclubM/XBClient)（Android / Windows / Linux）或任何支持上述协议的客户端，导入订阅后连接节点即可。
 
 看不到监听或面板一直离线？跳到[常见问题](faq.md)。
 

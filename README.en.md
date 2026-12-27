@@ -8,7 +8,7 @@ modes are explicitly rejected.
 
 English | [简体中文](README.md)
 
-RsNode is a Linux node agent for Xboard and PxBoard. Nodes, users, listen ports, and certificates are provisioned from the panel. The local configuration contains the panel type, API address, machine key, and `machine_id`. Protocols are served by [Aerion](https://github.com/MoeclubM/Aerion), the same implementation behind [XBClient](https://github.com/MoeclubM/XBClient).
+RsNode is a Linux node agent for Xboard and PxBoard, independently maintained by emmaforge with [Aerion](https://github.com/emmaforge/Rust-Aerion) as its protocol core. One command joins a server to the panel; nodes, users, listen ports, and certificates are then provisioned from the panel, and the local configuration only holds the panel type, API address, machine key, and `machine_id`. One process manages every node on the machine, with low idle memory, fast connection setup, exact billing and device-limit enforcement, and forced periodic alive reporting so online counts never drift.
 
 [![Release](https://img.shields.io/github/v/release/emmaforge/Rust-RsNode?style=flat-square)](https://github.com/emmaforge/Rust-RsNode/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/emmaforge/Rust-RsNode/ci.yml?style=flat-square&label=CI)](https://github.com/emmaforge/Rust-RsNode/actions/workflows/ci.yml)
@@ -22,7 +22,8 @@ RsNode is a Linux node agent for Xboard and PxBoard. Nodes, users, listen ports,
 - Local panel connection settings; the panel controls node configuration and certificates
 - Certificates come from the panel's `cert_config`: file paths, inline PEM, Let's Encrypt HTTP-01 / DNS-01 (Cloudflare, AliDNS), or local self-signed
 - Multi-user, device limits, and `speed_limit` are enforced at protocol runtime
-- Prebuilt packages for amd64 / arm64, GNU (glibc 2.36+) and musl, with architecture and libc detected by the installer
+- Idle memory and connection latency measured ahead of mainstream cores; unbounded buffering, replay, and cross-user injection are systematically closed
+- Prebuilt amd64 / arm64 GNU (glibc 2.36+) packages, with architecture detected by the installer
 - Panel fields a protocol doesn't use are logged and skipped; only real problems (a missing password, a bad cipher) block startup
 
 ## Protocols
@@ -39,7 +40,7 @@ RsNode is a Linux node agent for Xboard and PxBoard. Nodes, users, listen ports,
 | VLESS | ✓ | ✓ | TLS, REALITY, Vision |
 | VMess | ✓ | ✓ | AEAD |
 
-Wire-level limits are documented in the [Aerion docs](https://github.com/MoeclubM/Aerion).
+Wire-level limits are documented in the [Aerion docs](https://github.com/emmaforge/Rust-Aerion).
 
 SS-2022 AES-128 and AES-256 support multiple users over TCP, UDP, and UoT, with per-user traffic accounting, rate limits, and device limits. User keys come from the panel's Base64 `password`, or from the first 16/32 bytes of the UUID encoded as Base64, matching Xboard. AES clients always use `server_key:user_key`, regardless of user count. ChaCha20 supports a single user only; use AES for Xboard multi-user nodes, matching the official node's support.
 
@@ -97,10 +98,10 @@ The full command list and selector syntax live in the [management CLI docs](docs
 
 ## Related Projects
 
-- [Aerion](https://github.com/MoeclubM/Aerion) — protocol and TUN core
-- [XBClient](https://github.com/MoeclubM/XBClient) — Xboard client (Android / Windows / Linux)
+- [Aerion](https://github.com/emmaforge/Rust-Aerion) — protocol core
+- [Upstream client XBClient](https://github.com/MoeclubM/XBClient) — Xboard client (upstream project, Android / Windows / Linux)
 - [Xboard](https://github.com/cedar2025/Xboard) — the panel
 
 ## License
 
-RsNode is a fork of [MoeclubM/NodeRS](https://github.com/MoeclubM/NodeRS); both the upstream project and this repository are MIT-licensed. See [LICENSE](LICENSE).
+RsNode is a fork of [MoeclubM/NodeRS](https://github.com/MoeclubM/NodeRS), now independently maintained by emmaforge; both the upstream project and this repository are MIT-licensed. See [LICENSE](LICENSE).

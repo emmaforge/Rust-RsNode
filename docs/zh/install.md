@@ -199,4 +199,4 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 
 PxBoard 使用统一的 `POST /rpc/v1/nodes/server.*` 接口与 `Authorization: Bearer pxm_<machineId>.<key>` 认证，完整约定见 [PxBoard 接入](pxboard.md)。
 
-协议由 Aerion 提供：AnyTLS、Flux、Hysteria2、Mieru、Naive、Shadowsocks、Sudoku、Trojan、TUIC、VLESS、VMess。协议在线上的限制见 [Aerion 文档](https://github.com/MoeclubM/Aerion/blob/main/docs/limitations.md)。
+协议由 Aerion 提供：AnyTLS、Flux、Hysteria2、Mieru、Naive、Shadowsocks、Sudoku、Trojan、TUIC、VLESS、VMess。协议在线上的限制见 [Aerion 文档](https://github.com/emmaforge/Rust-Aerion/blob/main/docs/limitations.md)。

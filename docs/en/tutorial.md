@@ -67,7 +67,7 @@ rsnode log -f
 
 You should see the node config being fetched and each protocol starting to listen on its port. Back in the panel's node list, the nodes should show as online.
 
-Then test with a real client: [XBClient](https://github.com/MoeclubM/XBClient) (Android / Windows / Linux) or any client supporting the protocols above — import your subscription and connect.
+Then test with a real client: [Upstream client XBClient](https://github.com/MoeclubM/XBClient) (Android / Windows / Linux) or any client supporting the protocols above — import your subscription and connect.
 
 Not listening, or the panel still shows offline? Head to the [FAQ](faq.md).
 

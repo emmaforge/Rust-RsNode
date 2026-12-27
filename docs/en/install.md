@@ -199,4 +199,4 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 
 PxBoard uses unified `POST /rpc/v1/nodes/server.*` procedures with `Authorization: Bearer pxm_<machineId>.<key>` authentication. See [PxBoard integration](pxboard.md) for the full contract.
 
-Protocols are served by Aerion: AnyTLS, Flux, Hysteria2, Mieru, Naive, Shadowsocks, Sudoku, Trojan, TUIC, VLESS, VMess. Wire-level limits are documented in the [Aerion docs](https://github.com/MoeclubM/Aerion/blob/main/docs/limitations.md).
+Protocols are served by Aerion: AnyTLS, Flux, Hysteria2, Mieru, Naive, Shadowsocks, Sudoku, Trojan, TUIC, VLESS, VMess. Wire-level limits are documented in the [Aerion docs](https://github.com/emmaforge/Rust-Aerion/blob/main/docs/limitations.md).

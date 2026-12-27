@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 简体中文
 
-RsNode 是跑在 Linux 上的 Xboard / PxBoard 节点端。在服务器上执行一条命令接入面板，之后节点、用户、监听端口、证书全部由面板下发，本机只保留对接类型、API 地址、机器密钥和 `machine_id`。协议由 [Aerion](https://github.com/MoeclubM/Aerion) 提供，与 [XBClient](https://github.com/MoeclubM/XBClient) 共用同一套实现。
+RsNode 是跑在 Linux 上的 Xboard / PxBoard 节点端，由 emmaforge 独立维护，协议核心为 [Aerion](https://github.com/emmaforge/Rust-Aerion)。在服务器上执行一条命令接入面板，之后节点、用户、监听端口、证书全部由面板下发，本机只保留对接类型、API 地址、机器密钥和 `machine_id`。单进程管理整机节点，空闲内存低、建连快，计费与设备数限制精确生效，alive 强制周期上报，在线数不漂移。
 
 [![Release](https://img.shields.io/github/v/release/emmaforge/Rust-RsNode?style=flat-square)](https://github.com/emmaforge/Rust-RsNode/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/emmaforge/Rust-RsNode/ci.yml?style=flat-square&label=CI)](https://github.com/emmaforge/Rust-RsNode/actions/workflows/ci.yml)
@@ -18,7 +18,8 @@ RsNode 是跑在 Linux 上的 Xboard / PxBoard 节点端。在服务器上执行
 - 本地只配置面板连接信息，节点运行与证书签发由面板管理
 - 证书由面板 `cert_config` 决定：文件路径、内联 PEM、Let's Encrypt HTTP-01 / DNS-01（Cloudflare、AliDNS）、本机自签
 - 多用户、设备数限制和 `speed_limit` 在协议运行时生效
-- Release 自带 amd64 / arm64 的 GNU（glibc 2.36+）与 musl 包，脚本自动识别架构和 libc
+- 空闲内存与建连延迟实测领先主流核心，协议层无界缓冲、重放、跨用户注入已系统封堵
+- Release 自带 amd64 / arm64 的 GNU（glibc 2.36+）包，脚本自动识别架构
 - 面板里协议用不到的字段打告警后忽略，缺密码、cipher 错误这类真问题才会挡启动
 
 ## 协议
@@ -36,7 +37,7 @@ RsNode 是跑在 Linux 上的 Xboard / PxBoard 节点端。在服务器上执行
 | VLESS | ✓ | ✓ | TLS、REALITY、Vision |
 | VMess | ✓ | ✓ | AEAD |
 
-协议能力边界见 [Aerion 文档](https://github.com/MoeclubM/Aerion)。
+协议能力边界见 [Aerion 文档](https://github.com/emmaforge/Rust-Aerion)。
 
 SS-2022 的 AES-128、AES-256 支持 TCP、UDP 和 UoT 多用户，按用户统计流量并执行限速、设备数限制。用户密钥优先使用面板下发的 Base64 `password`；只下发 UUID 时，按 Xboard 规则取 UUID 前 16/32 字节后进行 Base64 编码。AES 节点始终使用 `server_key:用户密钥` 连接，用户数量变化不会改变密钥格式。ChaCha20 仅支持单用户，Xboard 多用户节点请使用 AES，与官方节点的支持范围一致。
 
@@ -57,7 +58,7 @@ Alpine 等没有 systemd 的系统用 [install-openrc.sh](scripts/install-openrc
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
-  --version v0.1.49 --panel-type pxboard \
+  --panel-type pxboard \
   --api https://panel.example.com --key 机器密钥 --machine-id 1
 ```
 
@@ -96,10 +97,10 @@ rsnode uninstall --all      # 卸载
 
 ## 相关项目
 
-- [Aerion](https://github.com/MoeclubM/Aerion) — 协议与 TUN 核心
-- [XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端（Android / Windows / Linux）
+- [Aerion](https://github.com/emmaforge/Rust-Aerion) — 协议核心
+- [上游客户端 XBClient](https://github.com/MoeclubM/XBClient) — Xboard 用户端（上游项目，Android / Windows / Linux）
 - [Xboard](https://github.com/cedar2025/Xboard) — 面板
 
 ## 许可
 
-RsNode 是 [MoeclubM/NodeRS](https://github.com/MoeclubM/NodeRS) 的 fork，上游项目与本仓库均以 MIT 许可发布。详见 [LICENSE](LICENSE)。
+RsNode 是 [MoeclubM/NodeRS](https://github.com/MoeclubM/NodeRS) 的 fork，现由 emmaforge 独立维护；上游项目与本仓库均以 MIT 许可发布。详见 [LICENSE](LICENSE)。
