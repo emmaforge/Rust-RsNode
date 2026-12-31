@@ -30,12 +30,17 @@ from pathlib import Path
 from simulated_panel import SS_CIPHER, SS_CLIENT_PASSWORD
 
 ROOT = Path(os.environ.get("GITHUB_WORKSPACE", Path(__file__).resolve().parent.parent))
-AERION_DIR = Path(os.environ.get("AERION_DIR", ROOT.parent / "Aerion"))
+# audit22 L12: default sibling checkout may be named Aerion or
+# Rust-Aerion (the Cargo.toml git repo name); env overrides.
+_aerion_default = ROOT.parent / "Aerion"
+if not _aerion_default.exists() and (ROOT.parent / "Rust-Aerion").exists():
+    _aerion_default = ROOT.parent / "Rust-Aerion"
+AERION_DIR = Path(os.environ.get("AERION_DIR", _aerion_default))
 BIN_SUFFIX = ".exe" if sys.platform == "win32" else ""
 MACHINE_ID = 1
 NODE_ID = 42
-PANEL_PORT_BASE = 18080
-PORT_BASE = 22000
+# audit20 L11: node port allocated per run via free_port()
+# (fixed 22000 collided with parallel runs / local services).
 PANEL_TOKEN = "test-token-rsnode-e2e"
 
 PROTOCOLS = [
@@ -51,29 +56,173 @@ NATIVE_UDP_PROTOCOLS = {
     "anytls", "sudoku",
 }
 
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def free_port(exclude=()):
+    # Best-effort ephemeral port (inherent TOCTOU: the socket is
+    # closed before the child binds). `exclude` prevents two
+    # roles in the same test from being handed the same port.
+    for _ in range(100):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port in exclude:
+            continue
+        # audit21 L11: UDP protocols bind the same port number;
+        # a TCP-free port may still be UDP-taken (echo servers).
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                u.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        return port
+    raise RuntimeError("could not allocate a distinct free port")
+
+
+def recv_exact(sock, count):
+    # A single recv() is not guaranteed to return `count` bytes;
+    # loop until the greeting/reply is complete or the peer closes.
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise ConnectionError(
+                f"peer closed after {len(data)}/{count} bytes: {data.hex()}")
+        data += chunk
+    return data
 
 def kill_process(proc, name="process"):
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
+    # audit23 L12: even if the leader already exited,
+    # surviving group members still get signalled (the group
+    # id is the leader pid for new-session children). Windows
+    # has no SIGKILL/process groups here: terminate/kill only.
+    if sys.platform == "win32":
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        return
+    pgid = None
+    pgid_verified_live = False
     try:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+        candidate = os.getpgid(proc.pid)
+        if candidate == proc.pid:
+            pgid = candidate
+            pgid_verified_live = proc.poll() is None
+    except OSError:
+        # audit24 L09: leader already exited -- the old pgid
+        # may have been reused by an unrelated group. Only
+        # signal it if a /proc member still belongs to the
+        # leader's session (session id == leader pid) and
+        # started no earlier than the leader.
+        if proc.poll() is not None:
+            leader_start = getattr(proc, "_rsnode_start_ticks", None)
+            try:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        with open(f"/proc/{entry}/stat", "rb") as fh:
+                            fields = fh.read().rsplit(b")", 1)[1].split()
+                        # fields[0]=state, [2]=pgrp, [3]=session,
+                        # [19]=starttime (stat fields 3,5,6,22)
+                        if int(fields[2]) == proc.pid and int(fields[3]) == proc.pid:
+                            if leader_start is None or int(fields[19]) >= leader_start:
+                                pgid = proc.pid
+                                break
+                    except (OSError, ValueError, IndexError):
+                        continue
+            except OSError:
+                # audit27: no /proc (macOS/BSD) and leader
+                # exited: the pgid stored at spawn (session
+                # leader => pgid == pid) is still the best
+                # identity we have; group members must not
+                # leak forever. Reuse risk in a test harness
+                # is accepted and bounded by the short window.
+                pgid = getattr(proc, "_rsnode_pgid", None)
+    def _signal(sig):
+        if pgid is not None:
+            try:
+                os.killpg(pgid, sig)
+                return True
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.send_signal(sig)
+                return True
+            except Exception:
+                pass
+        return False
+    if proc.poll() is not None and pgid is None:
+        return
+    _signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=3)
     except Exception:
         pass
+    if pgid is not None:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        # audit25 L11: re-verify group identity right before
+        # SIGKILL (leader may have exited and pgid been reused
+        # during the TERM grace).
+        leader_start = getattr(proc, "_rsnode_start_ticks", None)
+        member_ok = proc.poll() is None
+        if not member_ok:
+            try:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        with open(f"/proc/{entry}/stat", "rb") as fh:
+                            fields = fh.read().rsplit(b")", 1)[1].split()
+                        if int(fields[2]) == pgid and int(fields[3]) == proc.pid \
+                                and (leader_start is None or int(fields[19]) >= leader_start):
+                            member_ok = True
+                            break
+                    except (OSError, ValueError, IndexError):
+                        continue
+            except OSError:
+                # audit26 L06: no /proc (macOS/BSD): a pgid
+                # verified while the leader was alive is still
+                # ours; without that, do not guess.
+                member_ok = pgid_verified_live or getattr(
+                    proc, "_rsnode_pgid", None) == pgid
+        if not member_ok:
+            return
+        _signal(signal.SIGKILL)
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
 
 def run_in_background(args, **kwargs):
     kwargs.setdefault("encoding", "utf-8")
     kwargs.setdefault("errors", "replace")
-    return subprocess.Popen(
+    kwargs.setdefault("start_new_session", sys.platform != "win32")
+    proc = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    # audit24 L09: remember leader start ticks so a later
+    # group kill can tell our group from a reused pgid.
+    try:
+        with open(f"/proc/{proc.pid}/stat", "rb") as fh:
+            proc._rsnode_start_ticks = int(
+                fh.read().rsplit(b")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        proc._rsnode_start_ticks = None
+    # audit27: start_new_session makes the leader a session/
+    # group leader, so pgid == pid even after it exits.
+    proc._rsnode_pgid = proc.pid if kwargs.get("start_new_session") else None
+    return proc
 
 def wait_for_server(host, port, timeout=15):
     deadline = time.time() + timeout
@@ -104,14 +253,15 @@ def wait_for_log(proc, marker, timeout=30):
         def reader(s):
             nonlocal buf
             try:
-                while proc.poll() is None and not found_event.is_set():
+                while True:
                     data = s.read(4096)
                     if data:
                         with buf_lock:
                             buf += data
-                        if marker_lower in data.lower():
+                            if len(buf) > 1_000_000:
+                                buf = buf[-(500_000 + len(marker_lower)):]
+                        if marker_lower in buf.lower():
                             found_event.set()
-                            break
                     else:
                         break
             except Exception:
@@ -120,26 +270,19 @@ def wait_for_log(proc, marker, timeout=30):
         threads = [threading.Thread(target=reader, args=(s,), daemon=True) for s in streams]
         for t in threads:
             t.start()
+        # audit24 L09: readers own the streams for the proc's
+        # lifetime; drain reads this buffer, never the stream.
+        proc._win_reader_state = (threads, buf_lock, lambda: buf)
 
         while time.time() < deadline and proc.poll() is None and not found_event.is_set():
             time.sleep(0.1)
 
-        # Drain remaining if process exited
-        if proc.poll() is not None:
-            for t in threads:
-                t.join(timeout=1)
-            for s in streams:
-                if not s.closed:
-                    try:
-                        while True:
-                            data = s.read(4096)
-                            if not data:
-                                break
-                            buf += data
-                    except Exception:
-                        pass
-
-        return marker_lower in buf.lower(), buf
+        # audit23 L12: reader threads own the streams until
+        # EOF; the main thread never reads concurrently.
+        for t in threads:
+            t.join(timeout=2)
+        with buf_lock:
+            return marker_lower in buf.lower(), buf
 
     # Linux: use fcntl + select for non-blocking reads
     import select
@@ -164,19 +307,32 @@ def wait_for_log(proc, marker, timeout=30):
                 data = s.read(4096)
                 if data:
                     buf += data
-                    if marker_lower in data.lower():
+                    if marker_lower in buf.lower():
                         return True, buf
+                    # audit21 L11: cap retained log (keep tail;
+                    # marker search above already covered it).
+                    if len(buf) > 1_000_000:
+                        buf = buf[-(500_000 + len(marker_lower)):]
             except Exception:
                 pass
         if proc.poll() is not None:
+            # audit22 L12: drain until empty (bounded), marker may
+            # sit past the first 4096 buffered bytes.
+            drain_deadline = time.time() + 5
             for s in streams:
                 if not s.closed:
-                    try:
-                        data = s.read(4096)
-                        if data:
-                            buf += data
-                    except Exception:
-                        pass
+                    while time.time() < drain_deadline:
+                        try:
+                            data = s.read(65536)
+                        except Exception:
+                            break
+                        if not data:
+                            break
+                        buf += data
+                        if marker_lower in buf.lower():
+                            return True, buf
+                        if len(buf) > 1_000_000:
+                            buf = buf[-(500_000 + len(marker_lower)):]
             break
 
     return marker_lower in buf.lower(), buf
@@ -185,19 +341,35 @@ def wait_for_log(proc, marker, timeout=30):
 def drain_proc_output(proc, timeout=2.0):
     """Non-blocking drain of proc stdout/stderr for debugging."""
     if sys.platform == "win32":
-        result = ""
-        for s in [proc.stdout, proc.stderr]:
-            if s is None or s.closed:
-                continue
+        # audit24 L09: bounded, and never a second concurrent
+        # reader on a stream wait_for_log's threads own.
+        state = getattr(proc, "_win_reader_state", None)
+        if state is not None:
+            threads, buf_lock, get_buf = state
+            deadline = time.time() + timeout
+            for t in threads:
+                t.join(timeout=max(0, deadline - time.time()))
+            with buf_lock:
+                return get_buf()
+        result = []
+        def _drain(s):
             try:
                 while True:
                     data = s.read(4096)
                     if not data:
                         break
-                    result += data
+                    result.append(data)
             except Exception:
                 pass
-        return result
+        threads = [threading.Thread(target=_drain, args=(s,), daemon=True)
+                   for s in [proc.stdout, proc.stderr]
+                   if s is not None and not s.closed]
+        for t in threads:
+            t.start()
+        deadline = time.time() + timeout
+        for t in threads:
+            t.join(timeout=max(0, deadline - time.time()))
+        return "".join(result)
     import select
     import fcntl
     streams = [s for s in [proc.stdout, proc.stderr] if s is not None and not s.closed]
@@ -222,6 +394,8 @@ def drain_proc_output(proc, timeout=2.0):
                 data = s.read(4096)
                 if data:
                     result += data
+                    if len(result) > 1_000_000:
+                        result = result[-500_000:]
                 else:
                     streams.remove(s)
             except Exception:
@@ -270,6 +444,11 @@ class TcpEchoServer:
     def stop(self):
         self.running = False
         if self.socket:
+            # Wake accept() so the thread exits promptly.
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+            except OSError:
+                pass
             self.socket.close()
         if self.thread:
             self.thread.join(timeout=2)
@@ -404,7 +583,11 @@ class MihomoProtocolTester:
         self.socks_port = 0
 
     def log(self, msg):
-        print(f"  [{self.protocol}] {msg}")
+        # audit21 L11: --verbose actually changes output.
+        prefix = f"  [{self.protocol}] "
+        if self.verbose:
+            prefix += f"({time.strftime('%H:%M:%S')}) "
+        print(prefix + msg, flush=True)
 
     def run(self):
         self.log("starting with mihomo...")
@@ -414,7 +597,8 @@ class MihomoProtocolTester:
             self.log(f"echo TCP:{tcp_echo_port} UDP:{udp_echo_port}")
 
             # 1. Start simulated panel
-            panel_port = free_port()
+            panel_port = free_port(exclude={tcp_echo_port, udp_echo_port})
+            node_port = free_port(exclude={panel_port, tcp_echo_port, udp_echo_port})
             self.panel_proc = run_in_background([
                 sys.executable,
                 str(ROOT / "workflows" / "simulated_panel.py"),
@@ -422,7 +606,7 @@ class MihomoProtocolTester:
                 "--node-id", str(NODE_ID),
                 "--cipher", "",  # shadowsocks uses SS2022 default
                 "--port", str(panel_port),
-                "--port-base", str(PORT_BASE),
+                "--port-base", str(node_port),
             ], env={**os.environ, "PYTHONUNBUFFERED": "1"})
             time.sleep(0.5)
             if self.panel_proc.poll() is not None:
@@ -464,8 +648,11 @@ class MihomoProtocolTester:
             self.log(f"server :{server_port}")
 
             # 6. Mihomo config
-            self.mixed_port = free_port()
-            self.socks_port = free_port()
+            self.mixed_port = free_port(
+                exclude={panel_port, server_port, tcp_echo_port, udp_echo_port})
+            self.socks_port = free_port(
+                exclude={panel_port, server_port, self.mixed_port,
+                         tcp_echo_port, udp_echo_port})
             pw = SS_CLIENT_PASSWORD if self.protocol == "shadowsocks" else DEFAULT_PASSWORD
             uuid_val = DEFAULT_UUID
 
@@ -585,10 +772,9 @@ class MihomoProtocolTester:
         # Use a fresh mihomo process and an isolated config directory so no
         # authenticated QUIC connection or cached config is reused.
         with tempfile.TemporaryDirectory(prefix="hy2-wrong-", dir=self.workdir) as workdir:
-            port = free_port()
-            socks_port = free_port()
-            while socks_port == port:
-                socks_port = free_port()
+            # audit22 L12: exclude server/echo ports already bound.
+            port = free_port(exclude={server_port, echo_port})
+            socks_port = free_port(exclude={server_port, echo_port, port})
             config = generate_mihomo_config(
                 "hysteria2", server_port, password + "-wrong", uuid_val,
                 port, socks_port)
@@ -599,7 +785,8 @@ class MihomoProtocolTester:
             with log_path.open("w", encoding="utf-8") as log:
                 proc = subprocess.Popen(
                     [str(self.mihomo_bin), "-f", str(config_path), "-d", workdir],
-                    cwd=workdir, stdout=log, stderr=subprocess.STDOUT)
+                    cwd=workdir, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=sys.platform != "win32")
                 try:
                     if not wait_for_server("127.0.0.1", port, timeout=15):
                         return False, "wrong-password mihomo did not start"
@@ -622,23 +809,44 @@ class MihomoProtocolTester:
     def _extract_server_port(self, log_out):
         import re
         for line in log_out.split("\n"):
-            m = re.search(r"listening on.*:(\d+)", line, re.IGNORECASE)
-            if m:
+            # audit21/23 L11/L12: only an explicit protocol
+            # server listener line counts; health/panel words
+            # elsewhere on that line do not disqualify it.
+            if "server listening on" not in line.lower():
+                continue
+            # Bracket IPv6 first: [::1]:8080 (the naive regex
+            # captured the 1 inside the address).
+            m = re.search(r"server listening on\s+\[[^\]]+\]:(\d{1,5})\b",
+                          line, re.IGNORECASE)
+            if not m:
+                m = re.search(r"server listening on\s+\S+:(\d{1,5})\b",
+                              line, re.IGNORECASE)
+            if m and 1 <= int(m.group(1)) <= 65535:
                 return int(m.group(1))
-        return PORT_BASE
+        return None  # audit16 L24: never guess a port
 
     def _socks_echo_test(self, proxy_port, echo_port, label):
         try:
             sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
             sock.sendall(b"\x05\x01\x00")
-            resp = sock.recv(2)
+            resp = recv_exact(sock, 2)
             if resp != b"\x05\x00":
                 return False, f"bad greeting {resp.hex()}"
             req = b"\x05\x01\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", echo_port)
             sock.sendall(req)
-            resp = sock.recv(10)
-            if resp[1] != 0:
-                return False, f"connect rejected ({resp[1]})"
+            # audit22 L12: reply bound-addr length depends on atyp
+            # (IPv4/domain/IPv6), not always 10 bytes.
+            head = recv_exact(sock, 4)
+            if head[0] != 5 or head[1] != 0:
+                return False, f"connect rejected ({head[1]})"
+            if head[3] == 1:
+                recv_exact(sock, 6)
+            elif head[3] == 4:
+                recv_exact(sock, 18)
+            elif head[3] == 3:
+                recv_exact(sock, recv_exact(sock, 1)[0] + 2)
+            else:
+                return False, f"bad atyp {head[3]}"
             # Small delay to let the proxy relay fully establish
             sock.settimeout(15)
             time.sleep(0.3)
@@ -661,26 +869,35 @@ class MihomoProtocolTester:
         try:
             control = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
             control.sendall(b"\x05\x01\x00")
-            resp = control.recv(2)
+            resp = recv_exact(control, 2)
             if resp != b"\x05\x00":
                 control.close()
                 return False, f"bad greeting {resp.hex()}"
             control.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
-            resp = control.recv(10)
-            if resp[1] != 0:
+            # Reply length depends on atyp; read the fixed head
+            # first, then the address tail, never index blind.
+            head = recv_exact(control, 4)
+            if head[0] != 5 or head[1] != 0:
                 control.close()
-                return False, f"UDP assoc rejected ({resp[1]})"
-            atyp = resp[3]
+                return False, f"UDP assoc rejected ({head[1]})"
+            atyp = head[3]
             if atyp == 1:
-                relay_ip = socket.inet_ntoa(resp[4:8])
-                relay_port = struct.unpack("!H", resp[8:10])[0]
+                resp = recv_exact(control, 6)
+                relay_ip = socket.inet_ntoa(resp[0:4])
+                relay_port = struct.unpack("!H", resp[4:6])[0]
             elif atyp == 4:
-                relay_ip = socket.inet_ntop(socket.AF_INET6, resp[4:20])
-                relay_port = struct.unpack("!H", resp[20:22])[0]
+                resp = recv_exact(control, 18)
+                relay_ip = socket.inet_ntop(socket.AF_INET6, resp[0:16])
+                relay_port = struct.unpack("!H", resp[16:18])[0]
+            elif atyp == 3:
+                resp = recv_exact(control, recv_exact(control, 1)[0] + 2)
+                relay_ip = resp[:-2].decode()
+                relay_port = struct.unpack("!H", resp[-2:])[0]
             else:
                 control.close()
                 return False, f"bad atyp {atyp}"
-            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            family = socket.AF_INET6 if ":" in relay_ip else socket.AF_INET
+            udp_sock = socket.socket(family, socket.SOCK_DGRAM)
             udp_sock.settimeout(5)
             target_ip = socket.inet_aton("127.0.0.1")
             payload = b"hello-udp-" + self.protocol.encode()[:12]
@@ -688,7 +905,19 @@ class MihomoProtocolTester:
             udp_sock.sendto(packet, (relay_ip, relay_port))
             try:
                 response, _ = udp_sock.recvfrom(4096)
-                echoed = response[10:]
+                # Relay header addr length depends on atyp.
+                if len(response) < 4 or response[:3] != b"\x00\x00\x00":
+                    udp_sock.close()
+                    control.close()
+                    return False, f"bad UDP relay header: {response[:10].hex()}"
+                hdr = {1: 10, 4: 22}.get(response[3])
+                if response[3] == 3 and len(response) > 4:
+                    hdr = 4 + 1 + response[4] + 2
+                if hdr is None or len(response) < hdr:
+                    udp_sock.close()
+                    control.close()
+                    return False, f"bad UDP relay header: {response[:10].hex()}"
+                echoed = response[hdr:]
                 udp_sock.close()
                 control.close()
                 if echoed == payload:
@@ -724,13 +953,34 @@ class MihomoProtocolTester:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="RsNode + Aerion -> mihomo E2E protocol test")
+        description="RsNode + Aerion -> mihomo E2E protocol test",
+        allow_abbrev=False)
     parser.add_argument("--protocol", help="Test a single protocol")
     parser.add_argument("--only-protocols", help="Comma-separated protocols")
     parser.add_argument("--aerion-bin", help="Path to aerion binary")
-    parser.add_argument("--rsnode-bin", "--rsnode-bin", dest="rsnode_bin", help="Path to rsnode binary")
+    parser.add_argument("--rsnode-bin", dest="rsnode_bin", help="Path to rsnode binary")
     parser.add_argument("--mihomo-bin", help="Path to mihomo binary")
     parser.add_argument("--verbose", "-v", action="store_true")
+    # audit22 L12: repeated single-value flags must not last-win.
+    seen_flags = set()
+    value_flags = {"--protocol", "--only-protocols", "--aerion-bin",
+                   "--rsnode-bin", "--mihomo-bin"}
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        i += 1
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            flag = tok.split("=", 1)[0]
+            if flag in seen_flags and flag != "--verbose":
+                parser.error(f"duplicate flag: {flag}")
+            seen_flags.add(flag)
+            # audit24 L23: a value shaped like --protocol is
+            # the previous flag's value, not a flag.
+            if flag in value_flags and "=" not in tok:
+                i += 1
     args = parser.parse_args()
 
     aerion_bin = args.aerion_bin or str(AERION_DIR / "target" / "debug" / f"aerion{BIN_SUFFIX}")
@@ -738,16 +988,29 @@ def main():
     mihomo_bin = args.mihomo_bin or os.path.join(os.environ.get("TEMP", "/tmp"), f"mihomo{BIN_SUFFIX}")
 
     for name, path in [("aerion", aerion_bin), ("rsnode", rsnode_bin), ("mihomo", mihomo_bin)]:
-        if not os.path.exists(path):
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             print(f"ERROR: {name} binary not found: {path}")
             return 1
 
+    if args.only_protocols and args.protocol:
+        print("ERROR: --protocol and --only-protocols are mutually exclusive")
+        return 2
     if args.only_protocols:
-        protocols = [p.strip() for p in args.only_protocols.split(",")]
+        protocols = [p.strip().lower() for p in
+                     args.only_protocols.replace(" ", ",").split(",") if p.strip()]
+        if len(set(protocols)) != len(protocols):
+            print(f"ERROR: duplicate protocol(s) in --only-protocols: {protocols}")
+            return 2
     elif args.protocol:
-        protocols = [args.protocol]
+        protocols = [args.protocol.strip().lower()]
     else:
         protocols = PROTOCOLS
+    # audit16 L24: typo'd protocol must fail before any panel
+    # starts, not silently test nothing / pass.
+    unknown = [p for p in protocols if p not in PROTOCOLS]
+    if unknown or not protocols:
+        print(f"ERROR: unknown protocol(s): {unknown or protocols}; known: {PROTOCOLS}")
+        return 2
 
     print("=" * 70)
     print("RsNode + Aerion -> mihomo Protocol Integration Test")

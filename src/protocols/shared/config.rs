@@ -6,7 +6,7 @@ use super::tls;
 use crate::acme;
 use crate::panel::{CertConfig, NodeConfigResponse};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct EffectiveTlsConfig {
     pub source: tls::TlsMaterialSource,
     pub ech: Option<tls::EchConfigSource>,
@@ -14,7 +14,7 @@ pub(crate) struct EffectiveTlsConfig {
     pub alpn: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RealityConfig {
     /// REALITY dest host (unauthenticated fallback target). This is
     /// `reality_settings.dest`'s host when set, else the first SNI
@@ -31,6 +31,29 @@ pub(crate) struct RealityConfig {
     pub max_time_diff_secs: u64,
     pub min_client_version: Option<[u8; 4]>,
     pub max_client_version: Option<[u8; 4]>,
+}
+
+impl std::fmt::Debug for EffectiveTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectiveTlsConfig")
+            .field("source", &self.source)
+            .field("ech", &self.ech)
+            .field("reality", &self.reality)
+            .field("alpn", &self.alpn)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RealityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // private_key must never reach logs via {:?}.
+        f.debug_struct("RealityConfig")
+            .field("server_name", &self.server_name)
+            .field("server_names", &self.server_names)
+            .field("server_port", &self.server_port)
+            .field("private_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl EffectiveTlsConfig {
@@ -55,6 +78,10 @@ impl EffectiveTlsConfig {
                 let key_path = cert_config
                     .resolved_key_path()
                     .context("Xboard cert_config must include cert_path and key_path")?;
+                ensure!(
+                    cert_path != key_path,
+                    "Xboard cert_config cert_path and key_path must differ"
+                );
                 Ok(Self {
                     source: tls::TlsMaterialSource::Files {
                         cert_path: cert_path.into(),
@@ -126,6 +153,14 @@ impl EffectiveTlsConfig {
                     cert_dir,
                     "key_path",
                 )?;
+                ensure!(
+                    cert_path != key_path,
+                    "Xboard cert_config cert_path and key_path must differ"
+                );
+                ensure!(
+                    domains.len() <= 100 && domains.iter().all(|d| !d.is_empty() && d.len() <= 253),
+                    "Xboard cert_config ACME domains are invalid or too many"
+                );
                 let account_key_path = if cert_config.account_key_path().is_empty() {
                     cert_path.with_extension("account.pem")
                 } else {
@@ -196,7 +231,7 @@ impl EffectiveTlsConfig {
                 })
             }
             other => anyhow::bail!(
-                "unsupported Xboard cert_config.cert_mode {other}                  (supported: http, dns, self, file, content, none)"
+                "unsupported Xboard cert_config.cert_mode {other} (supported: http, dns, self, file, content, none)"
             ),
         }
     }
@@ -276,10 +311,27 @@ fn confine_acme_path(
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
     let mut current = Some(path);
     while let Some(candidate) = current {
-        if candidate.symlink_metadata().is_ok() {
+        if let Ok(metadata) = candidate.symlink_metadata() {
             if let Ok(canonical) = candidate.canonicalize() {
                 let remainder = path.strip_prefix(candidate).unwrap_or(Path::new(""));
                 return canonical.join(remainder);
+            }
+            // Dangling symlink: canonicalize fails, but writes
+            // would still follow the link. Resolve the target
+            // manually so confinement sees where bytes land.
+            if metadata.file_type().is_symlink()
+                && let Ok(target) = std::fs::read_link(candidate)
+            {
+                let resolved_target = if target.is_absolute() {
+                    target
+                } else {
+                    candidate
+                        .parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+                let remainder = path.strip_prefix(candidate).unwrap_or(Path::new(""));
+                return resolve_existing_prefix(&normalize_path(&resolved_target.join(remainder)));
             }
             return path.to_path_buf();
         }
@@ -327,11 +379,34 @@ fn effective_alpn(remote: &NodeConfigResponse) -> Vec<String> {
     // Merge both so QUIC inbounds accept what subscriptions tell
     // clients to offer.
     let mut alpn: Vec<String> = Vec::new();
+    let mut dropped = 0usize;
     for value in remote.alpn.iter().chain(remote.tls_settings.alpn.iter()) {
-        let value = value.trim();
-        if !value.is_empty() && !alpn.iter().any(|v| v == value) {
-            alpn.push(value.to_string());
+        // audit28 L17: panel may join ids with commas; split
+        // and rescue. ALPN ids are case-sensitive: dedup exact.
+        for value in value.split(',') {
+            let value = value.trim();
+            let invalid =
+                value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control());
+            if !invalid && value.len() <= 64 && alpn.len() < 32 && !alpn.iter().any(|v| v == value)
+            {
+                alpn.push(value.to_string());
+            } else if invalid || !alpn.iter().any(|v| v == value) {
+                dropped += 1;
+            }
         }
+    }
+    // audit25 L16: union/truncation/filtering is not silent.
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "panel alpn entries dropped or case-duplicated (empty/invalid/overlong/over 32)"
+        );
+    }
+    if !remote.alpn.is_empty()
+        && !remote.tls_settings.alpn.is_empty()
+        && remote.alpn != remote.tls_settings.alpn
+    {
+        tracing::warn!("panel alpn and tls_settings.alpn differ; using their union");
     }
     alpn
 }
@@ -382,6 +457,13 @@ fn acme_storage_name(domains: &[String]) -> String {
     let storage_name = storage_name.trim_matches('.');
     if storage_name.is_empty() {
         "default".to_string()
+    } else if storage_name != candidate.trim_matches('.') {
+        // Sanitization collapsed distinct domains (a/b.com vs
+        // a_b.com) onto one directory; disambiguate with a hash.
+        format!(
+            "{storage_name}-{}",
+            short_name_hash(&[candidate.to_string()])
+        )
     } else {
         storage_name.to_string()
     }
@@ -394,18 +476,23 @@ fn effective_acme_challenge(
     let challenge_name = match cert_mode {
         "dns" => "dns",
         "http" => "http",
-        _ => match cert_config
-            .acme_challenge()
-            .as_deref()
-            .and_then(normalize_acme_challenge_name)
-        {
-            Some(challenge) => challenge,
-            None if cert_config.dns_provider().is_some()
-                || infer_dns_provider(cert_config).is_some() =>
-            {
-                "dns"
+        _ => match cert_config.acme_challenge().as_deref() {
+            Some(name) if normalize_acme_challenge_name(name).is_none() => {
+                anyhow::bail!("unsupported Xboard cert_config ACME challenge {name:?}")
             }
-            None => "http",
+            _ => match cert_config
+                .acme_challenge()
+                .as_deref()
+                .and_then(normalize_acme_challenge_name)
+            {
+                Some(challenge) => challenge,
+                None if cert_config.dns_provider().is_some()
+                    || infer_dns_provider(cert_config).is_some() =>
+                {
+                    "dns"
+                }
+                None => "http",
+            },
         },
     };
 
@@ -549,8 +636,23 @@ fn effective_ech_config(
     remote: &NodeConfigResponse,
 ) -> anyhow::Result<Option<tls::EchConfigSource>> {
     let ech = &remote.tls_settings.ech;
+    // Parsed but not consumed on the server side (client ECH
+    // config / DNS query name / config file): warn by name so
+    // a config_path-only setup is not misread as missing key.
+    for (field, value) in [
+        ("ech.config", &ech.config),
+        ("ech.query_server_name", &ech.query_server_name),
+        ("ech.config_path", &ech.config_path),
+    ] {
+        if !value.trim().is_empty() {
+            tracing::warn!(field, "ignoring unsupported panel ECH field");
+        }
+    }
     if !ech.is_enabled() {
         return Ok(None);
+    }
+    if !ech.key_path.trim().is_empty() && !ech.key.trim().is_empty() {
+        tracing::warn!("panel ECH sets both key_path and key; key_path wins");
     }
     if !ech.key_path.trim().is_empty() {
         return Ok(Some(tls::EchConfigSource::Files {
@@ -642,12 +744,16 @@ pub(crate) fn effective_reality_config(
         // `dest` wins, then `server_port`, then the node port. The
         // panel already resolves a dest port into `server_port`, so
         // the two agree on panel payloads.
-        server_port: dest_port.unwrap_or(if settings.server_port == 0 {
-            remote.server_port
-        } else {
-            settings.server_port
-        }),
-        allow_insecure: settings.allow_insecure,
+        server_port: {
+            let port = dest_port.unwrap_or(if settings.server_port == 0 {
+                remote.server_port
+            } else {
+                settings.server_port
+            });
+            ensure!(port != 0, "REALITY dest/server_port must not be 0");
+            port
+        },
+        allow_insecure: settings.allow_insecure.unwrap_or(false),
         private_key: decode_reality_key(private_key)
             .context("decode Xboard reality_settings.private_key")?,
         short_ids,
@@ -667,18 +773,21 @@ fn effective_reality_server_names(settings: &crate::panel::NodeRealitySettings) 
 }
 
 fn push_reality_server_name(names: &mut Vec<String>, value: &str) {
-    if value.is_empty() {
+    let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    if value.is_empty() || value.len() > 253 || names.len() >= 100 {
         return;
     }
-    if !names.iter().any(|name| name == value) {
-        names.push(value.to_string());
+    if !names.contains(&value) {
+        names.push(value);
     }
 }
 
 fn decode_reality_key(encoded: &str) -> anyhow::Result<[u8; 32]> {
     // Never echo the key material into the error/log.
+    let trimmed = encoded.trim().trim_end_matches('=');
     let decoded = URL_SAFE_NO_PAD
-        .decode(encoded)
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
         .context("invalid base64url REALITY private key")?;
     ensure!(decoded.len() == 32, "REALITY key must decode to 32 bytes");
     let mut key = [0u8; 32];
@@ -733,6 +842,10 @@ fn parse_reality_dest(dest: &str) -> anyhow::Result<(Option<String>, Option<u16>
     if dest.is_empty() {
         return Ok((None, None));
     }
+    ensure!(
+        !dest.contains("://"),
+        "REALITY dest {dest:?} must be host or host:port, not a URL"
+    );
     if let Some(rest) = dest.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
@@ -891,6 +1004,9 @@ fn reality_client_version(
         serde_json::Value::String(text) => text.trim(),
         _ => anyhow::bail!("reality_settings.{field} must be an \"x.y.z\" string"),
     };
+    if text.is_empty() {
+        return Ok(None);
+    }
     ::aerion::parse_reality_client_version(text)
         .with_context(|| format!("reality_settings.{field}"))
 }

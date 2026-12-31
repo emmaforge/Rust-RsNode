@@ -1,11 +1,9 @@
 [package]
 name = "rsnode"
-version = "0.2.17"
+version = "0.2.16"
 edition = "2024"
-description = "Linux node agent for Xboard/PxBoard panels, powered by the Aerion core; independently maintained by emmaforge"
 license = "MIT"
-repository = "https://github.com/emmaforge/Rust-RsNode"
-homepage = "https://github.com/emmaforge/Rust-RsNode"
+rust-version = "1.95"
 
 [[bin]]
 name = "rsnode"
@@ -23,7 +21,7 @@ mimalloc = ["dep:mimalloc"]
 [dependencies]
 anyhow = "1.0.104"
 # Fork: local Aerion with VLESS Encryption (ML-KEM) support.
-aerion = { git = "https://github.com/emmaforge/Rust-Aerion", rev = "072b907f7052e9383802c6f19e62dc7c62cf5b11" }
+aerion = { git = "https://github.com/emmaforge/Rust-Aerion", rev = "7f966d4d041c9dd410e4feac367cce9c25b3d795" }
 base64 = "0.22.1"
 boring = "5.3.0"
 futures-util = "0.3.34"

@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -10,10 +11,10 @@ import sys
 import threading
 import time
 import uuid
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-SS_CIPHER = os.environ.get("SS_CIPHER", "2022-blake3-aes-128-gcm")
+SS_CIPHER = os.environ.get("SS_CIPHER", "2022-blake3-aes-128-gcm").strip()
 
 
 def ss_server_key(cipher):
@@ -25,6 +26,19 @@ def ss_server_key(cipher):
 
 
 SS_SERVER_KEY = ss_server_key(SS_CIPHER)
+# audit21 L11: an unknown SS_CIPHER silently produced an empty
+# server_key and a confusing downstream auth failure.
+# audit22 L12: any unknown cipher (not just 2022-*) fails loud;
+# non-2022 ciphers use the plain password, no server_key needed.
+SS_KNOWN_CIPHERS = {
+    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305", "aes-128-ctr", "aes-256-ctr",
+    "aes-128-cfb", "aes-256-cfb", "chacha20-ietf", "rc4-md5",
+    "none", "plain",
+}
+if SS_CIPHER not in SS_KNOWN_CIPHERS:
+    raise SystemExit(f"unsupported SS_CIPHER for simulated panel: {SS_CIPHER}")
 
 
 def self_signed_cert_config():
@@ -143,7 +157,9 @@ SS_USER_KEYS = {
     user["id"]: base64.b64encode(user["uuid"].encode()[:16 if SS_CIPHER == "2022-blake3-aes-128-gcm" else 32]).decode()
     for user in DEFAULT_USERS
 }
-SS_CLIENT_PASSWORD = f"{SS_SERVER_KEY}:{SS_USER_KEYS[1001]}"
+SS_CLIENT_PASSWORD = (
+    f"{SS_SERVER_KEY}:{SS_USER_KEYS[DEFAULT_USERS[0]['id']]}"
+    if SS_CIPHER.startswith("2022-") else DEFAULT_USERS[0]["password"])
 
 
 class PanelHandler(BaseHTTPRequestHandler):
@@ -152,12 +168,25 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status, data):
         body = json.dumps(data, indent=2).encode("utf-8")
+        # Stable content ETag: identical config polls must look
+        # unchanged (a per-second ETag made every poll a config
+        # change and restarted listeners). Honour If-None-Match.
+        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+        if status == 200 and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", f'" + str(int(time.time())) + "')
+        self.send_header("ETag", etag)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _parse_path(self):
         parsed = urlparse(self.path)
@@ -168,6 +197,14 @@ class PanelHandler(BaseHTTPRequestHandler):
         self._handle()
 
     def do_POST(self):
+        # Drain the request body (bounded) so keep-alive
+        # connections do not parse it as the next request.
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 1_000_000)
+        except ValueError:
+            length = 0
+        if length > 0:
+            self.rfile.read(length)
         self._handle()
 
     def _handle(self):
@@ -196,61 +233,25 @@ class PanelHandler(BaseHTTPRequestHandler):
                     self._send_json(200, {"users": DEFAULT_USERS})
             elif path == "/api/v2/server/report":
                 self._send_json(200, {})
-            elif path == "/rpc/v1/nodes/server.bootstrap":
-                self._send_json(200, {"data": {"apiVersion": "1.0", "rpcVersion": "1.0", "machineId": 1}})
-            elif path == "/rpc/v1/nodes/server.pull":
-                cfg = self._node_config()
-                px_cfg = {
-                    "id": self.server.node_id,
-                    "protocol": self.server.protocol,
-                    "host": "127.0.0.1",
-                    "listen": {"host": cfg.get("listen_ip", "127.0.0.1"), "port": cfg["server_port"]},
-                    "transport": {"type": cfg.get("network", "tcp"), "settings": cfg.get("network_settings")},
-                    "security": {
-                        "mode": "tls" if cfg.get("tls") == 1 else ("reality" if cfg.get("tls") == 2 else "none"),
-                        "serverName": cfg.get("server_name", ""),
-                        "tlsSettings": cfg.get("tls_settings"),
-                        "reality": cfg.get("reality_settings"),
-                        "certificate": cfg.get("cert_config"),
-                    },
-                    "protocolOptions": {k: v for k, v in cfg.items() if k not in {
-                        "protocol", "listen_ip", "server_port", "server_name", "network",
-                        "network_settings", "tls", "tls_settings", "reality_settings", "cert_config", "host"
-                    }},
-                }
-                users = [{
-                    "accountId": u["id"],
-                    "credential": {"uuid": u["uuid"], "password": "" if (self.server.protocol == "shadowsocks" and (self.server.cipher or SS_CIPHER).startswith("2022-")) else u["password"]},
-                    "speedLimitMbps": u.get("speed_limit", 0),
-                    "deviceLimit": u.get("device_limit", 0),
-                } for u in DEFAULT_USERS]
-                self._send_json(200, {"data": {
-                    "revision": "sim-rev-1",
-                    "unchanged": False,
-                    "pullIntervalSeconds": 30,
-                    "pushIntervalSeconds": 30,
-                    "managedConfiguration": None,
-                    "nodes": [{
-                        "id": self.server.node_id,
-                        "protocol": self.server.protocol,
-                        "name": f"test-{self.server.protocol}",
-                        "config": px_cfg,
-                        "users": users,
-                    }],
-                }})
-            elif path in ("/rpc/v1/nodes/server.traffic", "/rpc/v1/nodes/server.telemetry", "/rpc/v1/nodes/server.ackConfig"):
-                self._send_json(200, {"data": True})
             else:
-                self._send_json(404, {"error": f"unknown endpoint: {path}"})
+                # audit24 L23: do not echo the request path.
+                self._send_json(404, {"error": "unknown endpoint"})
         except Exception as exc:
             print(f"[panel] ERROR: {exc}")
-            self._send_json(500, {"error": str(exc)})
+            # audit24 L23: log detail locally, generic body.
+            print(f"[panel] handler error: {exc!r}", file=sys.stderr)
+            try:
+                self._send_json(500, {"error": "internal error"})
+            except Exception:
+                pass
 
     def _node_config(self):
-        port = self.server.next_available_port()
+        # Fixed node port for the panel's lifetime: incrementing
+        # per fetch made the node rebind/restart on every poll.
+        port = self.server.port_base
         proto = self.server.protocol
         if proto not in PROTOCOL_CONFIGS:
-            return {"error": f"unknown protocol: {proto}"}
+            raise ValueError(f"unknown protocol: {proto}")
         cfg = PROTOCOL_CONFIGS[proto](port)
         if self.server.cipher:
             cfg["cipher"] = self.server.cipher
@@ -260,33 +261,62 @@ class PanelHandler(BaseHTTPRequestHandler):
         return cfg
 
 
-class SimulatedPanel(HTTPServer):
+class SimulatedPanel(ThreadingHTTPServer):
+    daemon_threads = True
+
     def __init__(self, address, handler, protocol, node_id, port_base, cipher=None):
         super().__init__(address, handler)
         self.protocol = protocol
         self.cipher = cipher
         self.node_id = node_id
         self.port_base = port_base
-        self.port_offset = 0
-        self.last_built_port = 0
-
-    def next_available_port(self):
-        port = self.port_base + self.port_offset
-        self.port_offset += 1
-        self.last_built_port = port
-        return port
+        self.last_built_port = port_base
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Simulated Xboard Panel")
+    parser = argparse.ArgumentParser(description="Simulated Xboard Panel", allow_abbrev=False)
     parser.add_argument("--protocol", default="shadowsocks")
     parser.add_argument("--cipher", default="")
     parser.add_argument("--node-id", type=int, default=42)
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--port-base", type=int, default=20000)
+    seen_flags = set()
+    value_flags = {"--protocol", "--cipher", "--node-id",
+                   "--port", "--port-base"}
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        i += 1
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            flag = tok.split("=", 1)[0]
+            if flag in seen_flags:
+                parser.error(f"duplicate flag: {flag}")
+            seen_flags.add(flag)
+            if flag in value_flags and "=" not in tok:
+                i += 1
     args = parser.parse_args()
+    for _name, _val in (("--port", args.port), ("--port-base", args.port_base)):
+        if not 1 <= _val <= 65535:
+            parser.error(f"{_name} out of range: {_val}")
+    if not 1 <= args.node_id <= 2**31 - 1:
+        parser.error(f"--node-id out of range: {args.node_id}")
+    if args.cipher and args.cipher.strip() not in SS_KNOWN_CIPHERS:
+        parser.error(f"unsupported --cipher: {args.cipher}")
 
+    if args.protocol not in PROTOCOL_CONFIGS:
+        parser.error(
+            f"unknown protocol {args.protocol!r}; "
+            f"expected one of {sorted(PROTOCOL_CONFIGS)}")
     cipher_override = args.cipher.strip() if args.cipher else None
+    # audit23 L12: cipher is single-sourced from SS_CIPHER;
+    # a differing --cipher would desync users/client password.
+    if cipher_override and cipher_override != SS_CIPHER:
+        parser.error(
+            f"--cipher {cipher_override} differs from SS_CIPHER {SS_CIPHER}; "
+            "set SS_CIPHER instead")
 
     server = SimulatedPanel(("127.0.0.1", args.port), PanelHandler,
                             protocol=args.protocol, node_id=args.node_id,
@@ -295,9 +325,11 @@ def main():
     print(f"[panel] port_base={args.port_base}")
 
     def shutdown(*_):
+        # shutdown() blocks until serve_forever() returns, so it
+        # must run on another thread than the signal handler
+        # (which interrupts serve_forever on the main thread).
         print("\n[panel] shutting down...")
-        server.shutdown()
-        sys.exit(0)
+        threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
     server.serve_forever()

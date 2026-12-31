@@ -72,10 +72,38 @@ impl Drop for LogGuard {
 }
 
 pub fn init() -> LogGuard {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_ENV_FILTER));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|error| {
+        if std::env::var_os("RUST_LOG").is_some() {
+            eprintln!("rsnode: invalid RUST_LOG ({error}); falling back to {DEFAULT_ENV_FILTER}");
+        }
+        EnvFilter::new(DEFAULT_ENV_FILTER)
+    });
 
-    if std::env::var_os("RSNODE_LOG_BLOCKING").is_some_and(|value| value != "0") {
+    // audit18 L25: same boolean spellings as elsewhere;
+    // "false" used to read as enable. Unknown warns.
+    // Spelling table mirrors Aerion io_util::parse_env_bool
+    // (audit19 L12: keep in sync; empty = unset, non-Unicode
+    // warns instead of silently defaulting).
+    let log_blocking = match std::env::var("RSNODE_LOG_BLOCKING") {
+        Err(std::env::VarError::NotPresent) => false,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("rsnode: non-Unicode RSNODE_LOG_BLOCKING value; using non-blocking");
+            false
+        }
+        Ok(value) if value.trim().is_empty() => false,
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                let bounded: String = value.chars().take(64).collect();
+                eprintln!(
+                    "rsnode: unrecognized RSNODE_LOG_BLOCKING value {bounded:?}; using non-blocking"
+                );
+                false
+            }
+        },
+    };
+    if log_blocking {
         Registry::default()
             .with(env_filter)
             .with(SuppressRoutineAerion)
@@ -151,7 +179,26 @@ fn run_writer(
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut reported_dropped = 0u64;
-    while let Ok(line) = receiver.recv() {
+    loop {
+        // recv_timeout so a dropped-lines summary is emitted
+        // even when no further log line ever arrives.
+        let line = match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let total_dropped = dropped.load(Ordering::Relaxed);
+                if total_dropped > reported_dropped {
+                    let _ = writeln!(
+                        out,
+                        "rsnode: dropped {} log line(s) (log queue full)",
+                        total_dropped - reported_dropped
+                    );
+                    reported_dropped = total_dropped;
+                    let _ = out.flush();
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let mut batch = 1usize;
         let mut batch_bytes = line.len();
         let _ = out.write_all(&line);
@@ -184,6 +231,7 @@ fn run_writer(
 
 struct QueuedLineWriter {
     buffer: Vec<u8>,
+    truncated: bool,
     sender: mpsc::SyncSender<Vec<u8>>,
     dropped: Arc<AtomicU64>,
     queued: Arc<AtomicUsize>,
@@ -194,6 +242,9 @@ struct QueuedLineWriter {
 impl std::io::Write for QueuedLineWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let room = LOG_LINE_MAX_BYTES.saturating_sub(self.buffer.len());
+        if bytes.len() > room {
+            self.truncated = true;
+        }
         self.buffer
             .extend_from_slice(&bytes[..room.min(bytes.len())]);
         Ok(bytes.len())
@@ -209,7 +260,14 @@ impl Drop for QueuedLineWriter {
         if self.buffer.is_empty() {
             return;
         }
-        let line = std::mem::take(&mut self.buffer);
+        let mut line = std::mem::take(&mut self.buffer);
+        if self.truncated {
+            // Mark truncation and never split a UTF-8 sequence.
+            while !line.is_empty() && std::str::from_utf8(&line).is_err() {
+                line.pop();
+            }
+            line.extend_from_slice(b" ...[truncated]\n");
+        }
         // Reserve this line's bytes against the byte budget
         // before enqueueing. `fetch_add` returns the previous
         // total: the line is admitted only if it fits whole, so
@@ -242,6 +300,7 @@ impl<'a> MakeWriter<'a> for NonBlockingWriter {
     fn make_writer(&'a self) -> Self::Writer {
         QueuedLineWriter {
             buffer: Vec::with_capacity(256),
+            truncated: false,
             sender: self.sender.clone(),
             dropped: self.dropped.clone(),
             queued: self.queued.clone(),
@@ -279,13 +338,27 @@ where
 #[derive(Default)]
 struct WarnFieldsVisitor {
     scratch: String,
+    joined: String,
     routine: bool,
 }
 
 impl WarnFieldsVisitor {
     fn check(&mut self, text: &str) {
-        if !self.routine && is_routine_aerion_warn(text) {
+        if self.routine {
+            return;
+        }
+        if is_routine_aerion_warn(text) {
             self.routine = true;
+            return;
+        }
+        // Markers split across fields: check the joined text too
+        // (bounded).
+        if self.joined.len() < 4096 {
+            self.joined.push_str(text);
+            self.joined.push(' ');
+            if is_routine_aerion_warn(&self.joined) {
+                self.routine = true;
+            }
         }
     }
 }

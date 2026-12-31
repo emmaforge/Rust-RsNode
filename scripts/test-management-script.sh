@@ -1,8 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 COMMON_LIB_PATH="$ROOT_DIR/scripts/lib/install-common.sh"
+
+# This test writes real unit files under /etc/systemd/system and
+# /etc/init.d. Require an explicit opt-in and refuse to run on a
+# host that already has RsNode units, so it can never clobber a
+# production install by accident.
+if [[ "${RSNODE_TEST_MANAGEMENT:-0}" != "1" ]]; then
+  echo "Refusing to run: set RSNODE_TEST_MANAGEMENT=1 on a disposable test host." >&2
+  exit 1
+fi
+shopt -s nullglob
+# audit18 L14: pre-rename noders units count too.
+# audit19 L16: also scan custom unit dirs when the test is
+# pointed at them.
+existing_units=(/etc/systemd/system/rsnode*.service /etc/systemd/system/noders*.service /etc/init.d/rsnode* /etc/init.d/noders*)
+if [[ -n "${OPENRC_DIR:-}" && "${OPENRC_DIR}" != "/etc/init.d" ]]; then
+  existing_units+=("${OPENRC_DIR}"/rsnode* "${OPENRC_DIR}"/noders*)
+fi
+if [[ -n "${RSNODE_TEST_SYSTEMD_DIR:-}" ]]; then
+  existing_units+=("${RSNODE_TEST_SYSTEMD_DIR}"/rsnode*.service "${RSNODE_TEST_SYSTEMD_DIR}"/noders*.service)
+fi
+shopt -u nullglob
+if [[ ${#existing_units[@]} -gt 0 ]]; then
+  # FORCE only overrides when every existing unit carries this
+  # test's marker (leftover from an interrupted test run); a
+  # real install's units are never clobbered, force or not.
+  unmarked=0
+  for unit in "${existing_units[@]}"; do
+    if [[ -L "$unit" ]]; then unmarked=1; continue; fi
+    grep -Fq 'rsnode-management-test' "$unit" 2>/dev/null || unmarked=1
+  done
+  if [[ "$unmarked" -eq 1 || "${RSNODE_TEST_MANAGEMENT_FORCE:-0}" != "1" ]]; then
+    echo "Refusing to run: existing RsNode units found (${existing_units[*]}); this looks like a real install." >&2
+    exit 1
+  fi
+fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "scripts/test-management-script.sh must run as root because it creates temporary service files under /etc/systemd/system and /etc/init.d." >&2
@@ -11,6 +46,70 @@ fi
 
 # shellcheck source=/dev/null
 source "$COMMON_LIB_PATH"
+
+# audit21 M1 static regression: targeted removal in
+# install-openrc.sh must scope every systemd glob by
+# machine_id (an unscoped glob deleted other machines' units).
+# audit22 L11: both installers, comments stripped (a comment
+# mentioning machine_id must not scope a glob), line
+# continuations joined, variableized systemd dir counted.
+# audit23 L11: structural check in Python -- comments and
+# quoted strings are stripped quote-aware (a '#' inside quotes
+# is not a comment, a comment mentioning machine_id does not
+# scope a glob), continuations joined, and BOTH systemd and
+# OpenRC globs in targeted removal must be machine-scoped.
+python3 - "$ROOT_DIR" <<'PYEOF'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+def strip_comments(text):
+    # Strip comments AND quoted-string contents (audit25
+    # L21: 'machine_id' inside a quoted glob must not scope it).
+    out = []
+    for line in text.splitlines():
+        quote, chars = None, []
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if quote:
+                if ch == '\\' and quote == '"':
+                    chars.append('  '); i += 2; continue
+                if ch == quote:
+                    quote = None
+                    chars.append(ch)
+                else:
+                    chars.append(' ')
+            elif ch in "'\"":
+                quote = ch
+                chars.append(ch)
+            elif ch == '#' and (i == 0 or line[i-1] in ' \t'):
+                break
+            else:
+                chars.append(ch)
+            i += 1
+        out.append(''.join(chars))
+    return "\n".join(out)
+for name in ('install.sh', 'install-openrc.sh'):
+    text = (root / 'scripts' / name).read_text()
+    m = re.search(r'^remove_machine_instances\(\) \{.*?^\}', text, re.M | re.S)
+    if not m:
+        sys.exit(f'{name}: remove_machine_instances not found')
+    body = strip_comments(m.group(0)).replace('\\\n', ' ')
+    for line in body.splitlines():
+        if '*' not in line:
+            continue
+        if ('systemd/system' in line or 'SYSTEMD_DIR' in line
+                or 'OPENRC_DIR' in line or '/etc/init.d' in line):
+            if 'machine_id' not in line:
+                sys.exit(f'{name} remove_machine_instances has an unscoped unit glob: {line.strip()}')
+# audit22/23 L01/L11: PIPESTATUS capture must be real code
+# (not a comment) adjacent to the wget sidecar pipeline.
+common = strip_comments((root / 'scripts/lib/install-common.sh').read_text())
+idx = common.find('sidecar_pipe=("${PIPESTATUS[@]}")')
+_window = common[max(0, idx-600):idx] if idx >= 0 else ''
+if idx < 0 or '_wget_side' not in _window:
+    sys.exit('geo wget sidecar PIPESTATUS guard missing or not by the wget pipeline')
+print('M1 glob scoping + PIPESTATUS structural checks OK')
+PYEOF
 
 assert_contains() {
   local needle path message
@@ -51,7 +150,7 @@ make_fake_binary_stub() {
   make_fake_command "$1" '#!/bin/sh
 case "$1" in
   --version|-V|version) echo "rsnode 0.1.99" ;;
-  --supported-panels) echo "xboard pxboard" ;;
+  --supported-panels) echo "xboard" ;;
   panel-check)
     if [ "${RSNODE_FAKE_PANEL_CHECK:-ok}" = "fail" ]; then
       echo "panel check failed: the panel rejected the machine key or machine id" >&2
@@ -316,7 +415,7 @@ test_upgrade_removes_stale_numeric_systemd_unit() (
   ln -s "$OLD_NAME" "$PREFIX/bin/rsnode"
   cat > "$unit_path" <<'EOF'
 [Unit]
-Description=stale numeric RsNode service
+Description=RsNode service
 EOF
 
   fake_bin="$tmp_root/fake-bin"
@@ -344,15 +443,24 @@ EOF
     exit 1
   fi
 
-  [[ ! -e "$unit_path" ]] || {
-    echo "upgrade.sh left the stale numeric systemd unit behind" >&2
+  # audit13 M-J: --no-restart must not stop/remove a stale
+  # unit (it may still be running); cleanup defers to the
+  # next non-deferred run and the warning says so.
+  [[ -e "$unit_path" ]] || {
+    echo "upgrade.sh removed the stale numeric systemd unit despite --no-restart" >&2
     exit 1
   }
-  assert_contains "[${OLD_NAME}-998877665]" "$systemctl_log" "upgrade.sh did not stop the stale numeric systemd unit"
-  [[ -f "$PREFIX/bin/rsnode" && ! -L "$PREFIX/bin/rsnode" && ! -e "$PREFIX/bin/${OLD_NAME}" ]] || {
-    echo "upgrade.sh did not flip the manager layout to rsnode only" >&2
+  # is-active/is-enabled probes are fine; stop/disable are not.
+  # The fake systemctl logs one argument per line, so match
+  # the verb line followed by the unit line (audit14 L-19:
+  # the old same-line grep could never fire).
+  local stop_context
+  stop_context="$(grep -A1 -xE '\[(stop|disable)\]' "$systemctl_log" || true)"
+  if grep -qxF "[${OLD_NAME}-998877665]" <<<"$stop_context"; then
+    echo "upgrade.sh stopped/disabled the stale numeric systemd unit despite --no-restart" >&2
     exit 1
-  }
+  fi
+  assert_contains "kept stale unit: ${OLD_NAME}-998877665" "$stderr_path" "upgrade.sh did not report the kept stale unit"
   assert_contains "Migrating pre-rename layout to rsnode" "$stdout_path" "upgrade.sh did not report stale unit migration"
 )
 
@@ -468,24 +576,38 @@ printf "v0.1.99\n"'
 
   fake_bin="$tmp_root/fake-bin"
   mkdir -p "$fake_bin"
-  make_fake_command "$fake_bin/curl" '#!/usr/bin/env bash
+  cat > "$fake_bin/curl" <<'FAKE_CURL_EOF'
+#!/usr/bin/env bash
 set -euo pipefail
 out=""
 url=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
+    -w) shift 2 ;;
     http*) url="$1"; shift ;;
     *) shift ;;
   esac
 done
 if [[ "$url" == *rsnode-v0.1.98* ]]; then
   exit 22
+elif [[ "$url" == *.sig ]]; then
+  # Unsigned fake release: definitive 404 exercises the
+  # https+sha256 compatibility fallback.
+  : > "$out"
+  printf "404"
 elif [[ "$url" == *.sha256 ]]; then
-  (cd "$(dirname "$RSNODE_FAKE_RELEASE_TARBALL")" && sha256sum "$(basename "$RSNODE_FAKE_RELEASE_TARBALL")") > "$out"
+  if [[ -n "${RSNODE_FAKE_SHA_NAME:-}" ]]; then
+    # Signed-checksum replay shape: correct hash, wrong name.
+    printf '%s  %s\n' "$(sha256sum "$RSNODE_FAKE_RELEASE_TARBALL" | awk '{print $1}')" "$RSNODE_FAKE_SHA_NAME" > "$out"
+  else
+    (cd "$(dirname "$RSNODE_FAKE_RELEASE_TARBALL")" && sha256sum "$(basename "$RSNODE_FAKE_RELEASE_TARBALL")") > "$out"
+  fi
 else
   cp "$RSNODE_FAKE_RELEASE_TARBALL" "$out"
-fi'
+fi
+FAKE_CURL_EOF
+  chmod 0755 "$fake_bin/curl"
 
   stdout_path="$tmp_root/stdout"
   stderr_path="$tmp_root/stderr"
@@ -525,6 +647,68 @@ printf "v0.1.98\n"'
   fi
   assert_equals "v0.1.98" "$("$PREFIX/lib/rsnode/rsnode")" "legacy-asset update did not replace installed binary"
   assert_contains "Downloading ${legacy_pkg_name}.tar.gz" "$stdout_path" "rsnode update did not download the legacy asset"
+
+  # Checksum-name binding: a .sha256 whose recorded name is a
+  # different bundle (old version replayed under this asset
+  # name) must be refused even though the hash matches.
+  if PATH="$fake_bin:$PATH" \
+    RSNODE_FAKE_RELEASE_TARBALL="$tarball_path" \
+    RSNODE_FAKE_SHA_NAME="rsnode-v0.1.1-${asset_suffix}.tar.gz" \
+    "$PREFIX/bin/rsnode" update --version v0.1.99 --no-restart >"$stdout_path" 2>"$stderr_path"; then
+    echo "rsnode update accepted a checksum file naming a different bundle" >&2
+    exit 1
+  fi
+  assert_contains "refusing to install" "$stderr_path" "checksum name mismatch not reported"
+  assert_equals "v0.1.98" "$("$PREFIX/lib/rsnode/rsnode")" "checksum name mismatch still replaced the binary"
+)
+
+test_upgrade_respects_install_lock() (
+  local tmp_root bundle_dir stdout_path stderr_path
+  tmp_root="$(mktemp -d)"
+  cleanup_lock_test() {
+    rm -rf "$tmp_root"
+  }
+  trap cleanup_lock_test EXIT
+
+  bundle_dir="$tmp_root/bundle"
+  prepare_fake_release_bundle "$bundle_dir"
+  stdout_path="$tmp_root/stdout"
+  stderr_path="$tmp_root/stderr"
+
+  # Hold the install lock in this shell; a concurrent upgrade
+  # must wait, give up, and refuse instead of interleaving
+  # binary replacement with the lock holder.
+  exec 8>"$tmp_root/install.lock"
+  flock -x 8
+  if RSNODE_LOCK_FILE="$tmp_root/install.lock" RSNODE_LOCK_WAIT=1 \
+      bash "$bundle_dir/upgrade.sh" --prefix "$tmp_root/prefix" \
+        --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+        --no-restart >"$stdout_path" 2>"$stderr_path"; then
+    echo "upgrade.sh ran while the install lock was held" >&2
+    exit 1
+  fi
+  flock -u 8
+  exec 8>&-
+  assert_contains "Another RsNode install/update is running" "$stderr_path" \
+    "upgrade.sh did not report the held install lock"
+
+  # A stray RSNODE_INSTALL_LOCK_HELD=1 without the inherited
+  # lock fd must not disable locking: the upgrade still has to
+  # contend for the real lock and refuse while it is held.
+  exec 8>"$tmp_root/install.lock"
+  flock -x 8
+  if RSNODE_INSTALL_LOCK_HELD=1 RSNODE_LOCK_FILE="$tmp_root/install.lock" \
+      RSNODE_LOCK_WAIT=1 \
+      bash "$bundle_dir/upgrade.sh" --prefix "$tmp_root/prefix" \
+        --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+        --no-restart >"$stdout_path" 2>"$stderr_path"; then
+    echo "upgrade.sh trusted RSNODE_INSTALL_LOCK_HELD without a lock fd" >&2
+    exit 1
+  fi
+  flock -u 8
+  exec 8>&-
+  assert_contains "fd 9 is not the install lock" "$stderr_path" \
+    "upgrade.sh did not warn about the stray HELD marker"
 )
 
 test_menu_smoke() (
@@ -581,14 +765,14 @@ esac'
   # Piped menu walk: status, list, version, block-ads, block-rules
   # submenu, node-bind (plaintext refusal), kernel version, invalid, exit.
   # Each action is followed by the pause prompt (empty line = back).
-  printf '6\n\n7\n\n9\n\n15\n\n\n17\n\n0\n\n1\nhttp://panel.example.com\n\n9\n\n99\n\n0\n' \
+  printf '6\n\n7\n\n9\n\n16\n\n7\n\n\n16\n\n0\n\n1\nhttp://panel.example.com\n\n9\n\n99\n\n0\n' \
     | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
       RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
   local title
   for title in 安装/绑定节点 绑定机器 启动服务 停止服务 重启服务 查看服务状态 \
       查看实例列表 查看实时日志 查看内核版本 更新到最新版 卸载 \
-      开启开机自启 关闭开机自启 删除实例 去广告开关 更新广告规则 \
+      开启开机自启 关闭开机自启 删除实例 更新广告规则 \
       路由禁止规则 退出菜单; do
     assert_contains "$title" "$stdout_path" "menu missing item: $title"
   done
@@ -599,10 +783,10 @@ esac'
   assert_contains "RsNode 版本：0.1.56" "$stdout_path" "menu 9 did not show backend version"
   assert_contains "1. 1-123456789（机器，面板 https://panel.example.com，machine_id 1）" "$stdout_path" "instance picker not numbered"
   assert_contains "0. 全部实例" "$stdout_path" "instance picker missing all option"
-  assert_contains "去广告：开启" "$stdout_path" "menu 15 did not toggle ads on"
+  assert_contains "去广告：开启" "$stdout_path" "menu 16 did not toggle ads on"
   assert_contains "block_ads = true" "$CONFIG_DIR/machines/1-123456789.toml" "ads toggle not persisted"
   assert_contains "systemctl restart" "$tmp_root/systemctl.log" "ads toggle did not restart service"
-  assert_contains "无效的选择，请输入 0-17 的编号" "$stdout_path" "invalid choice not reported"
+  assert_contains "无效的选择，请输入 0-16 的编号" "$stdout_path" "invalid choice not reported"
   assert_contains "已退出菜单" "$stdout_path" "menu did not exit cleanly"
   if grep -Fq "super-secret-machine-key" "$stdout_path" "$stderr_path"; then
     echo "menu output leaked the machine key" >&2
@@ -618,7 +802,7 @@ api = "https://panel2.example.com"
 key = "second-secret-machine-key"
 machine_id = 2
 EOF2
-  printf '15\n2\n\n17\n2-987654321\n3\n\n0\n' \
+  printf '16\n2\n7\n\n\n16\n2-987654321\n3\n\n0\n' \
     | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
       RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
@@ -638,7 +822,7 @@ EOF2
   # restart for the whole batch (not one per rule).
   local restarts_before restarts_after
   restarts_before="$(grep -c 'systemctl restart' "$tmp_root/systemctl.log")"
-  printf '17\n0\n1 3,5 on\n\n0\n' \
+  printf '16\n0\n1 3,5 on\n\n0\n' \
     | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
       RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
@@ -654,7 +838,7 @@ EOF2
     exit 1
   fi
   # Range selection + action prompt "2" = all off for the range only.
-  printf '17\n0\n2-4\n2\n\n0\n' \
+  printf '16\n0\n2-4\n2\n\n0\n' \
     | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
       RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
@@ -662,14 +846,14 @@ EOF2
   assert_contains "block_bt_proto = true" "$CONFIG_DIR/machines/1-123456789.toml" "range all-off touched bt-proto"
   assert_contains "block_competitor = true" "$CONFIG_DIR/machines/1-123456789.toml" "range all-off touched competitor"
   # Invalid selection re-prompts instead of applying anything; 0 backs out.
-  printf '17\n0\n99\n0\n\n0\n' \
+  printf '16\n0\n99\n0\n\n0\n' \
     | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
       RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
   assert_contains "输入无效" "$stdout_path" "invalid multi-select not reported"
   assert_contains "block_bt_proto = true" "$CONFIG_DIR/machines/1-123456789.toml" "invalid multi-select changed config"
   # all off clears every routing toggle including ads.
-  printf '17\n0\nall off\n\n0\n' \
+  printf '16\n0\nall off\n\n0\n' \
     | PATH="$fake_bin:$PATH" RSNODE_MENU_FORCE=1 \
       RSNODE_FAKE_SYSTEMCTL_LOG="$tmp_root/systemctl.log" \
       "$PREFIX/bin/rsnode" >"$stdout_path" 2>"$stderr_path"
@@ -965,6 +1149,7 @@ test_validate_args_injection() (
       HEALTH_PORT=""
       ALLOW_INSECURE_PANEL=0
       PURGE=0
+      # shellcheck disable=SC2034 # globals consumed by install-common.sh functions under test
       case "$case_name" in
         http) PANEL_API="http://panel.example.com" ;;
         query) PANEL_API="https://panel.example.com/?token=x" ;;
@@ -990,15 +1175,25 @@ test_validate_args_injection() (
 
   # http is allowed only with the explicit insecure opt-in.
   (
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     PANEL_API="http://127.0.0.1:8080"
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     PANEL_KEY="good-key"
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     PANEL_MACHINE_ID="1"
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     UNINSTALL=0
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     REMOVE_ALL=0
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     XBOARD_SPECS=()
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     TARGET_MACHINE_IDS=("1")
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     HEALTH_PORT_SET=0
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     ALLOW_INSECURE_PANEL=1
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
     PURGE=0
     validate_args
   )
@@ -1060,7 +1255,7 @@ echo "journalctl $*"'
   assert_contains "upgrade [--version" "$stdout_path" "help missing upgrade alias"
   assert_contains "service status|start|stop|restart|enable|disable|logs" "$stdout_path" "help missing service form"
   assert_contains "instance get <id>" "$stdout_path" "help missing instance get"
-  assert_contains "uninstall [--purge] [--yes]" "$stdout_path" "help missing purge uninstall"
+  assert_contains "uninstall [--all] [--purge] [--yes]" "$stdout_path" "help missing purge uninstall"
 
   run_cli list --output json >"$stdout_path" 2>"$stderr_path"
   python3 -m json.tool "$stdout_path" >/dev/null
@@ -1230,8 +1425,10 @@ test_menu_uninstall_preserve_purge_reinstall() (
   trap cleanup_uninstall_test EXIT
 
   PREFIX="$tmp_root/prefix"
-  CONFIG_DIR="$tmp_root/config"
-  STATE_DIR="$tmp_root/state"
+  # Purge only removes recognizable RsNode directories
+  # (safe_product_dir); mirror the default layout shape.
+  CONFIG_DIR="$tmp_root/etc/rsnode"
+  STATE_DIR="$tmp_root/var/lib/rsnode/anytls"
   LOG_DIR="$tmp_root/log"
   RUN_DIR="$tmp_root/run"
   install -d "$CONFIG_DIR/machines" "$STATE_DIR" "$LOG_DIR" "$RUN_DIR" /etc/systemd/system
@@ -1486,6 +1683,7 @@ esac'
   local directive
   for directive in "UMask=0077" "PrivateTmp=true" "ProtectSystem=strict" "ProtectHome=true" \
       "User=customuser" "WorkingDirectory=$STATE_DIR" \
+      "Environment=RSNODE_STATE_DIR=$STATE_DIR" \
       "ExecStart=$PREFIX/lib/rsnode/rsnode"; do
     assert_contains "$directive" "$new_unit_path" "migrated unit missing: $directive"
   done
@@ -1508,10 +1706,12 @@ test_openrc_permissions() (
   SERVICE_NAME="rsnode"
   service_path="$tmp_root/rsnode-1-123456789"
   render_openrc_service_file "$service_path" "1-123456789" "$CONFIG_DIR/machines/1-123456789.toml" rsnode rsnode
-  assert_contains "checkpath --directory --owner rsnode:rsnode --mode 0700" "$service_path" \
+  assert_contains "checkpath --directory --owner \"rsnode:rsnode\" --mode 0700" "$service_path" \
     "openrc start_pre does not enforce 0700 directories"
-  assert_contains "checkpath --file --owner rsnode:rsnode --mode 0600" "$service_path" \
+  assert_contains "checkpath --file --owner \"rsnode:rsnode\" --mode 0600" "$service_path" \
     "openrc start_pre does not enforce 0600 log file"
+  assert_contains "export RSNODE_STATE_DIR=\"$STATE_DIR\"" "$service_path" \
+    "openrc service does not wire RSNODE_STATE_DIR"
   assert_contains "command=\"$PREFIX/lib/rsnode/rsnode\"" "$service_path" \
     "openrc service does not run the rsnode binary"
 
@@ -1583,7 +1783,8 @@ test_node_mode_bind_and_config_cli() (
     exit 1
   }
 
-  # Node mode rejects pxboard and machine+node together.
+  # PxBoard binding is removed in every mode; machine+node
+  # together is also rejected.
   if bash "$bundle_root/install.sh" \
       --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
       --panel-type pxboard --api https://panel.example.com --key tok --node-id 3 \
@@ -1591,6 +1792,17 @@ test_node_mode_bind_and_config_cli() (
     echo "install accepted pxboard node mode" >&2
     exit 1
   fi
+  if bash "$bundle_root/install.sh" \
+      --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
+      --panel-type pxboard --api https://panel.example.com --key tok --machine-id 3 \
+      --no-service >"$stdout_path" 2>"$stderr_path"; then
+    echo "install accepted pxboard machine mode" >&2
+    exit 1
+  fi
+  grep -Fq "no longer supported" "$stderr_path" || {
+    echo "pxboard rejection did not explain the removal" >&2
+    exit 1
+  }
   if bash "$bundle_root/install.sh" \
       --prefix "$tmp_root/prefix" --config-dir "$tmp_root/config" --state-dir "$tmp_root/state" \
       --api https://panel.example.com --key tok --machine-id 3 --node-id 3 \
@@ -2028,6 +2240,7 @@ exit 0'
   assert_contains "command_user=\"rsnode:rsnode\"" "$initd4/rsnode-1-123456789" "openrc service user not migrated to rsnode"
   assert_contains "command=\"$prefix4/lib/rsnode/rsnode\"" "$initd4/rsnode-1-123456789" "openrc command not migrated to rsnode binary"
   assert_contains "directory=\"$tmp_root/var4/lib/rsnode/anytls\"" "$initd4/rsnode-1-123456789" "openrc directory not migrated"
+  assert_contains "export RSNODE_STATE_DIR=\"$tmp_root/var4/lib/rsnode/anytls\"" "$initd4/rsnode-1-123456789" "openrc state dir env not wired"
   [[ ! -e "$old_config4" && ! -e "$old_state4" && ! -e "$old_log4" && ! -e "$old_run4" \
       && ! -e "$prefix4/lib/${OLD_NAME}" && ! -e "$prefix4/bin/${OLD_NAME}" ]] || {
     echo "openrc migration left pre-rename directories behind" >&2
@@ -2038,7 +2251,1169 @@ exit 0'
 )
 
 
+# audit15 L-23: regression guards for deferred intent (M-E),
+# symlink renders (L-27), package residue (L-24), sign key
+# mode (L-25) and lock FIFO fallback (L-06).
+test_audit15_script_guards() (
+  local tmp_root fake_bin
+  tmp_root="$(mktemp -d)"
+  trap 'rm -rf "$tmp_root"' EXIT
+  fake_bin="$tmp_root/bin"
+  mkdir -p "$fake_bin"
+  ln -s "$(command -v id)" "$fake_bin/id"
+
+  # M-E: no systemctl/rc-service and SERVICE_MANAGER unset
+  # (the install.sh path) must count as deferred.
+  (
+    PATH="$fake_bin"
+    MIGRATION_NEEDED=1
+    NO_SERVICE=0
+    NO_RESTART=0
+    unset SERVICE_MANAGER
+    migration_deferred_intent
+  ) || { echo "manager-less deferred intent not detected" >&2; exit 1; }
+  make_fake_command "$fake_bin/systemctl" '#!/bin/sh\nexit 0'
+  # audit16 M7: systemctl binary alone (systemd not running)
+  # still defers; with a runtime dir it does not. Root note:
+  # migration_deferred_intent also defers for non-root, so
+  # the not-deferred assertion only runs as root (CI sudo).
+  mkdir -p "$tmp_root/systemd-runtime"
+  (
+    PATH="$fake_bin"
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+    MIGRATION_NEEDED=1
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+    NO_SERVICE=0
+    # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+    NO_RESTART=0
+    unset SERVICE_MANAGER
+    INSTALLER_MANAGER=systemd
+    export RSNODE_SYSTEMD_RUNTIME_DIR="$tmp_root/no-such-runtime"
+    migration_deferred_intent
+  ) || { echo "systemctl-without-systemd not deferred" >&2; exit 1; }
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if (
+      PATH="$fake_bin"
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      MIGRATION_NEEDED=1
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      NO_SERVICE=0
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      NO_RESTART=0
+      unset SERVICE_MANAGER
+      INSTALLER_MANAGER=systemd
+      export RSNODE_SYSTEMD_RUNTIME_DIR="$tmp_root/systemd-runtime"
+      migration_deferred_intent
+    ); then
+      echo "deferred intent claimed despite usable systemd" >&2
+      exit 1
+    fi
+  else
+    echo "note: skipping usable-systemd assertion (non-root)" >&2
+  fi
+  # audit16 M7: lone rc-service (trio incomplete) defers on
+  # both paths, even with systemctl present.
+  make_fake_command "$fake_bin/rc-service" '#!/bin/sh\nexit 0'
+  for mgr in systemd openrc; do
+    (
+      PATH="$fake_bin"
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      MIGRATION_NEEDED=1
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      NO_SERVICE=0
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      NO_RESTART=0
+      unset SERVICE_MANAGER
+      INSTALLER_MANAGER="$mgr"
+      export RSNODE_SYSTEMD_RUNTIME_DIR="$tmp_root/no-such-runtime"
+      migration_deferred_intent
+    ) || { echo "incomplete-manager deferred not detected ($mgr)" >&2; exit 1; }
+  done
+  rm -f "$fake_bin/rc-service"
+  # audit17 L09: complete OpenRC trio on the openrc path must
+  # NOT defer (isolates the trio check from the systemd
+  # runtime confound above; root only like usable-systemd).
+  if [[ "$(id -u)" -eq 0 ]]; then
+    make_fake_command "$fake_bin/rc-service" '#!/bin/sh\nexit 0'
+    make_fake_command "$fake_bin/rc-update" '#!/bin/sh\nexit 0'
+    make_fake_command "$fake_bin/start-stop-daemon" '#!/bin/sh\nexit 0'
+    if (
+      PATH="$fake_bin"
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      MIGRATION_NEEDED=1
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      NO_SERVICE=0
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      NO_RESTART=0
+      unset SERVICE_MANAGER
+      # shellcheck disable=SC2034 # global consumed by install-common.sh functions under test
+      INSTALLER_MANAGER=openrc
+      migration_deferred_intent
+    ); then
+      echo "deferred intent claimed despite complete OpenRC trio" >&2
+      exit 1
+    fi
+    rm -f "$fake_bin/rc-service" "$fake_bin/rc-update" "$fake_bin/start-stop-daemon"
+  fi
+
+  # L-27: OpenRC render and install.env refuse symlinks.
+  echo victim > "$tmp_root/victim"
+  ln -s "$tmp_root/victim" "$tmp_root/linked-service"
+  if render_openrc_service_file "$tmp_root/linked-service" inst1 \
+      /etc/rsnode/inst1.toml rsnode rsnode 2>/dev/null; then
+    echo "openrc render followed a symlink" >&2
+    exit 1
+  fi
+  assert_equals "victim" "$(<"$tmp_root/victim")" "openrc render overwrote symlink target"
+  ln -s "$tmp_root/victim" "$tmp_root/linked-env"
+  if write_manager_install_env "$tmp_root/linked-env" 2>/dev/null; then
+    echo "install.env write followed a symlink" >&2
+    exit 1
+  fi
+  assert_equals "victim" "$(<"$tmp_root/victim")" "install.env overwrote symlink target"
+
+  # L-24: package refuses old-tag .sha256 residue and nested
+  # bundle files before touching anything else.
+  mkdir -p "$tmp_root/pkg/dist/nested"
+  cp "$ROOT_DIR/scripts/package-release-bundle.sh" "$tmp_root/pkg/"
+  touch "$tmp_root/pkg/dist/rsnode-v0.0.1-linux-amd64.tar.gz.sha256"
+  if (cd "$tmp_root/pkg" && bash package-release-bundle.sh \
+      --release-tag v9.9.9 --target x86_64-unknown-linux-gnu \
+      --asset-suffix linux-amd64) 2>/dev/null; then
+    echo "package accepted old-tag sha256 residue" >&2
+    exit 1
+  fi
+  rm "$tmp_root/pkg/dist/rsnode-v0.0.1-linux-amd64.tar.gz.sha256"
+  touch "$tmp_root/pkg/dist/nested/rsnode-v9.9.9-linux-amd64.tar.gz"
+  if (cd "$tmp_root/pkg" && bash package-release-bundle.sh \
+      --release-tag v9.9.9 --target x86_64-unknown-linux-gnu \
+      --asset-suffix linux-amd64) 2>/dev/null; then
+    echo "package accepted nested bundle residue" >&2
+    exit 1
+  fi
+
+  # L-25: setuid signing key is refused on mode alone.
+  if command -v openssl >/dev/null 2>&1; then
+    openssl genpkey -algorithm ed25519 -out "$tmp_root/key.pem" >/dev/null 2>&1
+    chmod 4600 "$tmp_root/key.pem"
+    printf '%064d  rsnode-v9.9.9-linux-amd64.tar.gz\n' 0 \
+      > "$tmp_root/rsnode-v9.9.9-linux-amd64.tar.gz.sha256"
+    if RSNODE_SIGNING_KEY="$tmp_root/key.pem" \
+        bash "$ROOT_DIR/scripts/sign-release-assets.sh" \
+        "$tmp_root/rsnode-v9.9.9-linux-amd64.tar.gz.sha256" \
+        >"$tmp_root/sign.out" 2>"$tmp_root/sign.err"; then
+      echo "sign accepted a setuid private key" >&2
+      exit 1
+    fi
+    assert_contains "mode 600 or 400" "$tmp_root/sign.err" "sign setuid refusal not reported"
+  else
+    echo "note: skipping sign setuid guard (openssl absent)" >&2
+  fi
+
+  # L-06: FIFO lock path falls back instead of blocking on open.
+  # The lock function lives in the lone scripts / generated
+  # manager, not at install-common top level; extract it.
+  eval "$(awk '/^acquire_install_lock\(\) \{/{p=1} p{print} p&&/^\}/{exit}' \
+    "$ROOT_DIR/scripts/install.sh")"
+  mkfifo "$tmp_root/lock.fifo"
+  (
+    export RSNODE_LOCK_FILE="$tmp_root/lock.fifo"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fallback"
+    export RSNODE_LOCK_WAIT=0
+    unset RSNODE_INSTALL_LOCK_HELD
+    acquire_install_lock
+  ) 2>"$tmp_root/lock.err" || {
+    echo "FIFO lock path did not fall back cleanly" >&2
+    cat "$tmp_root/lock.err" >&2
+    exit 1
+  }
+  assert_contains "not a regular file" "$tmp_root/lock.err" "FIFO lock fallback not reported"
+
+  # audit16 guards: hardlink victim unchanged by install.env,
+  # symlink residue refused by package, lock fd stat -L in all
+  # copies, Cargo.lock git source present.
+  echo hardvictim > "$tmp_root/hard-victim"
+  ln "$tmp_root/hard-victim" "$tmp_root/hard-env"
+  victim_inode="$(stat -c %i "$tmp_root/hard-victim")"
+  # audit17 L09: the write must succeed, land on a new inode,
+  # and leave the hardlink victim untouched.
+  write_manager_install_env "$tmp_root/hard-env" >/dev/null 2>&1 || {
+    echo "install.env hardlink write failed outright" >&2
+    exit 1
+  }
+  assert_equals "hardvictim" "$(<"$tmp_root/hard-victim")" "install.env wrote through hardlink"
+  if [[ "$(stat -c %i "$tmp_root/hard-env")" == "$victim_inode" ]]; then
+    echo "install.env did not replace the hardlinked inode" >&2
+    exit 1
+  fi
+  assert_contains "PREFIX=" "$tmp_root/hard-env" "install.env content missing after hardlink replace"
+  rm -rf "$tmp_root/pkg/dist"
+  mkdir -p "$tmp_root/pkg/dist"
+  ln -s /etc/hostname "$tmp_root/pkg/dist/rsnode-v0.0.1-linux-amd64.tar.gz"
+  if (cd "$tmp_root/pkg" && bash package-release-bundle.sh \
+      --release-tag v9.9.9 --target x86_64-unknown-linux-gnu \
+      --asset-suffix linux-amd64) 2>/dev/null; then
+    echo "package accepted symlink residue" >&2
+    exit 1
+  fi
+  for f in scripts/install.sh scripts/install-openrc.sh scripts/upgrade.sh scripts/lib/install-common.sh; do
+    # audit32 L32-1-2: the fd owner check uses the
+    # $_held_fd/$_fd9_path variables, not the literal
+    # /proc/self/fd/9 path this grep used to anchor on
+    # (it matched zero files and made the suite always red).
+    grep -Eq "stat -L -c '%u' \"\$_(held_fd|fd9_path)\"" "$ROOT_DIR/$f" \
+      || { echo "lock fd owner check lacks stat -L in $f" >&2; exit 1; }
+    # audit32 L32-1-1: tightening goes through fd 9 after
+    # the inode recheck, not through the lock path.
+    grep -Fq 'chmod 600 "$_fd9_path"' "$ROOT_DIR/$f" \
+      || { echo "lock chmod does not go through fd 9 in $f" >&2; exit 1; }
+    grep -Fq '_lock_path_inode" == "$_lock_fd_inode"' "$ROOT_DIR/$f" \
+      || { echo "lock chmod lacks inode recheck in $f" >&2; exit 1; }
+  done
+  grep -q '^source = "git+https://github.com/emmaforge/Rust-Aerion' "$ROOT_DIR/Cargo.lock" \
+    || { echo "Cargo.lock aerion git source missing" >&2; exit 1; }
+)
+
+test_audit25_guards() (
+  # M11: IPv6 panel URL spellings normalize identically.
+  assert_equals "$(normalized_panel_api 'https://[2001:db8::1]')" \
+    "$(normalized_panel_api 'https://[2001:db8::1]:0443/')" \
+    "IPv6 panel URL normalization forks instances"
+  assert_equals "https://User:Pass@example.com/x" \
+    "$(normalized_panel_api 'https://User:Pass@EXAMPLE.com:443/x')" \
+    "userinfo must not be lowercased"
+  # L06: empty =value / duplicate flag before --help fails.
+  if bash "$ROOT_DIR/scripts/install.sh" --key= --help >/dev/null 2>&1; then
+    echo "--key= --help unexpectedly succeeded" >&2; exit 1
+  fi
+  if bash "$ROOT_DIR/scripts/install.sh" --version v1 --version v2 --help >/dev/null 2>&1; then
+    echo "duplicate --version before --help unexpectedly succeeded" >&2; exit 1
+  fi
+  # M2: fake pubkey assignment outside the marker block is
+  # refused by the sign parser.
+  local tmp_root
+  tmp_root="$(mktemp -d)"
+  trap 'rm -rf "$tmp_root"' EXIT
+  cp "$ROOT_DIR/scripts/sign-release-assets.sh" "$ROOT_DIR/scripts/install.sh" "$tmp_root/"
+  printf 'f() {\nRSNODE_RELEASE_PUBKEYS+=("%s")\n}\n' "$(printf 'a%.0s' {1..64})" > "$tmp_root/fake.sh"
+  cat "$tmp_root/install.sh" >> "$tmp_root/fake.sh"
+  mv "$tmp_root/fake.sh" "$tmp_root/install.sh"
+  printf '%s  rsnode-v1-linux-amd64.tar.gz\n' "$(printf 'b%.0s' {1..64})" \
+    > "$tmp_root/rsnode-v1-linux-amd64.tar.gz.sha256"
+  if bash "$tmp_root/sign-release-assets.sh" --verify-only --allow-subset \
+      "$tmp_root/rsnode-v1-linux-amd64.tar.gz.sha256" >/dev/null 2>&1; then
+    echo "sign parser accepted fake pubkey assignment" >&2; exit 1
+  fi
+)
+
+test_audit31_guards() (
+  # M31-S1: validate_args refuses --all/--purge with a
+  # selector and install-only flags under --uninstall.
+  local _va
+  for _va in all purge pxboard version health allow-uninstall \
+      install-health install-skip install-allow node-type-triple \
+      target-long; do
+    if (
+      PANEL_API=""; PANEL_KEY=""; PANEL_MACHINE_ID=""; PANEL_NODE_ID=""
+      PANEL_NODE_TYPE=""; PANEL_TYPE="xboard"; UNINSTALL=1
+      REMOVE_ALL=0; PURGE=0; VERSION="latest"; HEALTH_PORT_SET=0
+      NO_SERVICE=0; NO_RESTART=0; SKIP_PANEL_CHECK=0
+      ALLOW_INSECURE_PANEL=0
+      XBOARD_SPECS=(); TARGET_MACHINE_IDS=("1")
+      TARGET_NODE_IDS=(); TARGET_INSTANCE_IDS=()
+      case "$_va" in
+        all) REMOVE_ALL=1 ;;
+        purge) PURGE=1 ;;
+        pxboard) PANEL_TYPE="pxboard"; TARGET_MACHINE_IDS=() ;;
+        version) VERSION="v1.2.3" ;;
+        health) HEALTH_PORT_SET=1; HEALTH_PORT=65530 ;;
+        # audit32 relevance: allow-insecure with no panel
+        # address under uninstall; binding-scoped flags
+        # with no binding under install; node-type next to
+        # a triplet (partial application); overlong target.
+        allow-uninstall) ALLOW_INSECURE_PANEL=1 ;;
+        install-health)
+          UNINSTALL=0; TARGET_MACHINE_IDS=()
+          HEALTH_PORT_SET=1; HEALTH_PORT=65530 ;;
+        install-skip)
+          UNINSTALL=0; TARGET_MACHINE_IDS=(); SKIP_PANEL_CHECK=1 ;;
+        install-allow)
+          UNINSTALL=0; TARGET_MACHINE_IDS=(); ALLOW_INSECURE_PANEL=1 ;;
+        node-type-triple)
+          UNINSTALL=0; TARGET_MACHINE_IDS=()
+          PANEL_API="https://panel.example.com"; PANEL_KEY="tok"
+          PANEL_NODE_ID="1"; PANEL_NODE_TYPE="vless"
+          XBOARD_SPECS=("https://other.example.com|tok|2|xboard|machine|") ;;
+        target-long) TARGET_MACHINE_IDS=("1234567890123456789") ;;
+      esac
+      validate_args
+    ) >/dev/null 2>&1; then
+      echo "validate_args accepted audit31/32 case: $_va" >&2
+      exit 1
+    fi
+  done
+  # audit32 L32-1-3: --version latest under uninstall is
+  # the allowed default spelling.
+  (
+    PANEL_API=""; PANEL_KEY=""; PANEL_MACHINE_ID=""; PANEL_NODE_ID=""
+    PANEL_NODE_TYPE=""; PANEL_TYPE="xboard"; UNINSTALL=1
+    REMOVE_ALL=0; PURGE=0; VERSION="latest"; HEALTH_PORT_SET=0
+    NO_SERVICE=0; NO_RESTART=0; SKIP_PANEL_CHECK=0
+    ALLOW_INSECURE_PANEL=0
+    XBOARD_SPECS=(); TARGET_MACHINE_IDS=("1")
+    TARGET_NODE_IDS=(); TARGET_INSTANCE_IDS=()
+    validate_args
+  ) >/dev/null 2>&1 || {
+    echo "validate_args refused --uninstall --version latest" >&2
+    exit 1
+  }
+
+  local tmp_root stdout_path stderr_path
+  tmp_root="$(mktemp -d)"
+  trap 'rm -rf "$tmp_root"' EXIT
+  stdout_path="$tmp_root/stdout"
+  stderr_path="$tmp_root/stderr"
+
+  # M31-S2/L31-5-2: installer prescan value/combination
+  # failures happen before the lock (lock file absent).
+  local _case
+  for _case in \
+      "--uninstall --all --machine-id 1 --yes" \
+      "--health-port 99999" \
+      "--api https://panel.example.com" \
+      "--all" \
+      "--version ../x" \
+      "--panel-type bogus" \
+      "--uninstall --machine-id abc" \
+      "--machine https://panel.example.com tok 1 --machine https://panel.example.com tok 1" \
+      "--api http://panel.example.com --key tok --machine-id 1" \
+      "--health-port 65530" \
+      "--skip-panel-check" \
+      "--allow-insecure-panel" \
+      "--uninstall --all --allow-insecure-panel --yes" \
+      "--api https://panel.example.com --key --help --machine-id 1" \
+      "--machine https://panel.example.com --help 1" \
+      "--help --bogus-new" \
+      "--bogus-new --help" \
+      "--uninstall --machine-id 1234567890123456789" \
+      "--api https://panel.example.com --key tok --node-id 1 --node-type vless --machine https://other.example.com tok 2"; do
+    rm -f "$tmp_root/lock"
+    # shellcheck disable=SC2086
+    if RSNODE_LOCK_FILE="$tmp_root/lock" \
+        RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fb" \
+        env -u RSNODE_PANEL_KEY bash "$ROOT_DIR/scripts/install.sh" $_case \
+        >"$stdout_path" 2>"$stderr_path"; then
+      echo "installer prescan accepted: $_case" >&2
+      exit 1
+    fi
+    if [[ -e "$tmp_root/lock" ]]; then
+      echo "installer prescan took the lock before refusing: $_case" >&2
+      exit 1
+    fi
+  done
+  if bash "$ROOT_DIR/scripts/upgrade.sh" --version ../x \
+      >"$stdout_path" 2>"$stderr_path"; then
+    echo "upgrade accepted a traversal version" >&2
+    exit 1
+  fi
+
+  # M31-S4/S5 + audit32 M32-1-1/M32-5-1/M32-5-2: guard
+  # passes on the tree and goes red on synchronous
+  # deletion, comment/multi-line-string/heredoc masking,
+  # return/if-false/echo impersonation, bundle polarity
+  # swap, verify-chain deletion, usage drift, unanchored
+  # flags, assignment swaps and =value breakage (mutated
+  # copies in tmp; each guard run is a few seconds).
+  python3 "$ROOT_DIR/scripts/check-installer-guards.py" "$ROOT_DIR" \
+    >"$stdout_path" 2>"$stderr_path" || {
+      echo "installer guards failed on the real tree" >&2
+      cat "$stderr_path" >&2
+      exit 1
+    }
+  local _mut
+  for _mut in sync-delete comment-mask bootstrap-exit bootstrap-callsite \
+      multiline-string heredoc-callsite return-before-exit exec-if-false \
+      bundle-swap verify-delete-all usage-delete-option new-flag-main \
+      all-purge-swap equals-valid-break pattern-multiline help-masks \
+      verify-gut extract-gut bundle-gut resolve-pin-break sig-url-host \
+      curl-hardening usage-dead-heredoc upgrade-flag-delete \
+      arith-hide-bogus numeric-heredoc-callsite; do
+    local mut_root="$tmp_root/mut-$_mut"
+    mkdir -p "$mut_root/scripts/lib"
+    cp "$ROOT_DIR/scripts/install.sh" "$ROOT_DIR/scripts/install-openrc.sh" \
+      "$ROOT_DIR/scripts/upgrade.sh" "$ROOT_DIR/scripts/sign-release-assets.sh" \
+      "$mut_root/scripts/"
+    cp "$ROOT_DIR/scripts/lib/install-common.sh" "$mut_root/scripts/lib/"
+    python3 - "$mut_root" "$_mut" <<'PYEOF'
+import pathlib, re, sys
+root, mut = pathlib.Path(sys.argv[1]), sys.argv[2]
+files = [root / "scripts/install.sh", root / "scripts/install-openrc.sh",
+         root / "scripts/upgrade.sh", root / "scripts/lib/install-common.sh"]
+if mut == "sync-delete":
+    for f in (files[0], files[1], files[3]):
+        f.write_text(f.read_text().replace("--health-port", "--health-pxrt"))
+elif mut == "comment-mask":
+    for f in (files[0], files[1]):
+        s = f.read_text().replace("|--health-port", "")
+        s = s.replace("bootstrap_args_only() {",
+                      "bootstrap_args_only() {\n  # --health-port)")
+        f.write_text(s)
+    files[3].write_text(files[3].read_text().replace("|--health-port", ""))
+elif mut == "bootstrap-exit":
+    for f in files[:3]:
+        s = f.read_text()
+        i = s.index('if [[ -n "${RSNODE_BOOTSTRAPPED:-}" ]]')
+        j = s.index("exit 1", i)
+        f.write_text(s[:j] + "true #" + s[j + 6:])
+elif mut == "bootstrap-callsite":
+    for f in files[:3]:
+        s = f.read_text()
+        idx = s.rindex('bootstrap_release "$@"')
+        start = s.rindex("\n", 0, idx) + 1
+        end = s.index("\n", idx)
+        f.write_text(s[:start] + s[end + 1:])
+elif mut == "multiline-string":
+    for f in files[:3]:
+        s = f.read_text()
+        i = s.index('if [[ -n "${RSNODE_BOOTSTRAPPED:-}" ]]')
+        j = s.index("exit 1", i)
+        fake = '_fake="\nexit 1\nfi\n"\n        true #'
+        f.write_text(s[:j] + fake + s[j + 6:])
+elif mut == "heredoc-callsite":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace(
+            '  bootstrap_args_only "$@"\n  bootstrap_release "$@"\n}',
+            '  bootstrap_args_only "$@"\n  cat <<\'EOF\'\n'
+            'bootstrap_release "$@"\nEOF\n}', 1)
+        f.write_text(s)
+elif mut == "return-before-exit":
+    for f in files[:3]:
+        s = f.read_text()
+        s = s.replace("    exit 1\n  fi\n  need_cmd curl",
+                      "    return 0\n    exit 1\n  fi\n  need_cmd curl", 1)
+        f.write_text(s)
+elif mut == "exec-if-false":
+    for f in files[:3]:
+        s = f.read_text()
+        s = s.replace(
+            '  RSNODE_BOOTSTRAPPED=1 RSNODE_BOOTSTRAP_TMP_ROOT="$TMP_ROOT"'
+            ' exec bash "$bundle_script" "$@"\n}',
+            '  if false; then\n'
+            '    RSNODE_BOOTSTRAPPED=1'
+            ' RSNODE_BOOTSTRAP_TMP_ROOT="$TMP_ROOT"'
+            ' exec bash "$bundle_script" "$@"\n  fi\n}', 1)
+        f.write_text(s)
+elif mut == "bundle-swap":
+    f = files[0]
+    s = f.read_text()
+    s = s.replace('printf \'%s\\n\' "$1/install-openrc.sh"',
+                  'printf \'%s\\n\' "$1/install.sh"', 1)
+    idx = s.rindex('printf \'%s\\n\' "$1/install.sh"')
+    s = (s[:idx] + 'printf \'%s\\n\' "$1/install-openrc.sh"'
+         + s[idx + len('printf \'%s\\n\' "$1/install.sh"'):])
+    f.write_text(s)
+elif mut == "verify-delete-all":
+    for f in files[:3]:
+        s = f.read_text()
+        i = s.index("  verify_release_signature ")
+        j = s.index("\n", i)
+        f.write_text(s[:i] + "  true" + s[j:])
+elif mut == "usage-delete-option":
+    for f in files[:2]:
+        lines = [l for l in f.read_text().splitlines(True)
+                 if not l.startswith("  --health-port ")]
+        s = "".join(lines)
+        s = s.replace("--uninstall --all",
+                      "--uninstall --all --health-port 65530", 1)
+        f.write_text(s)
+elif mut == "new-flag-main":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace("main() {\n",
+                      'main() {\n  if [[ "${1:-}" == "--bogus-new" ]];'
+                      ' then return 0; fi\n', 1)
+        f.write_text(s)
+elif mut == "all-purge-swap":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace("--all) remove_all=1 ;;", "--all) purge=1 ;;")
+        s = s.replace("--purge) purge=1 ;;", "--purge) remove_all=1 ;;")
+        f.write_text(s)
+    s = files[3].read_text()
+    s = s.replace("--all) REMOVE_ALL=1 ;;", "--all) PURGE=1 ;;")
+    s = s.replace("--purge) PURGE=1 ;;", "--purge) REMOVE_ALL=1 ;;")
+    files[3].write_text(s)
+elif mut == "equals-valid-break":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace(
+            "      --prefix=*|--config-dir=*|--state-dir=*|--log-dir=*|"
+            "--run-dir=*|--openrc-dir=*|--api=*|--panel-type=*|--key=*|"
+            "--machine-id=*|--node-id=*|--node-type=*|--instance-id=*|"
+            "--health-port=*)\n        if [[ -z \"${1#*=}\" ]]; then",
+            "      --health-port=*)\n"
+            "        echo \"Unknown argument: $1\" >&2\n"
+            "        exit 1\n        ;;\n"
+            "      --prefix=*|--config-dir=*|--state-dir=*|--log-dir=*|"
+            "--run-dir=*|--openrc-dir=*|--api=*|--panel-type=*|--key=*|"
+            "--machine-id=*|--node-id=*|--node-type=*|--instance-id=*)\n"
+            "        if [[ -z \"${1#*=}\" ]]; then", 1)
+        f.write_text(s)
+elif mut == "pattern-multiline":
+    for f in files[:2]:
+        s = f.read_text().replace("|--health-port", "", 1)
+        s = s.replace("bootstrap_args_only() {",
+                      'bootstrap_args_only() {\n  local _fake="\n'
+                      '--health-port)\n"\n  : "$_fake"', 1)
+        f.write_text(s)
+elif mut == "help-masks":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace("        help_seen=1\n        ;;",
+                      "        return 0\n        ;;", 1)
+        f.write_text(s)
+# audit33: implementation-body gutting in ALL copies must
+# go red on the guard's true probes (not just the diff).
+elif mut in ("verify-gut", "extract-gut", "bundle-gut"):
+    fn = {"verify-gut": "verify_release_signature",
+          "extract-gut": "extract_release_archive",
+          "bundle-gut": "bundle_layout_ok"}[mut]
+    for f in files[:3]:
+        lines = f.read_text().splitlines(True)
+        out, skipping = [], False
+        for line in lines:
+            if line.startswith(fn + "() {"):
+                out.append(line)
+                out.append("  return 0\n")
+                skipping = True
+                continue
+            if skipping:
+                if line.rstrip("\n") == "}":
+                    out.append(line)
+                    skipping = False
+                continue
+            out.append(line)
+        f.write_text("".join(out))
+elif mut == "resolve-pin-break":
+    for f in files[:3]:
+        s = f.read_text()
+        s = s.replace('if [[ "$VERSION" != "latest" ]]; then',
+                      'if [[ "$VERSION" == "never" ]]; then', 1)
+        f.write_text(s)
+elif mut == "sig-url-host":
+    for f in files[:3]:
+        s = f.read_text()
+        s = s.replace(
+            '"https://github.com/${REPOSITORY}/releases/download/${tag}/${package_name}.tar.gz.sha256.sig"',
+            '"https://evil.example.com/${package_name}.tar.gz.sha256.sig"', 1)
+        f.write_text(s)
+elif mut == "curl-hardening":
+    for f in files[:3]:
+        s = f.read_text()
+        s = s.replace("--proto-redir '=https' ", "", 1)
+        s = s.replace("--max-filesize 1073741824 ", "", 1)
+        f.write_text(s)
+elif mut == "usage-dead-heredoc":
+    for f in files[:2]:
+        lines = [l for l in f.read_text().splitlines(True)
+                 if not l.startswith("  --health-port ")]
+        s = "".join(lines)
+        s = s.replace("usage() {\n",
+                      "usage() {\n  local _dead=\"\n"
+                      "  --health-port <port>\n\"\n"
+                      "  : \"$_dead\"\n", 1)
+        f.write_text(s)
+elif mut == "upgrade-flag-delete":
+    f = files[2]
+    s = f.read_text().replace("--no-restart", "--no-rxstart")
+    f.write_text(s)
+elif mut == "arith-hide-bogus":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace("main() {\n",
+                      "main() {\n  ((1<<true))\n"
+                      '  if [[ "${1:-}" == "--bogus-new" ]];'
+                      " then return 0; fi\n", 1)
+        f.write_text(s)
+elif mut == "numeric-heredoc-callsite":
+    for f in files[:2]:
+        s = f.read_text()
+        s = s.replace(
+            '  bootstrap_args_only "$@"\n  bootstrap_release "$@"\n}',
+            '  bootstrap_args_only "$@"\n  cat <<123\n'
+            'bootstrap_release "$@"\n123\n}', 1)
+        f.write_text(s)
+PYEOF
+    if python3 "$ROOT_DIR/scripts/check-installer-guards.py" "$mut_root" \
+        >"$stdout_path" 2>"$stderr_path"; then
+      echo "installer guard stayed green on mutation: $_mut" >&2
+      exit 1
+    fi
+  done
+
+  # Lock: hardlink victim mode untouched; an owned past
+  # deadline fails fast instead of a fresh full wait.
+  eval "$(awk '/^acquire_install_lock\(\) \{/{p=1} p{print} p&&/^\}/{exit}' \
+    "$ROOT_DIR/scripts/install.sh")"
+  echo victim > "$tmp_root/victim"
+  chmod 644 "$tmp_root/victim"
+  ln "$tmp_root/victim" "$tmp_root/lock-hard"
+  (
+    export RSNODE_LOCK_FILE="$tmp_root/lock-hard"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fallback"
+    export RSNODE_LOCK_WAIT=0
+    unset RSNODE_INSTALL_LOCK_HELD _RSNODE_LOCK_DEADLINE \
+      _RSNODE_LOCK_DEADLINE_OWNED
+    acquire_install_lock
+  ) 2>"$stderr_path" || {
+    echo "hardlink lock did not fall back" >&2
+    exit 1
+  }
+  assert_equals "644" "$(stat -c %a "$tmp_root/victim")" \
+    "hardlink victim mode was chmodded"
+  # audit32 L32-1-1: an owned wide-mode lock file is
+  # tightened to 600 (through fd 9 after the inode
+  # recheck; the path is never chmodded in the fd branch).
+  echo x > "$tmp_root/lock-wide"
+  chmod 644 "$tmp_root/lock-wide"
+  (
+    export RSNODE_LOCK_FILE="$tmp_root/lock-wide"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fallback"
+    export RSNODE_LOCK_WAIT=0
+    unset RSNODE_INSTALL_LOCK_HELD _RSNODE_LOCK_DEADLINE \
+      _RSNODE_LOCK_DEADLINE_OWNED
+    acquire_install_lock
+  ) 2>"$stderr_path" || {
+    echo "wide lock file was not acquired" >&2
+    cat "$stderr_path" >&2
+    exit 1
+  }
+  assert_equals "600" "$(stat -c %a "$tmp_root/lock-wide")" \
+    "wide lock file was not tightened to 600"
+  echo x > "$tmp_root/lock-held"
+  chmod 600 "$tmp_root/lock-held"
+  flock "$tmp_root/lock-held" sleep 5 &
+  local _holder=$!
+  sleep 1
+  local _start _elapsed
+  _start="$(date +%s)"
+  if (
+    export RSNODE_LOCK_FILE="$tmp_root/lock-held"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fb2"
+    export RSNODE_LOCK_WAIT=30
+    unset RSNODE_INSTALL_LOCK_HELD
+    export _RSNODE_LOCK_DEADLINE=$(( $(date +%s) - 10 ))
+    export _RSNODE_LOCK_DEADLINE_OWNED=1
+    acquire_install_lock
+  ) 2>"$stderr_path"; then
+    echo "owned past deadline acquired a held lock" >&2
+    kill "$_holder" 2>/dev/null || true
+    exit 1
+  fi
+  _elapsed=$(( $(date +%s) - _start ))
+  kill "$_holder" 2>/dev/null || true
+  wait "$_holder" 2>/dev/null || true
+  if [[ "$_elapsed" -ge 3 ]]; then
+    echo "owned past deadline waited ${_elapsed}s instead of failing fast" >&2
+    exit 1
+  fi
+
+  # audit32 M32-5-3: uninstall selectors are a union. An
+  # id selector plus a same-id triplet for another panel
+  # removes both the exact instance and the id glob; the
+  # glob is skipped only when the id is the --api binding
+  # component itself. Repeated selectors de-duplicate.
+  eval "$(awk '/^uninstall\(\) \{/{p=1} p{print} p&&/^\}/{exit}' \
+    "$ROOT_DIR/scripts/install.sh")"
+  run_uninstall_case() {
+    (
+      require_linux() { :; }
+      prepare_legacy_uninstall_paths() { :; }
+      binding_instance_id() { echo "$4-$2-hash"; }
+      remove_single_node() { echo "SINGLE:$1"; }
+      remove_machine_instances() { echo "GLOB-M:$1"; }
+      remove_node_instances() { echo "GLOB-N:$1"; }
+      systemctl() { :; }
+      REMOVE_ALL=0; PURGE=0; ASSUME_YES=1
+      PANEL_API=""; PANEL_KEY=""; PANEL_MACHINE_ID=""; PANEL_NODE_ID=""
+      TARGET_MACHINE_IDS=(); TARGET_NODE_IDS=(); TARGET_INSTANCE_IDS=()
+      XBOARD_SPECS=()
+      eval "$1"
+      uninstall
+    )
+  }
+  run_uninstall_case '
+    TARGET_MACHINE_IDS=("1")
+    XBOARD_SPECS=("https://b.example.com|tok|1|xboard|machine|")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_contains "SINGLE:machine-1-hash" "$stdout_path" \
+    "union uninstall lost the exact triplet instance"
+  assert_contains "GLOB-M:1" "$stdout_path" \
+    "union uninstall swallowed --machine-id glob next to triplet"
+  run_uninstall_case '
+    TARGET_NODE_IDS=("1")
+    XBOARD_SPECS=("https://b.example.com|tok|1|xboard|node|")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_contains "GLOB-N:1" "$stdout_path" \
+    "union uninstall swallowed --node-id glob next to triplet"
+  run_uninstall_case '
+    PANEL_API="https://a.example.com"; PANEL_KEY="tok"
+    PANEL_MACHINE_ID="1"; TARGET_MACHINE_IDS=("1")
+    XBOARD_SPECS=("https://a.example.com|tok|1|xboard|machine|")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_contains "SINGLE:machine-1-hash" "$stdout_path" \
+    "api-binding uninstall lost the exact instance"
+  if grep -q "GLOB-M" "$stdout_path"; then
+    echo "api-binding uninstall widened to the id glob" >&2
+    exit 1
+  fi
+  run_uninstall_case '
+    TARGET_MACHINE_IDS=("1" "1")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_equals "1" "$(grep -c 'GLOB-M:1' "$stdout_path")" \
+    "repeated --machine-id globbed more than once"
+
+  # Manager entries: prevalidate/service/block/bind/config
+  # refusals happen before the lock; help short-circuits.
+  PREFIX="$tmp_root/prefix"
+  CONFIG_DIR="$tmp_root/config"
+  STATE_DIR="$tmp_root/state"
+  LOG_DIR="$tmp_root/log"
+  RUN_DIR="$tmp_root/run"
+  OPENRC_DIR="$tmp_root/openrc"
+  SERVICE_NAME="rsnode"
+  LEGACY_SERVICE_NAME="rsnode-anytls"
+  install -d "$CONFIG_DIR/machines" "$STATE_DIR" "$LOG_DIR" "$RUN_DIR" \
+    "$OPENRC_DIR" "$tmp_root/fakebin"
+  cat > "$CONFIG_DIR/machines/1-123456789.toml" <<'TOML'
+health_port = 65531
+[panel]
+type = "xboard"
+api = "https://panel.example.com"
+key = "secret-key"
+machine_id = 1
+TOML
+  touch "$OPENRC_DIR/rsnode-1-123456789"
+  local _cmd
+  for _cmd in rc-service rc-update start-stop-daemon journalctl systemctl; do
+    make_fake_command "$tmp_root/fakebin/$_cmd" \
+      "#!/usr/bin/env bash
+echo \"$_cmd \$*\" >> \"$tmp_root/svc.log\""
+  done
+  : > "$tmp_root/svc.log"
+  install_management_support "$ROOT_DIR/scripts"
+  make_fake_binary_stub "$PREFIX/lib/rsnode/rsnode"
+  for _cmd in install.sh install-openrc.sh upgrade.sh; do
+    make_fake_command "$PREFIX/lib/rsnode/$_cmd" \
+      "#!/usr/bin/env bash
+echo \"helper-$_cmd \$*\""
+  done
+  run_mgr() {
+    PATH="$tmp_root/fakebin:$PATH" \
+      RSNODE_SYSTEMD_RUNTIME_DIR="$tmp_root/no-systemd" \
+      RSNODE_LOCK_FILE="$tmp_root/mgr.lock" \
+      RSNODE_LOCK_FALLBACK_FILE="$tmp_root/mgr-fb.lock" \
+      env -u RSNODE_PANEL_KEY -u RSNODE_INSTALL_LOCK_HELD \
+      "$PREFIX/bin/rsnode" "$@"
+  }
+  local _mgr_case
+  for _mgr_case in \
+      "uninstall --all --machine-id 1 --yes" \
+      "uninstall --machine-id abc" \
+      "uninstall --api https://panel.example.com" \
+      "uninstall --version v1 --yes" \
+      "update --version ../x" \
+      "start no-such-selector" \
+      "enable no-such-selector" \
+      "block-ads no-such on" \
+      "update-ads no-such" \
+      "bind add-node --panel-url https://panel.example.com --token tok --node-id 5 --node-type=" \
+      "bind add-node --panel-url http://panel.example.com --token tok --node-id 5" \
+      "config init --mode standalone --protocol bogusproto --server-port 443 --uuid 11111111-2222-3333-4444-555555555555" \
+      "config init --mode node --panel-url http://panel.example.com --token tok --node-id 5" \
+      "uninstall --all --allow-insecure-panel --yes" \
+      "uninstall --api https://panel.example.com --key --help --machine-id 1" \
+      "uninstall --machine https://panel.example.com --help 1" \
+      "uninstall --machine-id 1234567890123456789" \
+      "start bogus --help" \
+      "service status bogus --help" \
+      "block-ads bogus --help" \
+      "health bogus --help" \
+      "list --bogus --help" \
+      "bind add-node --panel-url https://panel.example.com --token --help --node-id 5"; do
+    rm -f "$tmp_root/mgr.lock"
+    # shellcheck disable=SC2086
+    if run_mgr $_mgr_case >"$stdout_path" 2>"$stderr_path"; then
+      echo "manager accepted audit31/32 case: $_mgr_case" >&2
+      exit 1
+    fi
+    if [[ -e "$tmp_root/mgr.lock" ]]; then
+      echo "manager took the lock before refusing: $_mgr_case" >&2
+      exit 1
+    fi
+  done
+  local _help_case
+  for _help_case in \
+      "start --help" "service --help" "health --help" "list --help" \
+      "instance --help" "bind add-node --help" "config --help" \
+      "block-ads --help" "update-ads --help" "log --help"; do
+    # shellcheck disable=SC2086
+    run_mgr $_help_case >"$stdout_path" 2>"$stderr_path" || {
+      echo "manager help failed: $_help_case" >&2
+      cat "$stderr_path" >&2
+      exit 1
+    }
+    assert_contains "Usage: rsnode" "$stdout_path" \
+      "manager help missing usage: $_help_case"
+  done
+  run_mgr uninstall --machine-id 1 --yes >"$stdout_path" 2>"$stderr_path"
+  assert_contains "--uninstall --machine-id 1 --yes" "$stdout_path" \
+    "targeted uninstall did not dispatch"
+  # audit32: --version latest and --abc binding keys are
+  # legitimate uninstall spellings and must dispatch.
+  run_mgr uninstall --version latest --machine-id 1 --yes \
+    >"$stdout_path" 2>"$stderr_path"
+  assert_contains "--uninstall --version latest --machine-id 1 --yes" \
+    "$stdout_path" "uninstall --version latest did not dispatch"
+  run_mgr uninstall --api https://panel.example.com --key --abc \
+    --machine-id 1 --yes >"$stdout_path" 2>"$stderr_path"
+  assert_contains "--key --abc" "$stdout_path" \
+    "uninstall --key --abc did not dispatch"
+  run_mgr uninstall --machine https://panel.example.com --abc 1 --yes \
+    >"$stdout_path" 2>"$stderr_path"
+  assert_contains "--machine https://panel.example.com --abc 1" \
+    "$stdout_path" "uninstall triplet --abc key did not dispatch"
+  # audit32 L32-5-4: empty service selector is the same
+  # loud error as start "".
+  if run_mgr service status "" >"$stdout_path" 2>"$stderr_path"; then
+    echo "manager accepted service status empty selector" >&2
+    exit 1
+  fi
+  assert_contains "empty selector" "$stderr_path" \
+    "service status empty selector error caliber drift"
+  # audit33 L33-5-2/L33-5-3: explicit empty selector must
+  # not widen to all instances; bind help must not mask
+  # relevance/value errors; token-env duplicates refuse.
+  if run_mgr block-ads "" on >"$stdout_path" 2>"$stderr_path"; then
+    echo "manager accepted block-ads empty selector" >&2; exit 1
+  fi
+  assert_contains "empty selector" "$stderr_path" \
+    "block-ads empty selector error drift"
+  if run_mgr block-rules "" ads on >"$stdout_path" 2>"$stderr_path"; then
+    echo "manager accepted block-rules empty selector" >&2; exit 1
+  fi
+  assert_contains "empty selector" "$stderr_path" \
+    "block-rules empty selector error drift"
+  if run_mgr update-ads "" >"$stdout_path" 2>"$stderr_path"; then
+    echo "manager accepted update-ads empty selector" >&2; exit 1
+  fi
+  assert_contains "empty selector" "$stderr_path" \
+    "update-ads empty selector error drift"
+  if run_mgr bind remove --token x --help \
+      >"$stdout_path" 2>"$stderr_path"; then
+    echo "bind remove --token --help masked relevance" >&2; exit 1
+  fi
+  if run_mgr bind add-node --panel-url notaurl --help \
+      >"$stdout_path" 2>"$stderr_path"; then
+    echo "bind add-node bad panel-url --help masked value" >&2; exit 1
+  fi
+  if run_mgr bind add-node --panel-url https://panel.example.com \
+      --token tok --node-id 5 --node-type --help \
+      >"$stdout_path" 2>"$stderr_path"; then
+    echo "bind --node-type --help accepted as type" >&2; exit 1
+  fi
+  export BIND_TOKEN33=tok-a BIND_TOKEN33_B=tok-b
+  if run_mgr bind add-node --panel-url https://panel.example.com \
+      --token-env BIND_TOKEN33 --token-env BIND_TOKEN33_B \
+      --node-id 5 >"$stdout_path" 2>"$stderr_path"; then
+    echo "bind repeated --token-env last-won" >&2; exit 1
+  fi
+  if run_mgr bind add-node --panel-url https://panel.example.com \
+      --token tok --token-env BIND_TOKEN33 \
+      --node-id 5 >"$stdout_path" 2>"$stderr_path"; then
+    echo "bind --token plus --token-env last-won" >&2; exit 1
+  fi
+  unset BIND_TOKEN33 BIND_TOKEN33_B
+  # Legitimate help still shows usage.
+  run_mgr block-ads --help >"$stdout_path" 2>"$stderr_path" || {
+    echo "block-ads --help failed" >&2; exit 1; }
+  run_mgr update-ads --help >"$stdout_path" 2>"$stderr_path" || {
+    echo "update-ads --help failed" >&2; exit 1; }
+  run_mgr bind add-node --help >"$stdout_path" 2>"$stderr_path" || {
+    echo "bind add-node --help failed" >&2; exit 1; }
+  run_mgr start 1-123456789 >"$stdout_path" 2>"$stderr_path"
+  assert_contains "rc-service rsnode-1-123456789 start" "$tmp_root/svc.log" \
+    "valid start did not dispatch"
+)
+
+test_audit33_guards() (
+  # audit33: upgrade/package help masking, binding-id
+  # first-model union, drift script (release path), lock
+  # chmod/deadline failure semantics.
+  local tmp_root stdout_path stderr_path
+  tmp_root="$(mktemp -d)"
+  trap 'rm -rf "$tmp_root"' EXIT
+  stdout_path="$tmp_root/stdout"
+  stderr_path="$tmp_root/stderr"
+
+  local _case
+  for _case in \
+      "upgrade.sh --help --bogus-new" \
+      "upgrade.sh --bogus-new --help" \
+      "upgrade.sh --help --help" \
+      "upgrade.sh -h --help" \
+      "upgrade.sh --help --version" \
+      "upgrade.sh --help --version ../x" \
+      "upgrade.sh --help --no-restart=x" \
+      "package-release-bundle.sh --help --bogus-new" \
+      "package-release-bundle.sh --bogus-new --help" \
+      "package-release-bundle.sh --help --help" \
+      "package-release-bundle.sh --help --release-tag" \
+      "package-release-bundle.sh --help --release-tag ../x" \
+      "package-release-bundle.sh --help --target x86_64-unknown-linux-gnu --asset-suffix linux-arm64" \
+      "install.sh --api https://panel.example.com --key tok --node-id 1 --node-type --help" \
+      "install.sh --uninstall --api https://panel.example.com --key tok --machine-id 1 --machine-id 2 --machine https://panel.example.com tok 1 --yes"; do
+    # shellcheck disable=SC2086
+    if env -u RSNODE_PANEL_KEY bash "$ROOT_DIR/scripts/"$_case \
+        >"$stdout_path" 2>"$stderr_path"; then
+      echo "audit33 help/binding case accepted: $_case" >&2
+      exit 1
+    fi
+  done
+  # Valid help spellings still show usage.
+  bash "$ROOT_DIR/scripts/upgrade.sh" --help \
+    >"$stdout_path" 2>"$stderr_path" || {
+    echo "upgrade --help failed" >&2; exit 1; }
+  assert_contains "Usage: upgrade.sh" "$stdout_path" \
+    "upgrade --help missing usage"
+  PREFIX=relative bash "$ROOT_DIR/scripts/upgrade.sh" --help \
+    >"$stdout_path" 2>"$stderr_path" || {
+    echo "PREFIX=relative upgrade --help failed" >&2; exit 1; }
+  assert_contains "Usage: upgrade.sh" "$stdout_path" \
+    "relative-env upgrade --help missing usage"
+  if PREFIX=relative bash "$ROOT_DIR/scripts/upgrade.sh" \
+      >"$stdout_path" 2>"$stderr_path"; then
+    echo "PREFIX=relative upgrade without help accepted" >&2
+    exit 1
+  fi
+  bash "$ROOT_DIR/scripts/package-release-bundle.sh" --help \
+    >"$stdout_path" 2>"$stderr_path" || {
+    echo "package --help failed" >&2; exit 1; }
+  assert_contains "Usage: package-release-bundle.sh" \
+    "$stdout_path" "package --help missing usage"
+  # Empty values are missing values, help or not.
+  local _empty_flag
+  for _empty_flag in --release-tag --target --asset-suffix; do
+    if bash "$ROOT_DIR/scripts/package-release-bundle.sh" \
+        "$_empty_flag" "" --help \
+        >"$stdout_path" 2>"$stderr_path"; then
+      echo "package $_empty_flag empty value masked by help" >&2
+      exit 1
+    fi
+    assert_contains "$_empty_flag requires a value." \
+      "$stderr_path" "package empty value error drift"
+  done
+  # Binding-first union spellings pass prescan (refused
+  # later only by the lock/layout, so use --help to stop
+  # after validation): repeated binding id and a triplet
+  # matching the glob id are not duplicates.
+  env -u RSNODE_PANEL_KEY bash "$ROOT_DIR/scripts/install.sh" \
+    --uninstall --api https://panel.example.com --key tok \
+    --machine-id 1 --machine-id 1 --yes --help \
+    >"$stdout_path" 2>"$stderr_path" || {
+    echo "repeated binding id union spelling refused" >&2
+    cat "$stderr_path" >&2; exit 1; }
+  env -u RSNODE_PANEL_KEY bash "$ROOT_DIR/scripts/install.sh" \
+    --uninstall --api https://panel.example.com --key tok \
+    --machine-id 2 --machine-id 1 \
+    --machine https://panel.example.com tok 1 --yes --help \
+    >"$stdout_path" 2>"$stderr_path" || {
+    echo "triplet matching glob id refused" >&2
+    cat "$stderr_path" >&2; exit 1; }
+
+  # Uninstall union attribution follows the first id.
+  eval "$(awk '/^uninstall\(\) \{/{p=1} p{print} p&&/^\}/{exit}' \
+    "$ROOT_DIR/scripts/install.sh")"
+  run_uninstall_case33() {
+    (
+      require_linux() { :; }
+      prepare_legacy_uninstall_paths() { :; }
+      binding_instance_id() { echo "$4-$2-hash"; }
+      remove_single_node() { echo "SINGLE:$1"; }
+      remove_machine_instances() { echo "GLOB-M:$1"; }
+      remove_node_instances() { echo "GLOB-N:$1"; }
+      systemctl() { :; }
+      REMOVE_ALL=0; PURGE=0; ASSUME_YES=1
+      PANEL_API="https://a.example.com"; PANEL_KEY="tok"
+      PANEL_MACHINE_ID=""; PANEL_NODE_ID=""
+      TARGET_MACHINE_IDS=(); TARGET_NODE_IDS=()
+      TARGET_INSTANCE_IDS=(); XBOARD_SPECS=()
+      eval "$1"
+      uninstall
+    )
+  }
+  # --machine-id 1 --machine-id 1 with binding A/1: exact
+  # plus glob (the previously inexpressible union).
+  run_uninstall_case33 '
+    PANEL_MACHINE_ID="1"; TARGET_MACHINE_IDS=("1" "1")
+    XBOARD_SPECS=("https://a.example.com|tok|1|xboard|machine|")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_contains "SINGLE:machine-1-hash" "$stdout_path" \
+    "union repeat lost exact instance"
+  assert_equals "1" "$(grep -c 'GLOB-M:1' "$stdout_path")" \
+    "union repeat did not glob exactly once"
+  # First id binds, second globs, in either order.
+  run_uninstall_case33 '
+    PANEL_MACHINE_ID="1"; TARGET_MACHINE_IDS=("1" "2")
+    XBOARD_SPECS=("https://a.example.com|tok|1|xboard|machine|")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_contains "GLOB-M:2" "$stdout_path" \
+    "binding-first 1,2 lost glob 2"
+  if grep -q "GLOB-M:1" "$stdout_path"; then
+    echo "binding-first 1,2 widened to glob 1" >&2; exit 1
+  fi
+  run_uninstall_case33 '
+    PANEL_MACHINE_ID="2"; TARGET_MACHINE_IDS=("2" "1")
+    XBOARD_SPECS=("https://a.example.com|tok|2|xboard|machine|")
+  ' >"$stdout_path" 2>"$stderr_path"
+  assert_contains "SINGLE:machine-2-hash" "$stdout_path" \
+    "binding-first 2,1 lost exact 2"
+  assert_contains "GLOB-M:1" "$stdout_path" \
+    "binding-first 2,1 lost glob 1"
+  if grep -q "GLOB-M:2" "$stdout_path"; then
+    echo "binding-first 2,1 widened to glob 2" >&2; exit 1
+  fi
+
+  # Drift script: passes on the tree, red on single-copy
+  # gutting and on eval/source additions (release path).
+  bash "$ROOT_DIR/scripts/check-bootstrap-drift.sh" "$ROOT_DIR" \
+    >"$stdout_path" 2>"$stderr_path" || {
+    echo "bootstrap drift checks failed on the real tree" >&2
+    cat "$stderr_path" >&2; exit 1; }
+  local _drift_mut
+  for _drift_mut in single-verify-gut eval-add source-add; do
+    local mut_root="$tmp_root/drift-$_drift_mut"
+    mkdir -p "$mut_root/scripts/lib" "$mut_root/.github/workflows"
+    cp "$ROOT_DIR/scripts/install.sh" \
+      "$ROOT_DIR/scripts/install-openrc.sh" \
+      "$ROOT_DIR/scripts/upgrade.sh" \
+      "$ROOT_DIR/scripts/sign-release-assets.sh" \
+      "$mut_root/scripts/"
+    cp "$ROOT_DIR/scripts/lib/install-common.sh" \
+      "$mut_root/scripts/lib/"
+    cp "$ROOT_DIR/.github/workflows/release.yml" \
+      "$mut_root/.github/workflows/"
+    case "$_drift_mut" in
+      single-verify-gut)
+        python3 - "$mut_root/scripts/install.sh" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = p.read_text().splitlines(True)
+out, skipping = [], False
+for line in lines:
+    if line.startswith("verify_release_signature() {"):
+        out.append(line); out.append("  return 0\n")
+        skipping = True; continue
+    if skipping:
+        if line.rstrip("\n") == "}":
+            out.append(line); skipping = False
+        continue
+    out.append(line)
+p.write_text("".join(out))
+PYEOF
+        ;;
+      eval-add)
+        printf '\neval "echo pwned"\n' >> "$mut_root/scripts/upgrade.sh"
+        ;;
+      source-add)
+        printf '\nsource /tmp/evil.sh\n' >> "$mut_root/scripts/upgrade.sh"
+        ;;
+    esac
+    if bash "$ROOT_DIR/scripts/check-bootstrap-drift.sh" \
+        "$mut_root" >"$stdout_path" 2>"$stderr_path"; then
+      echo "drift checks stayed green on mutation: $_drift_mut" >&2
+      exit 1
+    fi
+  done
+
+  # Lock: chmod failure rotates to a tight inode;
+  # chmod+mv failure refuses loudly instead of holding a
+  # wide lock; a huge preset deadline is discarded.
+  eval "$(awk '/^acquire_install_lock\(\) \{/{p=1} p{print} p&&/^\}/{exit}' \
+    "$ROOT_DIR/scripts/install.sh")"
+  echo x > "$tmp_root/lock-chmod"
+  chmod 644 "$tmp_root/lock-chmod"
+  (
+    chmod() { return 1; }
+    export RSNODE_LOCK_FILE="$tmp_root/lock-chmod"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fb33"
+    export RSNODE_LOCK_WAIT=0
+    unset RSNODE_INSTALL_LOCK_HELD _RSNODE_LOCK_DEADLINE \
+      _RSNODE_LOCK_DEADLINE_OWNED
+    acquire_install_lock
+  ) 2>"$stderr_path" || {
+    echo "chmod-failure lock did not rotate/acquire" >&2
+    cat "$stderr_path" >&2; exit 1; }
+  assert_equals "600" "$(stat -c %a "$tmp_root/lock-chmod")" \
+    "chmod-failure lock not rotated to a 600 inode"
+  assert_contains "could not tighten" "$stderr_path" \
+    "chmod failure was silent"
+  echo x > "$tmp_root/lock-wide-held"
+  chmod 644 "$tmp_root/lock-wide-held"
+  if (
+    chmod() { return 1; }
+    mv() { return 1; }
+    export RSNODE_LOCK_FILE="$tmp_root/lock-wide-held"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fb33"
+    export RSNODE_LOCK_WAIT=0
+    unset RSNODE_INSTALL_LOCK_HELD _RSNODE_LOCK_DEADLINE \
+      _RSNODE_LOCK_DEADLINE_OWNED
+    acquire_install_lock
+  ) 2>"$stderr_path"; then
+    echo "wide lock held despite failed rotation" >&2
+    exit 1
+  fi
+  assert_contains "wide lock" "$stderr_path" \
+    "wide-lock refusal not reported"
+  echo x > "$tmp_root/lock-deadline33"
+  chmod 600 "$tmp_root/lock-deadline33"
+  flock "$tmp_root/lock-deadline33" sleep 2 &
+  local _holder33=$!
+  sleep 1
+  local _start33 _elapsed33
+  _start33="$(date +%s)"
+  (
+    export RSNODE_LOCK_FILE="$tmp_root/lock-deadline33"
+    export RSNODE_LOCK_FALLBACK_FILE="$tmp_root/lock-fb33"
+    export RSNODE_LOCK_WAIT=10
+    unset RSNODE_INSTALL_LOCK_HELD
+    export _RSNODE_LOCK_DEADLINE=9999999999999999999
+    export _RSNODE_LOCK_DEADLINE_OWNED=1
+    acquire_install_lock
+  ) 2>"$stderr_path" || {
+    echo "huge preset deadline did not wait/acquire" >&2
+    cat "$stderr_path" >&2
+    kill "$_holder33" 2>/dev/null || true
+    exit 1; }
+  _elapsed33=$(( $(date +%s) - _start33 ))
+  kill "$_holder33" 2>/dev/null || true
+  wait "$_holder33" 2>/dev/null || true
+  if [[ "$_elapsed33" -lt 1 ]]; then
+    echo "huge preset deadline read as expired (no wait)" >&2
+    exit 1
+  fi
+)
+
+
 main() {
+  # audit20 L11: unknown args must not silently run the suite;
+  # RSNODE_TEST_SYSTEMD_DIR/OPENRC_DIR only widen the precheck
+  # scan -- the test body still writes /etc/systemd/system.
+  if [[ $# -gt 0 ]]; then
+    echo "usage: RSNODE_TEST_MANAGEMENT=1 $0 (no arguments; writes real unit files under /etc/systemd/system and /etc/init.d)" >&2
+    exit 1
+  fi
   test_validate_args
   test_install_only_no_binding
   test_rename_migration_from_old_layout
@@ -2049,6 +3424,7 @@ main() {
   test_install_management_support_skips_self_copy
   test_upgrade_skips_binary_self_copy
   test_rsnode_update_bootstraps_from_installed_support_dir
+  test_upgrade_respects_install_lock
   test_menu_smoke
   test_rsnode_manager_and_legacy_link
   test_validate_args_injection
@@ -2059,6 +3435,10 @@ main() {
   test_upgrade_health_rollback_and_hardening
   test_openrc_permissions
   test_node_mode_bind_and_config_cli
+  test_audit15_script_guards
+  test_audit25_guards
+  test_audit31_guards
+  test_audit33_guards
 }
 
 main "$@"

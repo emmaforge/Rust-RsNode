@@ -15,6 +15,17 @@ pub(crate) fn node_config(
     local_cert: Option<&Value>,
 ) -> anyhow::Result<NodeConfigResponse> {
     let node = &standalone.node;
+    // Standalone has no sudoku/flux settings surface; accepting
+    // the protocol here only failed later with a misleading
+    // "missing settings" that no config could satisfy.
+    ensure!(
+        !matches!(
+            node.protocol.trim().to_ascii_lowercase().as_str(),
+            "sudoku" | "flux"
+        ),
+        "standalone mode does not support protocol {} (no sudoku/flux settings surface); use panel mode for it",
+        node.protocol.trim()
+    );
     ensure!(
         !node.accept_proxy_protocol,
         "standalone.node.accept_proxy_protocol is not supported by this build yet"
@@ -43,11 +54,11 @@ pub(crate) fn node_config(
         ..NodeConfigResponse::default()
     };
     if let Some(settings) = &node.tls_settings {
-        config.tls_settings = serde_json::from_value(settings.clone())
+        config.tls_settings = crate::panel::decode_panel_object(settings.clone(), "tls")
             .context("standalone.node.tls_settings is not a valid TLS settings object")?;
     }
     if let Some(settings) = &node.reality_settings {
-        config.reality_settings = serde_json::from_value(settings.clone())
+        config.reality_settings = crate::panel::decode_panel_object(settings.clone(), "tls")
             .context("standalone.node.reality_settings is not a valid Reality settings object")?;
     }
     if !node.obfs.trim().is_empty() {
@@ -74,6 +85,7 @@ pub(crate) fn node_config(
             match_value: Some(RouteMatch::Strings(route.match_value.clone())),
             action: route.action.clone(),
             action_value: route.action_value.clone(),
+            extra: Default::default(),
         })
         .collect();
     // Structured custom_route_rules compile through the same
@@ -96,7 +108,7 @@ pub(crate) fn node_config(
     let cert = standalone.cert.as_ref().or(local_cert);
     if let Some(cert) = cert {
         config.cert_config = Some(
-            serde_json::from_value::<CertConfig>(cert.clone())
+            crate::panel::decode_panel_object::<CertConfig>(cert.clone(), "cert")
                 .context("standalone cert section is not a valid cert config")?,
         );
     }
@@ -111,8 +123,10 @@ pub(crate) fn users(standalone: &StandaloneConfig) -> Vec<PanelUser> {
             id: user.id,
             uuid: user.uuid.trim().to_string(),
             password: user.password.clone(),
+            email: user.email.trim().to_string(),
             speed_limit: user.speed_limit,
             device_limit: user.device_limit,
+            connection_limit: user.connection_limit,
             ..PanelUser::default()
         })
         .collect()
@@ -138,6 +152,15 @@ fn structured_rule_to_custom_route(rule: &StandaloneCustomRouteRule) -> anyhow::
     put_list("network", &m.networks);
     put_list("source_ip_cidr", &m.source_cidrs);
     put_list("source_port", &m.source_ports);
+    // An empty match compiles to an unconditional (catch-all)
+    // rule: a typo'd match key would block/route ALL traffic.
+    // Fail loud instead (unknown keys are also rejected at
+    // parse time via deny_unknown_fields).
+    ensure!(
+        !object.is_empty(),
+        "custom_route_rules entry {:?} has an empty match; refusing to compile a catch-all rule (check match keys: domains, domain_suffixes, ip_cidrs, ports, networks, source_cidrs, source_ports)",
+        rule.name.trim()
+    );
     let action = rule.action.action_type.trim().to_ascii_lowercase();
     let label = if rule.name.trim().is_empty() {
         "custom_route_rules entry".to_string()
@@ -258,5 +281,39 @@ mod tests {
             "#,
         );
         assert!(node_config(config.standalone.as_ref().unwrap(), None).is_err());
+    }
+    #[test]
+    fn standalone_naive_user_fields_convert_and_old_configs_still_parse() {
+        // M6: email (Naive username) and connection_limit must
+        // reach the PanelUser shape; configs written before the
+        // fields existed keep parsing with defaults.
+        let config = standalone_from_toml(
+            r#"
+                [standalone]
+                enabled = true
+                [standalone.node]
+                protocol = "naive"
+                server_port = 443
+                tls = 1
+                server_name = "example.com"
+                [[standalone.users]]
+                id = 1
+                uuid = "11111111-1111-1111-1111-111111111111"
+                password = "naive-secret"
+                email = "alice@example.com"
+                connection_limit = 8
+                [[standalone.users]]
+                id = 2
+                uuid = "22222222-2222-2222-2222-222222222222"
+            "#,
+        );
+        let standalone = config.standalone.as_ref().unwrap();
+        standalone.validate().expect("validate standalone");
+        let users = users(standalone);
+        assert_eq!(users[0].email, "alice@example.com");
+        assert_eq!(users[0].connection_limit, 8);
+        // Old-shape user: defaults, not a parse error.
+        assert_eq!(users[1].email, "");
+        assert_eq!(users[1].connection_limit, 0);
     }
 }

@@ -36,6 +36,11 @@ machine_id = 1
 # [[standalone.users]]
 # id = 1
 # uuid = "11111111-1111-1111-1111-111111111111"
+# password = "user-password"  # password-auth protocols; Naive requires it
+# email = "alice@example.com" # Naive username (required for Naive nodes)
+# speed_limit = 0             # Mbps, 0 = unlimited
+# device_limit = 0            # max online IPs, 0 = unlimited
+# connection_limit = 0        # max concurrent sessions, 0 = unlimited
 
 # Operator routing overrides (never overwritten by the panel):
 # [routing]

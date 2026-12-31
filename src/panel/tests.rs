@@ -6,6 +6,7 @@ fn parses_base_config_numbers() {
     let cfg = BaseConfig {
         push_interval: Some(serde_json::json!(120)),
         pull_interval: Some(serde_json::json!("30")),
+        ..Default::default()
     };
     assert_eq!(cfg.push_interval_seconds(), Some(120));
     assert_eq!(cfg.pull_interval_seconds(), Some(30));
@@ -827,7 +828,7 @@ fn falls_back_to_tls_settings_for_reality_mode() {
     assert_eq!(reality.public_key, "pub");
     assert_eq!(reality.private_key, "priv");
     assert_eq!(reality.short_id, "abcd");
-    assert!(reality.allow_insecure);
+    assert_eq!(reality.allow_insecure, Some(true));
     assert!(config.tls_settings.is_configured());
     assert!(!config.reality_settings.is_configured());
 }
@@ -914,7 +915,7 @@ fn merges_partial_reality_settings_with_tls_reality_fields() {
     assert_eq!(reality.public_key, "reality-pub");
     assert_eq!(reality.private_key, "tls-priv");
     assert_eq!(reality.short_id, "abcd");
-    assert!(reality.allow_insecure);
+    assert_eq!(reality.allow_insecure, Some(true));
 }
 
 #[test]
@@ -965,13 +966,20 @@ fn parses_machine_nodes_response() {
         response.base_config.unwrap().pull_interval_seconds(),
         Some(30)
     );
+    // Missing `nodes` must fail decode, never read as an empty
+    // desired set that reconcile would apply by removing
+    // every running node; explicit [] is the empty machine.
+    assert!(serde_json::from_value::<MachineNodesResponse>(serde_json::json!({})).is_err());
+    let empty: MachineNodesResponse =
+        serde_json::from_value(serde_json::json!({"nodes": []})).expect("explicit empty");
+    assert!(empty.nodes.is_empty());
 }
 
 #[test]
 fn websocket_url_uses_machine_credentials() {
     let panel = MachinePanelClient::new(&PanelConfig {
         panel_type: Default::default(),
-        api: "https://xboard.example.com".to_string(),
+        api: "https://example.com".to_string(),
         key: "replace-me".to_string(),
         machine_id: 9,
         allow_insecure_panel: false,
@@ -991,7 +999,7 @@ fn websocket_url_uses_machine_credentials() {
 fn websocket_url_accepts_http_scheme_from_panel() {
     let panel = MachinePanelClient::new(&PanelConfig {
         panel_type: Default::default(),
-        api: "https://xboard.example.com".to_string(),
+        api: "https://example.com".to_string(),
         key: "replace-me".to_string(),
         machine_id: 9,
         allow_insecure_panel: false,
@@ -1022,6 +1030,9 @@ fn websocket_url_rejects_plaintext_and_foreign_host() {
     assert!(panel.websocket_url("ws://xboard.example.com/ws").is_err());
     assert!(panel.websocket_url("http://xboard.example.com/ws").is_err());
     assert!(panel.websocket_url("wss://evil.example.net/ws").is_err());
+    // Sibling subdomain: refused (token must not cross tenants
+    // under an unknown private suffix).
+    assert!(panel.websocket_url("wss://panel.example.com/ws").is_err());
     assert!(panel.websocket_url("wss://xboard.example.com/ws").is_ok());
 }
 
@@ -1039,26 +1050,30 @@ fn classifies_traffic_status_by_certainty() {
 }
 
 #[test]
-fn websocket_host_validation_is_public_suffix_aware() {
-    // Sibling subdomains of one registrable domain: allowed.
-    assert!(hosts_related("xboard.example.com", "panel.example.com"));
+fn websocket_host_validation_is_exact_or_parent_child() {
+    // Same host and parent/child: allowed.
+    assert!(hosts_related("panel.example.com", "panel.example.com"));
     assert!(hosts_related("example.com", "ws.example.com"));
-    assert!(hosts_related("ws.example.co.uk", "panel.example.co.uk"));
+    assert!(hosts_related("ws.example.com", "example.com"));
     assert!(hosts_related("example.co.uk", "ws.example.co.uk"));
-    // Different tenants under a public suffix: refused, where the
-    // old last-two-labels rule wrongly allowed them.
-    assert!(!hosts_related("panel.example.co.uk", "evil.other.co.uk"));
+    assert!(hosts_related("alice.de5.net", "ws.alice.de5.net"));
+    // Sibling subdomains: refused, even under one registrable
+    // domain — an incomplete public-suffix list cannot tell a
+    // same-operator sibling from another tenant under an
+    // unknown private suffix, and the token must not cross.
+    assert!(!hosts_related("xboard.example.com", "panel.example.com"));
+    assert!(!hosts_related("ws.example.co.uk", "panel.example.co.uk"));
+    assert!(!hosts_related("ws.alice.de5.net", "panel.alice.de5.net"));
     assert!(!hosts_related("alice.github.io", "bob.github.io"));
     assert!(!hosts_related("alice.de5.net", "bob.de5.net"));
-    assert!(hosts_related("ws.alice.de5.net", "panel.alice.de5.net"));
     // Foreign domains and IP mismatches: refused.
     assert!(!hosts_related("xboard.example.com", "evil.example.net"));
     assert!(!hosts_related("1.2.3.4", "5.6.7.8"));
     assert!(hosts_related("1.2.3.4", "1.2.3.4"));
     // Case and trailing dots normalize.
-    assert!(hosts_related("XBoard.Example.COM.", "panel.example.com"));
-    // A bare public suffix has no registrable domain.
-    assert!(!hosts_related("co.uk", "example.co.uk"));
+    assert!(hosts_related("Example.COM.", "panel.example.com"));
+    // A bare TLD is not a plausible panel host.
+    assert!(!hosts_related("com", "example.com"));
 }
 
 #[test]
@@ -1266,4 +1281,444 @@ fn near_quota_hint_parsing_is_defensive() {
         }))
         .is_near_quota()
     );
+}
+
+#[test]
+fn duplicate_alias_spellings_do_not_freeze_sync() {
+    // Canonical + alias double-written during a panel format
+    // migration: canonical wins, no duplicate-field error.
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "shadowsocks",
+        "server_port": 443,
+        "serverPort": 8443,
+        "cipher": "aes-128-gcm",
+        "security": "aes-256-gcm",
+        "cert_config": {
+            "cert_mode": "file",
+            "mode": "acme",
+            "renew_before_days": "30",
+            "http_port": "8080"
+        },
+        "tls_settings": {
+            "private_key": "reality-key",
+            "privateKey": "other-key",
+            "ech": {"enabled": true, "key": "ech-inline-key"}
+        }
+    }))
+    .expect("double-written aliases must parse");
+    assert_eq!(config.server_port, 443);
+    assert_eq!(config.cipher, "aes-128-gcm");
+    let cert = config.cert_config.expect("cert config");
+    assert_eq!(cert.cert_mode_raw(), "file");
+    assert_eq!(cert.renew_before_days(), 30);
+    assert_eq!(cert.http_port(), Some(8080));
+    // Shape-aware dedupe must not rename canonical fields of
+    // nested shapes (reality private_key, ECH key).
+    assert_eq!(config.tls_settings.private_key, "reality-key");
+    assert_eq!(config.tls_settings.ech.key, "ech-inline-key");
+
+    // Alias-only spellings still promote to canonical.
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "shadowsocks",
+        "serverPort": 443,
+        "security": "aes-128-gcm"
+    }))
+    .expect("alias-only config parses");
+    assert_eq!(config.cipher, "aes-128-gcm");
+}
+
+#[test]
+fn malformed_user_limits_fail_closed_instead_of_unlimited() {
+    // String/float encodings of non-negative integers and
+    // absent/null (no limit configured) still parse.
+    let users: UsersResponse = decode_panel_value(serde_json::json!({
+        "users": [
+            {"id": 1, "speed_limit": "100", "deviceLimit": 2.0},
+            {"id": 2, "speed_limit": 100.0, "device_limit": "3"},
+            {"id": 3, "speed_limit": null, "device_limit": null}
+        ]
+    }))
+    .expect("well-formed limits parse");
+    assert_eq!(users.users[0].speed_limit, 100);
+    assert_eq!(users.users[0].device_limit, 2);
+    assert_eq!(users.users[1].speed_limit, 100);
+    assert_eq!(users.users[1].device_limit, 3);
+    assert_eq!(users.users[2].speed_limit, 0);
+    // Garbage/negative/fractional limits must NOT read as 0
+    // (= unlimited downstream): the whole sync is refused so
+    // the previous user set and its limits stay in force.
+    for bad in [
+        serde_json::json!({"users": [{"id": 1, "speed_limit": {"bad": true}}]}),
+        serde_json::json!({"users": [{"id": 1, "speed_limit": "fast"}]}),
+        serde_json::json!({"users": [{"id": 1, "device_limit": -1}]}),
+        serde_json::json!({"users": [{"id": 1, "device_limit": 1.5}]}),
+        serde_json::json!({"users": [{"id": 1, "connection_limit": true}]}),
+        serde_json::json!({"users": [{"id": 1, "speed_limit": ""}]}),
+    ] {
+        assert!(
+            decode_panel_value::<UsersResponse>(bad.clone()).is_err(),
+            "malformed limit must fail closed: {bad}"
+        );
+    }
+}
+
+#[test]
+fn traffic_status_408_409_uncertain_413_permanent() {
+    for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::CONFLICT] {
+        assert!(
+            matches!(
+                classify_traffic_status(status),
+                Err(TrafficReportError::Uncertain(_))
+            ),
+            "{status} must be Uncertain"
+        );
+    }
+    assert!(matches!(
+        classify_traffic_status(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(TrafficReportError::Permanent(_))
+    ));
+    assert!(matches!(
+        classify_traffic_status(StatusCode::MOVED_PERMANENTLY),
+        Err(TrafficReportError::Definite(_))
+    ));
+    assert!(matches!(
+        classify_traffic_status(StatusCode::FORBIDDEN),
+        Err(TrafficReportError::Definite(_))
+    ));
+}
+
+#[test]
+fn near_quota_huge_string_hint_does_not_overflow() {
+    let user: PanelUser = serde_json::from_value(serde_json::json!({
+        "id": 1,
+        "remaining_bytes": "170141183460469231731687303715884105727",
+        "quota_bytes": "170141183460469231731687303715884105727"
+    }))
+    .expect("user parses");
+    assert!(!user.is_near_quota());
+    let exhausted: PanelUser = serde_json::from_value(serde_json::json!({
+        "id": 1,
+        "remaining_ratio": -0.5
+    }))
+    .expect("user parses");
+    assert!(exhausted.is_near_quota());
+}
+
+#[test]
+fn generic_token_is_not_a_cloudflare_credential_without_provider() {
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "vless",
+        "server_port": 443,
+        "cert_config": {"cert_mode": "dns", "token": "unrelated-token"}
+    }))
+    .expect("config parses");
+    let cert = config.cert_config.expect("cert config");
+    assert_eq!(cert.cloudflare_api_token(), None);
+
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "vless",
+        "server_port": 443,
+        "cert_config": {
+            "cert_mode": "dns",
+            "provider": "cloudflare",
+            "token": "cf-token"
+        }
+    }))
+    .expect("config parses");
+    let cert = config.cert_config.expect("cert config");
+    assert_eq!(cert.cloudflare_api_token().as_deref(), Some("cf-token"));
+}
+
+#[test]
+fn cert_domains_union_and_numeric_caps() {
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "vless",
+        "server_port": 443,
+        "cert_config": {
+            "cert_mode": "dns",
+            "domain": "example.com",
+            "domains": ["*.example.com", "example.com"],
+            "renew_before_days": 100000,
+            "propagation_timeout": 0,
+            "propagation_interval": 86400
+        }
+    }))
+    .expect("config parses");
+    let cert = config.cert_config.expect("cert config");
+    assert_eq!(
+        cert.domains(),
+        vec!["example.com".to_string(), "*.example.com".to_string()]
+    );
+    assert_eq!(cert.renew_before_days(), 365);
+    assert_eq!(cert.dns_propagation_timeout_secs(), 180);
+    assert_eq!(cert.dns_propagation_interval_secs(), 300);
+}
+
+#[test]
+fn panel_intervals_are_capped() {
+    let cfg = BaseConfig {
+        push_interval: Some(serde_json::json!(86400)),
+        pull_interval: Some(serde_json::json!(" 45.0 ")),
+        ..Default::default()
+    };
+    assert_eq!(cfg.push_interval_seconds(), Some(3600));
+    assert_eq!(cfg.pull_interval_seconds(), Some(45));
+}
+
+#[test]
+fn websocket_url_errors_never_carry_the_handshake_token() {
+    let panel = MachinePanelClient::new(&PanelConfig {
+        panel_type: Default::default(),
+        api: "https://xboard.example.com".to_string(),
+        key: "replace-me".to_string(),
+        machine_id: 9,
+        allow_insecure_panel: false,
+        ..Default::default()
+    })
+    .expect("panel client");
+    for bad in [
+        "ftp://xboard.example.com/ws?token=handshake-secret",
+        "not a url ?token=handshake-secret",
+        "wss://user:handshake-secret@evil.example.net/ws?token=handshake-secret",
+    ] {
+        let error = panel.websocket_url(bad).expect_err("must reject");
+        let rendered = format!("{error:#}");
+        assert!(
+            !rendered.contains("handshake-secret"),
+            "error leaked handshake token: {rendered}"
+        );
+    }
+    assert_eq!(
+        redact_url_for_log("wss://user:pw@panel.example.com/ws?token=abc#frag"),
+        "wss://panel.example.com/ws"
+    );
+    assert_eq!(
+        scrub_secrets_for_log("connect wss://h/ws?token=abc123&machine_id=9 failed"),
+        "connect wss://h/ws?token=<redacted>&machine_id=9 failed"
+    );
+    // Case/tab/URL-encoded/JSON/Bearer forms scrub; a key name
+    // inside a longer word does not.
+    assert_eq!(
+        scrub_secrets_for_log("TOKEN\t=\tabc123 next"),
+        "TOKEN\t=\t<redacted> next"
+    );
+    assert_eq!(
+        scrub_secrets_for_log("token%3Dabc123&x=1"),
+        "token=<redacted>&x=1"
+    );
+    assert_eq!(
+        scrub_secrets_for_log(r#"{"Password": "abc123", "ok": 1}"#),
+        r#"{"Password": "<redacted>", "ok": 1}"#
+    );
+    assert_eq!(
+        scrub_secrets_for_log("Authorization: Bearer abc123 done"),
+        "Authorization: <redacted> done"
+    );
+    assert_eq!(
+        scrub_secrets_for_log("monkey=banana tokenizer=abc"),
+        "monkey=banana tokenizer=abc"
+    );
+    // audit23 L13: server_key/server_token/node_key/uuid and
+    // camelCase forms scrub; foo_key suffix scrubs.
+    for (input, want) in [
+        ("server_key=abc123 x", "server_key=<redacted> x"),
+        ("server_token=abc123 x", "server_token=<redacted> x"),
+        ("node_key=abc123 x", "node_key=<redacted> x"),
+        ("uuid=abc123 x", "uuid=<redacted> x"),
+        ("serverKey=abc123 x", "serverKey=<redacted> x"),
+        ("accessToken=abc123 x", "accessToken=<redacted> x"),
+        ("foo_key=abc123 x", "foo_key=<redacted> x"),
+        ("password_hint=abc123 x", "password_hint=abc123 x"),
+    ] {
+        assert_eq!(scrub_secrets_for_log(input), want, "{input}");
+    }
+}
+
+#[test]
+fn report_body_error_json_is_not_success() {
+    // Historical success shapes stay success.
+    for body in [
+        &b""[..],
+        b"ok",
+        br#"{"data":true}"#,
+        br#"{"status":true}"#,
+        br#"{"success":true,"message":"done"}"#,
+        br#"{"error":""}"#,
+    ] {
+        assert!(classify_report_body(body).is_ok(), "{body:?}");
+    }
+    // Explicit error shapes on HTTP 200 are failures, classified
+    // Uncertain so the batch retries verbatim under its
+    // report_id instead of being dropped or double-counted.
+    for body in [
+        &br#"{"status":false,"message":"invalid node"}"#[..],
+        br#"{"success":false}"#,
+        br#"{"error":"traffic rejected"}"#,
+        br#"{"error":{"code":422}}"#,
+    ] {
+        assert!(
+            matches!(
+                classify_report_body(body),
+                Err(TrafficReportError::Uncertain(_))
+            ),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn canonical_null_does_not_swallow_alias_value() {
+    // Panel migration double-write: canonical null + alias truth.
+    // The null must be treated as absent so limits/port survive.
+    let users: UsersResponse = decode_panel_value(serde_json::json!({
+        "users": [{
+            "id": 1,
+            "speed_limit": null, "speedLimit": 100,
+            "device_limit": null, "deviceLimit": 2,
+            "connection_limit": null, "connectionLimit": 3
+        }]
+    }))
+    .expect("canonical-null users parse");
+    assert_eq!(users.users[0].speed_limit, 100);
+    assert_eq!(users.users[0].device_limit, 2);
+    assert_eq!(users.users[0].connection_limit, 3);
+
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "shadowsocks",
+        "server_port": null, "serverPort": 443,
+        "cipher": null, "security": "aes-128-gcm"
+    }))
+    .expect("canonical-null config parses");
+    assert_eq!(config.server_port, 443);
+    assert_eq!(config.cipher, "aes-128-gcm");
+
+    // Non-null canonical still wins over the alias, and an
+    // all-null double-write stays null/default.
+    let users: UsersResponse = decode_panel_value(serde_json::json!({
+        "users": [
+            {"id": 1, "speed_limit": 50, "speedLimit": 100},
+            {"id": 2, "speed_limit": null, "speedLimit": null}
+        ]
+    }))
+    .expect("canonical-wins users parse");
+    assert_eq!(users.users[0].speed_limit, 50);
+    assert_eq!(users.users[1].speed_limit, 0);
+}
+
+#[test]
+fn nested_unknown_fields_are_captured_not_dropped() {
+    // audit13 M-G: unknown fields inside nested panel objects
+    // used to vanish silently and never reach the fingerprint.
+    let config: NodeConfigResponse = serde_json::from_value(serde_json::json!({
+        "protocol": "anytls",
+        "server_port": 443,
+        "tls_settings": { "server_name": "node.example.com", "future_tls_knob": 7 },
+        "base_config": { "push_interval": 60, "future_base_knob": true },
+        "routes": [{ "id": 1, "action": "block", "future_route_knob": "x" }]
+    }))
+    .expect("parse config");
+    let tls = &config.tls_settings;
+    assert_eq!(
+        tls.extra.get("future_tls_knob"),
+        Some(&serde_json::json!(7))
+    );
+    let base = config.base_config.as_ref().expect("base config");
+    assert_eq!(
+        base.extra.get("future_base_knob"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        config.routes[0].extra.get("future_route_knob"),
+        Some(&serde_json::json!("x"))
+    );
+    // Captured extras serialize back out, so the config
+    // fingerprint (hash of the serialized form) sees them.
+    let serialized = serde_json::to_string(&config).expect("serialize");
+    assert!(serialized.contains("future_tls_knob"), "{serialized}");
+    assert!(serialized.contains("future_base_knob"), "{serialized}");
+    assert!(serialized.contains("future_route_knob"), "{serialized}");
+}
+
+#[test]
+fn audit17_dual_placeholder_alias_keeps_canonical() {
+    // audit17 L01: canonical placeholder + alias placeholder
+    // must not let the alias type poison the canonical field.
+    let users: UsersResponse = decode_panel_value(serde_json::json!({
+        "users": [{"id": 1, "speed_limit": 0, "speedLimit": ""}]
+    }))
+    .expect("dual placeholder parses");
+    assert_eq!(users.users[0].speed_limit, 0);
+    // Canonical real value wins over a different alias value.
+    let users: UsersResponse = decode_panel_value(serde_json::json!({
+        "users": [{"id": 1, "speed_limit": 100, "speedLimit": 200}]
+    }))
+    .expect("canonical wins");
+    assert_eq!(users.users[0].speed_limit, 100);
+    // audit17 L19: fractional numbers are not truncated to
+    // 80; the port reads as 0 (warn + downstream validation
+    // rejects the config, per the flexible-decoder design),
+    // while an integral float is accepted.
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "shadowsocks",
+        "server_port": 80.9
+    }))
+    .expect("fractional port degrades to 0, not 80");
+    assert_eq!(config.server_port, 0);
+    let config: NodeConfigResponse = decode_panel_value(serde_json::json!({
+        "protocol": "shadowsocks",
+        "server_port": 443.0
+    }))
+    .expect("integral float port parses");
+    assert_eq!(config.server_port, 443);
+}
+
+#[test]
+fn audit18_panel_numeric_saturation_and_bool() {
+    use serde_json::json;
+    // Out-of-range floats read as absent, never saturate.
+    assert_eq!(value_to_u64(Some(&json!(1e30))), None);
+    assert_eq!(value_to_u64(Some(&json!("1e30"))), None);
+    assert_eq!(value_to_i64(Some(&json!(-1e30))), None);
+    assert_eq!(value_to_i64(Some(&json!(1e30))), None);
+    // Bool is not a number.
+    assert_eq!(value_to_i64(Some(&json!(true))), None);
+    assert_eq!(value_to_u64(Some(&json!(true))), None);
+    // In-range integral floats still work.
+    assert_eq!(value_to_u64(Some(&json!(443.0))), Some(443));
+    assert_eq!(value_to_i64(Some(&json!(-5.0))), Some(-5));
+}
+
+#[test]
+fn audit24_scrub_encoded_and_new_key_forms() {
+    // L05: percent/unicode-escaped key names, camelCase,
+    // Cookie/psk, => separator, quoted values with spaces.
+    for (input, secret) in [
+        ("tok%65n=abc123&x=1", "abc123"),
+        (r#"{"tok\u0065n":"abc123"}"#, "abc123"),
+        ("apiToken=abc123 next", "abc123"),
+        ("Cookie: session=abc123; theme=dark", "abc123"),
+        ("psk => abc123 next", "abc123"),
+        (r#"token="abc 123 def" next"#, "abc 123 def"),
+    ] {
+        let out = scrub_secrets_for_log(input);
+        assert!(!out.contains(secret), "{input} leaked via {out}");
+    }
+    // audit25 L03: encoded _/-/:, double encoding, escaped
+    // quote tail, cookie later pairs, Bearer newline, Basic.
+    for (input, secret) in [
+        ("machine%5fkey=abc123 x", "abc123"),
+        (r"machine\u005fkey=abc123 x", "abc123"),
+        ("token%3aabc123 x", "abc123"),
+        ("tok%2565n=abc123 x", "abc123"),
+        (r#"token="a\"secret-tail" x"#, "secret-tail"),
+        ("Cookie: session=abc; other=secret99", "secret99"),
+        ("Bearer\nabc123 x", "abc123"),
+        ("Basic dXNlcjpwYXNz x", "dXNlcjpwYXNz"),
+        ("token=`abc123` x", "abc123"),
+    ] {
+        let out = scrub_secrets_for_log(input);
+        assert!(!out.contains(secret), "{input} leaked via {out}");
+    }
+    // monkey= is not a key boundary.
+    assert!(scrub_secrets_for_log("monkey=banana").contains("banana"));
 }

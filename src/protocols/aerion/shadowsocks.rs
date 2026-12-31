@@ -47,6 +47,7 @@ pub(super) fn build_config(
 
     Ok(BuiltServerConfig::Shadowsocks(
         ::aerion::ShadowsocksServerConfig {
+            allow_private_destinations: false,
             listen: listen_addr(remote)?,
             method: canonical_cipher(remote)?,
             password: materials.password,
@@ -182,6 +183,12 @@ fn normalized_cipher(remote: &NodeConfigResponse) -> anyhow::Result<String> {
         !cipher.is_empty(),
         "Xboard cipher is required for Shadowsocks nodes"
     );
+    ensure!(
+        cipher
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')),
+        "unsupported Shadowsocks cipher {cipher}"
+    );
     Ok(cipher
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -206,7 +213,9 @@ fn parse_networks(network: &str, cipher: ShadowsocksCipher) -> anyhow::Result<En
         tcp: false,
         udp: false,
     };
-    for item in network.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()) {
+    for item in
+        network.split(|ch: char| matches!(ch, ',' | '/' | '|' | ';') || ch.is_ascii_whitespace())
+    {
         let item = item.trim();
         if item.is_empty() {
             continue;
@@ -369,7 +378,7 @@ fn reject_duplicate_credentials(materials: &[UserMaterial<'_>]) -> anyhow::Resul
 }
 
 fn shadowsocks_2022_user_key(user: &PanelUser, key_len: usize) -> anyhow::Result<String> {
-    if !user.password.trim().is_empty() {
+    if !user.password.is_empty() {
         return normalize_psk(
             &user.password,
             key_len,
@@ -397,7 +406,13 @@ fn shadowsocks_2022_user_key(user: &PanelUser, key_len: usize) -> anyhow::Result
 fn normalize_psk(value: &str, key_len: usize, context: &str) -> anyhow::Result<String> {
     let value = value.trim();
     ensure!(!value.is_empty(), "Shadowsocks 2022 key is required");
-    let decoded = STANDARD.decode(value).context(context.to_string())?;
+    // Accept standard and URL-safe alphabets, padded or not;
+    // re-encode canonically.
+    let trimmed = value.trim_end_matches('=');
+    let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+        .context(context.to_string())?;
     ensure!(
         decoded.len() == key_len,
         "Shadowsocks 2022 key must be exactly {key_len} bytes"
@@ -406,9 +421,13 @@ fn normalize_psk(value: &str, key_len: usize, context: &str) -> anyhow::Result<S
 }
 
 fn effective_password(user: &PanelUser) -> Option<&str> {
-    let password = user.password.trim();
-    if !password.is_empty() {
-        return Some(password);
+    // Raw password (spaces can be significant; Aerion core also
+    // accepts the unambiguous trimmed form). UUID fallback is an
+    // identifier and stays trimmed. 2022 PSKs go through
+    // normalize_psk, which trims base64 padding/whitespace as
+    // before.
+    if !user.password.is_empty() {
+        return Some(user.password.as_str());
     }
     let uuid = user.uuid.trim();
     if !uuid.is_empty() {

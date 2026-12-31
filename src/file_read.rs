@@ -2,8 +2,8 @@
 //!
 //! Several local paths are panel- or operator-influenced
 //! (custom_config, local rule-set files, certificate/key paths,
-//! the managed instance config and its receipt, the PxBoard
-//! traffic outbox, xboard traffic recovery records)
+//! the managed instance config and its receipt, xboard
+//! traffic recovery records)
 //! and were read whole with `tokio::fs::read` before any size
 //! check — a multi-GB file at one of those paths would be
 //! allocated in full before the existing cap rejected it (or,
@@ -58,10 +58,21 @@ pub(crate) async fn read_capped(path: &Path, limit: usize) -> io::Result<Vec<u8>
     // Pre-check: refuse before allocating anything.
     let metadata = tokio::fs::metadata(path).await?;
     check_metadata(path, &metadata, limit)?;
-    let file = tokio::fs::File::open(path).await?;
+    // Open non-blocking and re-check the opened file: a path
+    // swapped for a FIFO between stat and open must not block
+    // forever (O_NONBLOCK makes FIFO open return immediately,
+    // then the fstat check rejects it).
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await?;
+    check_metadata(path, &file.metadata().await?, limit)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     // limit+1 so growth after the stat is detected, not truncated.
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
     if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -69,6 +80,35 @@ pub(crate) async fn read_capped(path: &Path, limit: usize) -> io::Result<Vec<u8>
         ));
     }
     Ok(bytes)
+}
+
+/// audit24 L06: bounded prefix read for fingerprinting --
+/// regular-file check like read_capped, but an oversize file
+/// returns (len, first `limit` bytes) instead of an error, so
+/// two different oversize files do not both fingerprint None.
+pub(crate) async fn read_prefix_capped(path: &Path, limit: usize) -> io::Result<(u64, Vec<u8>)> {
+    let metadata = tokio::fs::metadata(path).await?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} is not a regular file", path.display()),
+        ));
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await?;
+    let opened = file.metadata().await?;
+    if !opened.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} is not a regular file", path.display()),
+        ));
+    }
+    let mut bytes = Vec::with_capacity((opened.len() as usize).min(limit));
+    file.take(limit as u64).read_to_end(&mut bytes).await?;
+    Ok((opened.len(), bytes))
 }
 
 pub(crate) async fn read_to_string_capped(path: &Path, limit: usize) -> io::Result<String> {
@@ -86,9 +126,18 @@ pub(crate) fn read_to_string_capped_sync(path: &Path, limit: usize) -> io::Resul
     use std::io::Read;
     let metadata = std::fs::metadata(path)?;
     check_metadata(path, &metadata, limit)?;
-    let file = std::fs::File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    check_metadata(path, &file.metadata()?, limit)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

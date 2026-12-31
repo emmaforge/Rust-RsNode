@@ -9,7 +9,7 @@
 - 一台装好 [Xboard](https://github.com/cedar2025/Xboard) 的面板，且版本支持机器模式（`/api/v2/server/machine/*` 接口）。
 - 一台 Linux 服务器（节点机），`x86_64` 或 `aarch64`，glibc 2.36+ 或 musl（Alpine 也可以）。RsNode 只支持 Linux。
 - 节点机可以访问面板 API，面板可以访问节点机上配置的监听端口。
-- 如果打算用 Let's Encrypt 签证书：HTTP-01 需要节点的 80 端口可从公网访问；DNS-01 需要准备 Cloudflare 或阿里云 DNS 的 API 凭据。
+- 如果打算用 Let's Encrypt 签证书：HTTP-01 需要节点的 80 端口可从公网访问；DNS-01 需要准备 21 家受支持 DNS 服务商之一的 API 凭据（见[证书配置](certificates.md)）。
 
 ## 1. 面板端：创建机器并挂载节点
 
@@ -19,7 +19,7 @@
    - **机器密钥**（machine key，安装时要用）
 3. 在节点管理里创建或编辑节点，把节点**挂到这台机器**上，并配置好：
    - 监听端口
-   - 协议类型（AnyTLS / Hysteria2 / Mieru / Naive / Shadowsocks / Trojan / TUIC / VLESS / VMess）及对应参数
+   - 协议类型（AnyTLS / Hysteria2 / Hysteria v1 / Mieru / Sudoku / Flux / Naive / Shadowsocks / Trojan / TUIC / VLESS / VMess / SOCKS5 / HTTP）及对应参数
    - 证书（`cert_config`），可选模式见[证书配置](certificates.md)
 4. 需要多个节点时重复第 3 步即可——它们都会由节点机上的同一个 RsNode 进程管理，不需要每个节点单独装一遍。
 
@@ -28,18 +28,16 @@
 在节点机上执行（把 `https://api.example.com` 换成面板 API 地址，`机器密钥` 换成第 1 步拿到的密钥）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | RSNODE_PANEL_KEY='机器密钥' bash -s -- \
   --api https://api.example.com \
-  --key 机器密钥 \
   --machine-id 1
 ```
 
 使用 OpenRC 的发行版（Alpine 等）改用：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install-openrc.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install-openrc.sh | RSNODE_PANEL_KEY='机器密钥' bash -s -- \
   --api https://api.example.com \
-  --key 机器密钥 \
   --machine-id 1
 ```
 
@@ -57,6 +55,8 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
   --machine https://api.example.com 密钥B 10
 ```
 
+> `--machine` 三元组把密钥放在 argv 里（`ps`/历史可见）；额外面板建议用 `rsnode` 菜单 2 绑定，密钥无回显读入。
+
 不同 API 可以共用同一个 `machine_id`，本地实例名按 `api + machine_id` 哈希区分，不会冲突。
 
 ## 3. 验证
@@ -67,7 +67,7 @@ rsnode log -f
 
 正常情况下可以看到节点配置拉取成功、各协议开始监听端口。回到面板的节点列表，节点应显示为在线。
 
-再用客户端实测一次连通性：[上游客户端 XBClient](https://github.com/MoeclubM/XBClient)（Android / Windows / Linux）或任何支持上述协议的客户端，导入订阅后连接节点即可。
+再用客户端实测一次连通性：[XBClient](https://github.com/MoeclubM/XBClient)（Android / Windows / Linux）或任何支持上述协议的客户端，导入订阅后连接节点即可。
 
 看不到监听或面板一直离线？跳到[常见问题](faq.md)。
 
@@ -81,10 +81,10 @@ rsnode log -f
 
 ```bash
 # 按 machine_id 删除该机器的全部实例
-curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | RSNODE_PANEL_KEY='机器密钥' bash -s -- \
   --uninstall --machine-id 1
 
 # 清空本机 RsNode
-curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | RSNODE_PANEL_KEY='机器密钥' bash -s -- \
   --uninstall --all
 ```

@@ -4,7 +4,7 @@
 
 RsNode runs on Linux only. The install scripts detect `x86_64` / `aarch64` and `glibc` (2.36+) / `musl`, then pick the matching release bundle automatically. Use `install.sh` on systemd systems and `install-openrc.sh` on OpenRC-only distributions (such as Alpine).
 
-Xboard is the default panel type. For PxBoard, add `--panel-type pxboard` and use a PxBoard-capable release bundle. See [PxBoard integration](pxboard.md).
+rust-xboard / Xboard only. PxBoard compatibility was removed: binding with `--panel-type pxboard` is refused loudly; legacy PxBoard instances keep only the `--uninstall --panel-type pxboard` cleanup selector, and an upgrade that finds a PxBoard config aborts with the old binary untouched — uninstall or migrate that instance first.
 
 ## System Requirements
 
@@ -17,19 +17,23 @@ Xboard is the default panel type. For PxBoard, add `--panel-type pxboard` and us
 
 ## One-command Install
 
+Pass the machine key via `RSNODE_PANEL_KEY` (below) rather than `--key`: argv is visible in `ps` and shell history. To avoid typing the key inline at all, read it without echo first: `read -rsp 'Machine key: ' RSNODE_PANEL_KEY; echo; export RSNODE_PANEL_KEY`, run the install, then `unset RSNODE_PANEL_KEY`.
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | RSNODE_PANEL_KEY='MACHINE_KEY' bash -s -- \
   --api https://api.example.com \
-  --key MACHINE_KEY \
   --machine-id 1
 ```
+
+> The install script above follows the `main` branch; `--version` pins only the downloaded bundle, not the script itself. For production, replace `main` in the script URL with the target release tag (e.g. `vX.Y.Z`) and pass `--version vX.Y.Z`, or download and review the script before running it.
+>
+> Trust chain: the `curl ... | bash` script itself is not signature-verified; it comes from the GitHub repository's `main` branch (or the tag you pin). The bundle the script downloads is checked against its sha256 and an ed25519 signature with a built-in public key. A missing signature warns and proceeds by default (old-release compatibility); set `RSNODE_REQUIRE_SIGNATURE=1` to refuse installation without a signature.
 
 OpenRC:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install-openrc.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install-openrc.sh | RSNODE_PANEL_KEY='MACHINE_KEY' bash -s -- \
   --api https://api.example.com \
-  --key MACHINE_KEY \
   --machine-id 1
 ```
 
@@ -41,6 +45,8 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
   --machine https://api.example.com KEY_B 10
 ```
 
+> `--machine`/`--node` triplets still carry keys in argv (visible in `ps`/history). For multiple panels, prefer installing first and binding each machine from the interactive menu (`rsnode`, menu 2), where the key is read without echo.
+
 ## Installer Options
 
 | Option | Description |
@@ -49,9 +55,10 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 | `--prefix <path>` | Binary installation prefix, default `/usr/local` |
 | `--config-dir <path>` | Config directory, default `/etc/rsnode/anytls` |
 | `--state-dir <path>` | Working directory, default `/var/lib/rsnode/anytls` |
-| `--panel-type <type>` | `xboard` (default) or `pxboard` |
+| `--panel-type <type>` | `xboard` only (default); `pxboard` was removed and survives only as a legacy uninstall selector |
 | `--api <url>` | Root address of the selected panel |
-| `--key <token>` | Machine key from the selected panel |
+| `RSNODE_PANEL_KEY` env | Machine key from the selected panel (preferred: keeps the key out of argv/`ps`/shell history; read it with `read -rsp` instead of typing it inline) |
+| `--key <token>` | Same key via argv — still accepted, but visible in `ps` and shell history; prefer the env var |
 | `--machine-id <id>` | Machine ID; targeted uninstall removes that ID's instances within the selected panel type |
 | `--machine <url> <key> <id>` | Add one machine triplet, may be repeated; with `--uninstall`, removes exactly that instance |
 | `--node-id <id>` | Node ID for node mode (`--key` carries the server_token); with `--uninstall`, removes that node ID's local instances |
@@ -65,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 | `--run-dir <path>` | Run/pid directory (OpenRC), default `/run/rsnode` |
 | `--openrc-dir <path>` | OpenRC service directory, default `/etc/init.d` |
 | `--uninstall` | Remove installed services, binaries, and related files (configs and state are preserved by default, see below) |
-| `--all` | With `--uninstall`, remove all instances |
+| `--all` | With `--uninstall`, remove all instances (cannot be combined with instance selectors such as `--machine-id`/`--node-id`/`--instance-id`/`--machine`/`--node`; the combination is refused) |
 | `--purge` | With `--uninstall`, also delete configs and state (preserved by default for reinstall) |
 | `--yes` | With `--uninstall`, do not ask for confirmation |
 | `--no-service` | Install files only, skip service registration |
@@ -73,19 +80,19 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 
 With no binding arguments the installer installs only the binary and the manager ("install first, bind later"): afterwards run `rsnode` and pick menu 1 (bind node) or 2 (bind machine). Partial binding arguments are refused. On a non-systemd host with OpenRC available, `install.sh` switches to the OpenRC installer automatically.
 
-Uninstall preserves configs and state by default so a reinstall can reuse them; add `--purge` to delete them. `--all` means "all instances", not "all data".
+Uninstall preserves configs and state by default so a reinstall can reuse them; add `--purge` to delete them. `--all` means "all instances", not "all data". Multiple uninstall selectors are a union: `--machine-id 1` together with a `--machine <B> <key> 1` triplet removes panel B's instance and every machine 1 instance; only the `--api`/`--key`/`--machine-id` binding form itself removes exactly the named instance; in that form the first `--machine-id`/`--node-id` is the binding id and any further id of the same kind (including writing the binding id again) is an independent all-panels selector, so `--api A --key k --machine-id 1 --machine-id 1 --uninstall` removes panel A's machine 1 instance and every machine 1 instance. `--health-port`/`--skip-panel-check`/`--allow-insecure-panel` require a binding (with no binding they are refused, not silently swallowed or saved for a later menu bind); `--node-type` only goes with a single `--api`/`--key`/`--node-id` node binding, never with triplets. With `--uninstall`, `--version latest` is accepted (the default spelling) and a pinned version is refused. A key may start with `--`; `--key --help` counts as a missing key, so write `--key=--help` for a key literally named `--help`.
 
 When run from the repo or a raw URL the script downloads the release bundle automatically; when run inside an already-unpacked release bundle it installs from local files without downloading.
 
 Install and upgrade download releases from `emmaforge/Rust-RsNode` by default. Set `RSNODE_REPOSITORY` to a different `owner/repo` for an individual command:
 
 ```bash
-RSNODE_REPOSITORY=owner/Rust-RsNode bash scripts/install.sh --version v0.1.50 \
-  --panel-type pxboard --api https://panel.example.com --key MACHINE_KEY --machine-id 1
-RSNODE_REPOSITORY=owner/Rust-RsNode rsnode update --version v0.1.50
+RSNODE_PANEL_KEY='MACHINE_KEY' RSNODE_REPOSITORY=owner/Rust-RsNode bash scripts/install.sh --version vX.Y.Z \
+  --api https://panel.example.com --machine-id 1
+RSNODE_REPOSITORY=owner/Rust-RsNode rsnode update --version vX.Y.Z
 ```
 
-The override selects the release source for that command without changing the panel type. After installation or upgrade, management scripts use the default source from the new package. PxBoard instances still require a PxBoard-capable executable.
+The override selects the release source for that command without changing the panel type. After installation or upgrade, management scripts use the default source from the new package.
 
 ### Upgrading a pre-rename install
 
@@ -127,7 +134,7 @@ machine_id = 1
 
 `key` must be that machine's machine key. Nodes, users, listen address, port, and TLS are all provisioned from the panel (`url` / `token` are accepted as aliases for `api` / `key`). After editing this file by hand, run `rsnode restart`.
 
-Omitting `type` selects Xboard. PxBoard configuration and service names have a `pxboard-` prefix. See [PxBoard integration](pxboard.md) for its API and persistent state.
+Omitting `type` selects Xboard; a legacy config with `type = "pxboard"` is refused at startup (PxBoard was removed) and must be uninstalled or migrated to rust-xboard.
 
 The daemon is started as `rsnode <config path>` (falling back to `config.toml` in the working directory); the installed service already passes the right path, so you rarely need to run it manually.
 
@@ -150,7 +157,7 @@ Upgrade to the latest release with the management command:
 ```bash
 rsnode update
 # pin a version / skip restarting afterwards
-rsnode update --version v0.1.50
+rsnode update --version vX.Y.Z
 rsnode update --no-restart
 ```
 
@@ -162,7 +169,7 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 
 ## Uninstall
 
-Remove every local Xboard instance of a machine by `machine_id`; add `--panel-type pxboard` to target PxBoard:
+Remove every local Xboard instance of a machine by `machine_id`; add `--panel-type pxboard` only to clean up a legacy PxBoard instance:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/install.sh | bash -s -- \
@@ -197,6 +204,5 @@ curl -fsSL https://raw.githubusercontent.com/emmaforge/Rust-RsNode/main/scripts/
 | `/api/v2/server/machine/status` | Host status |
 | `/api/v2/server/handshake` | WebSocket; falls back to HTTP polling when empty |
 
-PxBoard uses unified `POST /rpc/v1/nodes/server.*` procedures with `Authorization: Bearer pxm_<machineId>.<key>` authentication. See [PxBoard integration](pxboard.md) for the full contract.
 
 Protocols are served by Aerion: AnyTLS, Flux, Hysteria2, Mieru, Naive, Shadowsocks, Sudoku, Trojan, TUIC, VLESS, VMess. Wire-level limits are documented in the [Aerion docs](https://github.com/emmaforge/Rust-Aerion/blob/main/docs/limitations.md).

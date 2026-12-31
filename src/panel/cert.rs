@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -9,7 +9,7 @@ const DEFAULT_ACME_CHALLENGE_LISTEN: &str = "0.0.0.0:80";
 const DEFAULT_ACME_RENEW_BEFORE_DAYS: u64 = 30;
 const DEFAULT_DNS_PROPAGATION_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_DNS_PROPAGATION_INTERVAL_SECS: u64 = 5;
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
 pub struct CertConfig {
     #[serde(
         default,
@@ -86,7 +86,11 @@ pub struct CertConfig {
         deserialize_with = "super::deserialize_default_on_null"
     )]
     pub challenge_listen: String,
-    #[serde(default, alias = "renewBeforeDays")]
+    #[serde(
+        default,
+        alias = "renewBeforeDays",
+        deserialize_with = "super::deserialize_option_u64_flexible"
+    )]
     pub renew_before_days: Option<u64>,
     #[serde(
         default,
@@ -97,10 +101,26 @@ pub struct CertConfig {
     )]
     pub account_key_path: String,
     /// xbnode panel shape: ACME HTTP-01 local port (default 80).
-    #[serde(default, alias = "httpPort")]
+    #[serde(
+        default,
+        alias = "httpPort",
+        deserialize_with = "super::deserialize_option_u64_flexible"
+    )]
     pub http_port: Option<u64>,
     #[serde(default, flatten)]
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// Manual Debug: `key_pem` and the flattened `extra` map hold
+/// private keys and DNS provider credentials.
+impl std::fmt::Debug for CertConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertConfig")
+            .field("cert_mode", &self.cert_mode)
+            .field("domain", &self.domain)
+            .field("credentials", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl CertConfig {
@@ -217,8 +237,12 @@ impl CertConfig {
     }
 
     pub fn renew_before_days(&self) -> u64 {
+        // Cap: a window larger than the certificate lifetime
+        // makes every apply judge the cert due and re-issue
+        // until the CA rate limit bites.
         self.renew_before_days
             .unwrap_or(DEFAULT_ACME_RENEW_BEFORE_DAYS)
+            .min(365)
     }
 
     pub fn account_key_path(&self) -> &str {
@@ -288,16 +312,17 @@ impl CertConfig {
     }
 
     pub fn domains(&self) -> Vec<String> {
+        // Union of the singular field and the list spellings: a
+        // panel sending both (apex in `domain`, wildcard in
+        // `domains`) must not silently lose the list.
         let mut domains = split_cert_domains(self.domain()).collect::<Vec<_>>();
-        if domains.is_empty() {
-            domains = self.extra_strings(&[
-                &["domains"],
-                &["domain_list"],
-                &["dns_domains"],
-                &["acme", "domains"],
-                &["certificate", "domains"],
-            ]);
-        }
+        domains.extend(self.extra_strings(&[
+            &["domains"],
+            &["domain_list"],
+            &["dns_domains"],
+            &["acme", "domains"],
+            &["certificate", "domains"],
+        ]));
         if domains.is_empty()
             && let Some(domain) = self.extra_string(&[
                 &["server_name"],
@@ -369,7 +394,9 @@ impl CertConfig {
             &["dns", "propagation_timeout"],
             &["provider", "propagation_timeout"],
         ])
+        .filter(|timeout| *timeout > 0)
         .unwrap_or(DEFAULT_DNS_PROPAGATION_TIMEOUT_SECS)
+        .min(3600)
     }
 
     pub fn dns_propagation_interval_secs(&self) -> u64 {
@@ -381,7 +408,7 @@ impl CertConfig {
             &["provider", "propagation_interval"],
         ])
         .unwrap_or(DEFAULT_DNS_PROPAGATION_INTERVAL_SECS)
-        .max(1)
+        .clamp(1, 300)
     }
 
     pub fn acme_challenge(&self) -> Option<String> {
@@ -395,67 +422,82 @@ impl CertConfig {
         ])
     }
 
-    pub fn cloudflare_api_token(&self) -> Option<String> {
-        self.extra_string(&[
-            &["token"],
-            &["api_token"],
-            &["dns_api_token"],
-            &["cloudflare_api_token"],
-            &["cloudflare", "token"],
-            &["cloudflare", "api_token"],
-            &["dns", "token"],
-            &["dns", "api_token"],
-            &["provider", "token"],
-            &["provider", "api_token"],
-            &["env", "CF_DNS_API_TOKEN"],
-            &["env", "CF_API_TOKEN"],
-            &["env", "CLOUDFLARE_API_TOKEN"],
-            &["environment_variables", "CF_DNS_API_TOKEN"],
-            &["environment_variables", "CF_API_TOKEN"],
-            &["environment_variables", "CLOUDFLARE_API_TOKEN"],
-            &["credentials", "CF_DNS_API_TOKEN"],
-            &["credentials", "CF_API_TOKEN"],
-            &["credentials", "CLOUDFLARE_API_TOKEN"],
-            &["cloudflare", "env", "CF_DNS_API_TOKEN"],
-            &["cloudflare", "env", "CF_API_TOKEN"],
-            &["cloudflare", "env", "CLOUDFLARE_API_TOKEN"],
-            &["cloudflare", "environment_variables", "CF_DNS_API_TOKEN"],
-            &["cloudflare", "environment_variables", "CF_API_TOKEN"],
-            &[
-                "cloudflare",
-                "environment_variables",
-                "CLOUDFLARE_API_TOKEN",
-            ],
-            &["cloudflare", "credentials", "CF_DNS_API_TOKEN"],
-            &["cloudflare", "credentials", "CF_API_TOKEN"],
-            &["cloudflare", "credentials", "CLOUDFLARE_API_TOKEN"],
-            &["dns", "env", "CF_DNS_API_TOKEN"],
-            &["dns", "env", "CF_API_TOKEN"],
-            &["dns", "env", "CLOUDFLARE_API_TOKEN"],
-            &["dns", "environment_variables", "CF_DNS_API_TOKEN"],
-            &["dns", "environment_variables", "CF_API_TOKEN"],
-            &["dns", "environment_variables", "CLOUDFLARE_API_TOKEN"],
-            &["dns", "credentials", "CF_DNS_API_TOKEN"],
-            &["dns", "credentials", "CF_API_TOKEN"],
-            &["dns", "credentials", "CLOUDFLARE_API_TOKEN"],
-            &["provider", "env", "CF_DNS_API_TOKEN"],
-            &["provider", "env", "CF_API_TOKEN"],
-            &["provider", "env", "CLOUDFLARE_API_TOKEN"],
-            &["provider", "environment_variables", "CF_DNS_API_TOKEN"],
-            &["provider", "environment_variables", "CF_API_TOKEN"],
-            &["provider", "environment_variables", "CLOUDFLARE_API_TOKEN"],
-            &["provider", "credentials", "CF_DNS_API_TOKEN"],
-            &["provider", "credentials", "CF_API_TOKEN"],
-            &["provider", "credentials", "CLOUDFLARE_API_TOKEN"],
-        ])
-        .or_else(|| {
-            self.extra_env_string(&[
-                "CLOUDFLARE_DNS_API_TOKEN",
-                "CF_DNS_API_TOKEN",
-                "CF_API_TOKEN",
-                "CLOUDFLARE_API_TOKEN",
-            ])
+    fn provider_is_cloudflare(&self) -> bool {
+        self.dns_provider().is_some_and(|provider| {
+            matches!(
+                provider.trim().to_ascii_lowercase().as_str(),
+                "cloudflare" | "cf"
+            )
         })
+    }
+
+    pub fn cloudflare_api_token(&self) -> Option<String> {
+        // Generic `token`/`api_token` spellings are only read
+        // when the panel explicitly selected Cloudflare: an
+        // unrelated top-level token in cert_config must not be
+        // sent to the Cloudflare API (nor infer the provider).
+        let generic = if self.provider_is_cloudflare() {
+            self.extra_string(&[&["token"], &["api_token"]])
+        } else {
+            None
+        };
+        generic
+            .or_else(|| {
+                self.extra_string(&[
+                    &["dns_api_token"],
+                    &["cloudflare_api_token"],
+                    &["cloudflare", "token"],
+                    &["cloudflare", "api_token"],
+                    &["env", "CF_DNS_API_TOKEN"],
+                    &["env", "CF_API_TOKEN"],
+                    &["env", "CLOUDFLARE_API_TOKEN"],
+                    &["environment_variables", "CF_DNS_API_TOKEN"],
+                    &["environment_variables", "CF_API_TOKEN"],
+                    &["environment_variables", "CLOUDFLARE_API_TOKEN"],
+                    &["credentials", "CF_DNS_API_TOKEN"],
+                    &["credentials", "CF_API_TOKEN"],
+                    &["credentials", "CLOUDFLARE_API_TOKEN"],
+                    &["cloudflare", "env", "CF_DNS_API_TOKEN"],
+                    &["cloudflare", "env", "CF_API_TOKEN"],
+                    &["cloudflare", "env", "CLOUDFLARE_API_TOKEN"],
+                    &["cloudflare", "environment_variables", "CF_DNS_API_TOKEN"],
+                    &["cloudflare", "environment_variables", "CF_API_TOKEN"],
+                    &[
+                        "cloudflare",
+                        "environment_variables",
+                        "CLOUDFLARE_API_TOKEN",
+                    ],
+                    &["cloudflare", "credentials", "CF_DNS_API_TOKEN"],
+                    &["cloudflare", "credentials", "CF_API_TOKEN"],
+                    &["cloudflare", "credentials", "CLOUDFLARE_API_TOKEN"],
+                    &["dns", "env", "CF_DNS_API_TOKEN"],
+                    &["dns", "env", "CF_API_TOKEN"],
+                    &["dns", "env", "CLOUDFLARE_API_TOKEN"],
+                    &["dns", "environment_variables", "CF_DNS_API_TOKEN"],
+                    &["dns", "environment_variables", "CF_API_TOKEN"],
+                    &["dns", "environment_variables", "CLOUDFLARE_API_TOKEN"],
+                    &["dns", "credentials", "CF_DNS_API_TOKEN"],
+                    &["dns", "credentials", "CF_API_TOKEN"],
+                    &["dns", "credentials", "CLOUDFLARE_API_TOKEN"],
+                    &["provider", "env", "CF_DNS_API_TOKEN"],
+                    &["provider", "env", "CF_API_TOKEN"],
+                    &["provider", "env", "CLOUDFLARE_API_TOKEN"],
+                    &["provider", "environment_variables", "CF_DNS_API_TOKEN"],
+                    &["provider", "environment_variables", "CF_API_TOKEN"],
+                    &["provider", "environment_variables", "CLOUDFLARE_API_TOKEN"],
+                    &["provider", "credentials", "CF_DNS_API_TOKEN"],
+                    &["provider", "credentials", "CF_API_TOKEN"],
+                    &["provider", "credentials", "CLOUDFLARE_API_TOKEN"],
+                ])
+            })
+            .or_else(|| {
+                self.extra_env_string(&[
+                    "CLOUDFLARE_DNS_API_TOKEN",
+                    "CF_DNS_API_TOKEN",
+                    "CF_API_TOKEN",
+                    "CLOUDFLARE_API_TOKEN",
+                ])
+            })
     }
 
     pub fn cloudflare_api_key(&self) -> Option<String> {
@@ -744,26 +786,55 @@ fn lookup_key_value_text(text: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Env credential lookup is deliberately bounded: it only
+/// descends into env/credential/provider-shaped blocks (depth
+/// capped), so a `CF_API_TOKEN=...` string buried in some
+/// unrelated nested field cannot supply credentials, and a huge
+/// `extra` map cannot turn every getter into a full-tree scan.
+const MAX_ENV_LOOKUP_DEPTH: usize = 4;
+
+fn env_lookup_descend_key(key: &str) -> bool {
+    matches!(
+        normalize_extra_key(key).as_str(),
+        "env" | "dnsenv" | "environmentvariables" | "credentials" | "dns" | "provider" | "acme"
+    ) || crate::acme::dns_providers::lookup_provider(key).is_some()
+}
+
 fn lookup_env_keys_in_object(
     object: &serde_json::Map<String, Value>,
     env_keys: &[&str],
+) -> Option<String> {
+    lookup_env_keys_bounded(object, env_keys, MAX_ENV_LOOKUP_DEPTH)
+}
+
+fn lookup_env_keys_bounded(
+    object: &serde_json::Map<String, Value>,
+    env_keys: &[&str],
+    depth: usize,
 ) -> Option<String> {
     env_keys
         .iter()
         .find_map(|key| lookup_extra_key(object, key).and_then(value_to_trimmed_string))
         .or_else(|| {
-            object
-                .values()
-                .find_map(|value| lookup_env_keys_in_value(value, env_keys))
+            if depth == 0 {
+                return None;
+            }
+            object.iter().find_map(|(key, value)| {
+                if env_lookup_descend_key(key) {
+                    lookup_env_keys_in_value(value, env_keys, depth - 1)
+                } else {
+                    None
+                }
+            })
         })
 }
 
-fn lookup_env_keys_in_value(value: &Value, env_keys: &[&str]) -> Option<String> {
+fn lookup_env_keys_in_value(value: &Value, env_keys: &[&str], depth: usize) -> Option<String> {
     match value {
-        Value::Object(object) => lookup_env_keys_in_object(object, env_keys),
+        Value::Object(object) => lookup_env_keys_bounded(object, env_keys, depth),
         Value::Array(values) => values
             .iter()
-            .find_map(|value| lookup_env_keys_in_value(value, env_keys)),
+            .find_map(|value| lookup_env_keys_in_value(value, env_keys, depth)),
         Value::String(text) => env_keys
             .iter()
             .find_map(|key| lookup_key_value_text(text, key)),
@@ -831,8 +902,9 @@ fn lookup_extra_key<'a>(
     object: &'a serde_json::Map<String, Value>,
     key: &str,
 ) -> Option<&'a Value> {
+    let normalized_key = normalize_extra_key(key);
     object.iter().find_map(|(candidate, value)| {
-        if normalize_extra_key(candidate) == normalize_extra_key(key) {
+        if normalize_extra_key(candidate) == normalized_key {
             Some(value)
         } else {
             None

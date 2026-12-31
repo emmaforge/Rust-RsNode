@@ -11,12 +11,50 @@ pub struct HostMetrics {
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
-/// Seconds since process start (metrics `uptime`).
+/// Seconds since process start (metrics `uptime`). On Linux the
+/// start instant is derived from /proc (boot time + process
+/// start ticks) so the first call does not reset the clock;
+/// elsewhere it falls back to first-call time.
 pub fn process_uptime_secs() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Some(start_unix) = linux_process_start_unix() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(start_unix);
+        return now.saturating_sub(start_unix);
+    }
     PROCESS_START
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_secs()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start_unix() -> Option<u64> {
+    static START: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        // Field 22 (starttime, clock ticks since boot); comm in
+        // parens may contain spaces/parens, so split after the
+        // last ')'. Tokens after comm start at field 3.
+        let after_comm = stat.rsplit_once(')')?.1;
+        let start_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+        let proc_stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let boot_unix: u64 = proc_stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks_per_sec = if ticks_per_sec > 0 {
+            ticks_per_sec as u64
+        } else {
+            100
+        };
+        Some(boot_unix + start_ticks / ticks_per_sec)
+    })
 }
 
 pub fn collect_status() -> StatusPayload {
@@ -59,15 +97,46 @@ mod linux {
 
     static CPU_SAMPLER: OnceLock<Mutex<CpuSampler>> = OnceLock::new();
 
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     pub fn collect_status_and_host() -> (StatusPayload, HostMetrics) {
         static CACHE: OnceLock<Mutex<Option<(std::time::Instant, StatusPayload, HostMetrics)>>> =
             OnceLock::new();
+        static COLLECTING: OnceLock<Mutex<()>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(None));
-        let mut cached = cache.lock().expect("status cache poisoned");
-        if let Some((at, status, host)) = cached.as_ref()
-            && at.elapsed() < std::time::Duration::from_secs(2)
         {
-            return (status.clone(), host.clone());
+            let cached = lock(cache);
+            if let Some((at, status, host)) = cached.as_ref()
+                && at.elapsed() < std::time::Duration::from_secs(2)
+            {
+                return (status.clone(), host.clone());
+            }
+        }
+        // Single-flight: one collector samples; concurrent
+        // callers serve the stale cache instead of duplicating
+        // /proc reads and splitting sampler deltas. With no
+        // cache yet they wait for the first sample.
+        let collecting = COLLECTING.get_or_init(|| Mutex::new(()));
+        let _collect_guard = match collecting.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let cached = lock(cache);
+                if let Some((_, status, host)) = cached.as_ref() {
+                    return (status.clone(), host.clone());
+                }
+                drop(cached);
+                lock(collecting)
+            }
+        };
+        {
+            let cached = lock(cache);
+            if let Some((at, status, host)) = cached.as_ref()
+                && at.elapsed() < std::time::Duration::from_secs(2)
+            {
+                return (status.clone(), host.clone());
+            }
         }
         let host = collect_host_metrics();
         let meminfo = read_meminfo();
@@ -79,13 +148,13 @@ mod linux {
             net: Some(host.net.clone()),
             kernel_status: None,
         };
-        *cached = Some((std::time::Instant::now(), status.clone(), host.clone()));
+        *lock(cache) = Some((std::time::Instant::now(), status.clone(), host.clone()));
         (status, host)
     }
 
     fn cpu_usage() -> f64 {
         let sampler = CPU_SAMPLER.get_or_init(|| Mutex::new(CpuSampler::default()));
-        let mut sampler = sampler.lock().expect("cpu sampler poisoned");
+        let mut sampler = lock(sampler);
         read_proc_stat()
             .map(|sample| sampler.sample(sample))
             .unwrap_or_default()
@@ -98,9 +167,12 @@ mod linux {
             .copied()
             .or_else(|| {
                 Some(
-                    meminfo.get("MemFree").copied().unwrap_or(0)
-                        + meminfo.get("Buffers").copied().unwrap_or(0)
-                        + meminfo.get("Cached").copied().unwrap_or(0),
+                    meminfo
+                        .get("MemFree")
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(meminfo.get("Buffers").copied().unwrap_or(0))
+                        .saturating_add(meminfo.get("Cached").copied().unwrap_or(0)),
                 )
             })
             .unwrap_or(0);
@@ -132,7 +204,9 @@ mod linux {
         let stats = unsafe { stats.assume_init() };
         let block_size = stats.f_frsize.max(1);
         let total = stats.f_blocks.saturating_mul(block_size);
-        let free = stats.f_bavail.saturating_mul(block_size);
+        // df-style used: total - f_bfree. f_bavail excludes
+        // root-reserved blocks, counting them as used.
+        let free = stats.f_bfree.saturating_mul(block_size);
         MemoryStat {
             total,
             used: total.saturating_sub(free),
@@ -197,18 +271,20 @@ mod linux {
     }
 
     fn cpu_per_core() -> Vec<f64> {
-        static SAMPLER: OnceLock<Mutex<Vec<CpuSample>>> = OnceLock::new();
+        static SAMPLER: OnceLock<Mutex<std::collections::HashMap<usize, CpuSample>>> =
+            OnceLock::new();
         let contents = match fs::read_to_string("/proc/stat") {
             Ok(contents) => contents,
             Err(_) => return Vec::new(),
         };
+        // Align by core id, not position: CPU hotplug/offline
+        // shifting indices would diff one core against another.
         let samples = parse_proc_stat_per_core(&contents);
-        let sampler = SAMPLER.get_or_init(|| Mutex::new(Vec::new()));
-        let mut previous = sampler.lock().expect("cpu per-core sampler poisoned");
+        let sampler = SAMPLER.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut previous = lock(sampler);
         let usage = samples
             .iter()
-            .enumerate()
-            .map(|(index, sample)| match previous.get(index) {
+            .map(|(core, sample)| match previous.get(core) {
                 Some(prev) => {
                     let idle_delta = sample.idle.saturating_sub(prev.idle);
                     let total_delta = sample.total.saturating_sub(prev.total);
@@ -221,17 +297,19 @@ mod linux {
                 None => 0.0,
             })
             .collect();
-        *previous = samples;
+        *previous = samples.into_iter().collect();
         usage
     }
 
-    fn parse_proc_stat_per_core(contents: &str) -> Vec<CpuSample> {
+    fn parse_proc_stat_per_core(contents: &str) -> Vec<(usize, CpuSample)> {
         contents
             .lines()
-            .filter(|line| {
-                line.starts_with("cpu") && line[3..].starts_with(|c: char| c.is_ascii_digit())
+            .filter_map(|line| {
+                let rest = line.strip_prefix("cpu")?;
+                let (id, _) = rest.split_once(char::is_whitespace)?;
+                let id: usize = id.parse().ok()?;
+                Some((id, parse_cpu_line(line)?))
             })
-            .filter_map(parse_cpu_line)
             .collect()
     }
 
@@ -247,7 +325,9 @@ mod linux {
         let idle_all = fields[3].saturating_add(fields[4]);
         Some(CpuSample {
             idle: idle_all,
-            total: fields.iter().sum(),
+            total: fields
+                .iter()
+                .fold(0u64, |sum, field| sum.saturating_add(*field)),
         })
     }
 
@@ -271,51 +351,97 @@ mod linux {
     }
 
     fn net_speed() -> NetSpeedStat {
-        static SAMPLER: OnceLock<Mutex<Option<(std::time::Instant, u64, u64)>>> = OnceLock::new();
+        type NetSampler = Mutex<
+            Option<(
+                std::time::Instant,
+                std::collections::HashMap<String, (u64, u64)>,
+            )>,
+        >;
+        static SAMPLER: OnceLock<NetSampler> = OnceLock::new();
         let contents = match fs::read_to_string("/proc/net/dev") {
             Ok(contents) => contents,
             Err(_) => return NetSpeedStat::default(),
         };
-        let (rx, tx) = parse_net_dev(&contents);
+        // Per-interface deltas: an interface appearing or
+        // disappearing must not spike/zero the aggregate (its
+        // counters are not comparable across the change).
+        let current: std::collections::HashMap<String, (u64, u64)> =
+            parse_net_dev_ifaces(&contents)
+                .into_iter()
+                .map(|(name, rx, tx)| (name, (rx, tx)))
+                .collect();
         let sampler = SAMPLER.get_or_init(|| Mutex::new(None));
-        let mut previous = sampler.lock().expect("net sampler poisoned");
+        let mut previous = lock(sampler);
         let now = std::time::Instant::now();
-
-        match previous.replace((now, rx, tx)) {
-            Some((at, prev_rx, prev_tx)) => {
-                let elapsed = now.duration_since(at).as_secs_f64();
-                if elapsed > 0.0 {
-                    NetSpeedStat {
-                        in_speed: rx.saturating_sub(prev_rx) as f64 / elapsed,
-                        out_speed: tx.saturating_sub(prev_tx) as f64 / elapsed,
+        match previous.replace((now, current.clone())) {
+            Some((at, prev)) => {
+                let elapsed = now.saturating_duration_since(at).as_secs_f64();
+                if elapsed <= 0.0 {
+                    return NetSpeedStat::default();
+                }
+                let (mut rx_delta, mut tx_delta) = (0u64, 0u64);
+                for (iface, (rx, tx)) in &current {
+                    if let Some((prev_rx, prev_tx)) = prev.get(iface) {
+                        rx_delta = rx_delta.saturating_add(rx.saturating_sub(*prev_rx));
+                        tx_delta = tx_delta.saturating_add(tx.saturating_sub(*prev_tx));
                     }
-                } else {
-                    NetSpeedStat::default()
+                }
+                NetSpeedStat {
+                    in_speed: rx_delta as f64 / elapsed,
+                    out_speed: tx_delta as f64 / elapsed,
                 }
             }
             None => NetSpeedStat::default(),
         }
     }
 
-    /// Sum rx/tx bytes over non-loopback interfaces.
-    fn parse_net_dev(contents: &str) -> (u64, u64) {
-        let mut rx = 0u64;
-        let mut tx = 0u64;
+    /// Rx/tx bytes per non-loopback interface.
+    fn parse_net_dev_ifaces(contents: &str) -> Vec<(String, u64, u64)> {
+        let mut ifaces = Vec::new();
         for line in contents.lines() {
             let Some((iface, rest)) = line.split_once(':') else {
                 continue;
             };
-            if iface.trim() == "lo" {
+            let iface = iface.trim();
+            if iface == "lo" || is_virtual_iface(iface) {
                 continue;
             }
             let fields: Vec<&str> = rest.split_whitespace().collect();
             if fields.len() < 16 {
                 continue;
             }
-            rx = rx.saturating_add(fields[0].parse::<u64>().unwrap_or(0));
-            tx = tx.saturating_add(fields[8].parse::<u64>().unwrap_or(0));
+            ifaces.push((
+                iface.to_string(),
+                fields[0].parse::<u64>().unwrap_or(0),
+                fields[8].parse::<u64>().unwrap_or(0),
+            ));
         }
-        (rx, tx)
+        ifaces
+    }
+
+    /// Container/virtual interfaces whose counters duplicate
+    /// the physical interface's traffic (docker bridge + veth
+    /// pairs count the same bytes again).
+    fn is_virtual_iface(iface: &str) -> bool {
+        iface == "docker0"
+            || iface.starts_with("veth")
+            || iface.starts_with("br-")
+            || iface.starts_with("virbr")
+            || iface.starts_with("cni")
+            || iface.starts_with("flannel")
+            || iface.starts_with("kube")
+            || iface.starts_with("cali")
+    }
+
+    /// Sum rx/tx bytes over non-loopback interfaces.
+    #[cfg(test)]
+    fn parse_net_dev(contents: &str) -> (u64, u64) {
+        parse_net_dev_ifaces(contents).into_iter().fold(
+            (0u64, 0u64),
+            |(rx, tx), (_, iface_rx, iface_tx)| {
+                (rx.saturating_add(iface_rx), tx.saturating_add(iface_tx))
+            },
+        )
     }
 
     fn parse_meminfo(contents: &str) -> std::collections::HashMap<&'static str, u64> {
@@ -401,7 +527,8 @@ mod linux {
                 "cpu  100 5 20 200 10 1 2 3\ncpu0 50 0 10 100 5 0 1 0\ncpu1 50 5 10 100 5 1 1 3\nintr 0\n",
             );
             assert_eq!(cores.len(), 2);
-            assert_eq!(cores[0].idle, 105);
+            assert_eq!(cores[0].0, 0);
+            assert_eq!(cores[0].1.idle, 105);
             assert_eq!(parse_loadavg("0.50 1.25 2.00 1/100 123"), [0.5, 1.25, 2.0]);
             let (rx, tx) = parse_net_dev(
                 "Inter-| Receive | Transmit\n face |bytes packets\n    lo: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n  eth0: 3000 1 0 0 0 0 0 0 4000 1 0 0 0 0 0 0\n",

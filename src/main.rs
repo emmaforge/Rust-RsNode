@@ -12,7 +12,6 @@ mod logging;
 mod management;
 mod panel;
 mod protocols;
-mod pxboard;
 mod routing;
 mod runtime;
 mod standalone;
@@ -61,6 +60,7 @@ fn tune_allocator() {
     }
     tokio::spawn(async {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -76,11 +76,27 @@ fn tune_allocator() {}
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tune_allocator();
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let argument = arguments.first().map(String::as_str);
+    // args_os + lossy: a non-UTF-8 argument must not panic.
+    let mut arguments: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // `--` forces the next argument to be treated as a config
+    // path even when it is named like a subcommand (health...).
+    let forced_path = if arguments.first().is_some_and(|arg| arg == "--") {
+        arguments.remove(0);
+        true
+    } else {
+        false
+    };
+    let argument = if forced_path {
+        None
+    } else {
+        arguments.first().map(String::as_str)
+    };
     match argument {
         Some("--supported-panels") => {
-            println!("xboard pxboard");
+            println!("xboard");
             return Ok(());
         }
         Some("--version" | "-V" | "version") => {
@@ -153,7 +169,8 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     }
 
-    let config_path = argument
+    let config_path = arguments
+        .first()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config.toml"));
 
@@ -162,7 +179,11 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        // Only a regular file, never a directory and never
+        // through a symlink to some other file.
+        if std::fs::symlink_metadata(&config_path).is_ok_and(|meta| meta.file_type().is_file()) {
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
     }
     let config = match load_config_sanitized(&config_path).await {
         Ok(config) => config,
@@ -248,9 +269,11 @@ async fn config_check(path: PathBuf) -> anyhow::Result<()> {
                 };
                 match routing::load_custom_config(&custom_path).await {
                     Ok(_) => {}
-                    Err(error) => {
+                    Err(_error) => {
+                        // Details withheld: dns errors can echo a
+                        // server string carrying credentials.
                         eprintln!(
-                            "config invalid: {}: custom_config {}: {error:#}",
+                            "config invalid: {}: custom_config {} is invalid (details withheld; check dns/outbounds/route sections)",
                             path.display(),
                             custom_path.display()
                         );
@@ -333,7 +356,15 @@ async fn panel_check(path: PathBuf) -> anyhow::Result<()> {
                     }
                 };
                 node_client.fetch_users(None).await?;
-                Ok(format!("node protocol {}", remote.protocol))
+                Ok(format!(
+                    "node protocol {}",
+                    remote
+                        .protocol
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .take(32)
+                        .collect::<String>()
+                ))
             }
         }
     }
@@ -370,9 +401,17 @@ fn classify_panel_error(error: &anyhow::Error) -> &'static str {
         .collect::<Vec<_>>()
         .join(": ")
         .to_lowercase();
-    if chain.contains("401") || chain.contains("403") {
+    let has_status = |code: &str| {
+        chain.match_indices(code).any(|(index, _)| {
+            let before = chain[..index].chars().next_back();
+            let after = chain[index + code.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_digit())
+                && !after.is_some_and(|c| c.is_ascii_digit())
+        })
+    };
+    if has_status("401") || has_status("403") {
         "the panel rejected the machine key or machine id (authentication failed)"
-    } else if chain.contains("404") {
+    } else if has_status("404") {
         "the panel address answered 404 (wrong panel address or panel type)"
     } else if chain.contains("decode") || chain.contains("json") {
         "the panel answered with an unexpected response (wrong panel address or panel type)"
@@ -456,18 +495,22 @@ fn parse_health_port(value: &str) -> u16 {
 /// expected status body, so an unrelated service squatting on the
 /// port does not count as healthy.
 async fn probe_health(port: u16) -> bool {
+    // One overall deadline for connect + write + read: a peer
+    // that accepts but never reads must not hang the probe
+    // (and the watchdog/monitor driving it) on write_all.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let connect = TcpStream::connect(("127.0.0.1", port));
-    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(3), connect).await else {
+    let Ok(Ok(mut stream)) = tokio::time::timeout_at(deadline, connect).await else {
         return false;
     };
     let request =
         format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).await.is_err() {
-        return false;
+    match tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes())).await {
+        Ok(Ok(())) => {}
+        _ => return false,
     }
     let mut response = Vec::with_capacity(512);
     let mut buffer = [0u8; 512];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         match tokio::time::timeout_at(deadline, stream.read(&mut buffer)).await {
             Ok(Ok(0)) => break,
@@ -526,7 +569,14 @@ async fn health_supervisor(config_path: PathBuf, initial_port: u16) {
     let mut desired_port = initial_port;
     let mut last_failed_port: Option<u16> = None;
 
+    let mut last_config_stamp: Option<(u64, std::time::SystemTime)> = None;
     loop {
+        if server.as_ref().is_some_and(|handle| handle.is_finished()) {
+            // Listener task died: rebind on this tick instead of
+            // reporting healthy forever with nothing serving.
+            server = None;
+            serving_port = 0;
+        }
         if desired_port != serving_port {
             if desired_port == 0 {
                 if let Some(handle) = server.take() {
@@ -565,8 +615,16 @@ async fn health_supervisor(config_path: PathBuf, initial_port: u16) {
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Some(port) = read_health_port(&config_path).await {
-            desired_port = port;
+        // Only re-parse when the file changed (avoids a full
+        // parse + token_env env read every 5s for life).
+        let stamp = std::fs::metadata(&config_path)
+            .ok()
+            .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+        if stamp != last_config_stamp {
+            last_config_stamp = stamp;
+            if let Some(port) = read_health_port(&config_path).await {
+                desired_port = port;
+            }
         }
     }
 }
@@ -607,8 +665,11 @@ async fn handle_health_connection(mut stream: TcpStream) {
         }
     }
     let response = health_response_for_request(&request);
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
 
 fn health_response_for_request(request: &[u8]) -> String {

@@ -121,7 +121,7 @@ fn builds_mieru_server_config() {
     else {
         panic!("expected Mieru config");
     };
-    assert_eq!(config.listen, "[::]:8964".parse().unwrap());
+    assert_eq!(config.listen, "127.0.0.1:8964".parse().unwrap());
     assert_eq!(config.users.len(), 1);
     assert_eq!(config.users[0].username, "mieru-secret");
     assert_eq!(config.users[0].password, "mieru-secret");
@@ -192,7 +192,7 @@ fn builds_shadowsocks_legacy_server_config() {
     else {
         panic!("expected Shadowsocks config");
     };
-    assert_eq!(config.listen, "[::]:8388".parse().unwrap());
+    assert_eq!(config.listen, "127.0.0.1:8388".parse().unwrap());
     assert_eq!(config.method, "aes-128-gcm");
     assert_eq!(config.password, "ss-secret");
     assert!(config.users.is_empty());
@@ -328,7 +328,7 @@ fn shadowsocks_2022_uuid_keys_stay_stable_when_user_count_changes() {
             server_key: server_key.into(),
             ..Default::default()
         };
-        let users = vec![
+        let users = [
             PanelUser {
                 id: 1001,
                 uuid: "a3482e88-686a-4a58-8126-99c9df64b7bf".into(),
@@ -446,7 +446,7 @@ fn builds_mieru_server_config_ignoring_xboard_tls_ws_or_multiplex() {
     else {
         panic!("expected Mieru config");
     };
-    assert_eq!(config.listen, "[::]:8964".parse().unwrap());
+    assert_eq!(config.listen, "127.0.0.1:8964".parse().unwrap());
     assert_eq!(config.users.len(), 1);
     assert_eq!(config.transport, ::aerion::MieruTransport::Tcp);
 }
@@ -494,7 +494,7 @@ async fn builds_naive_server_config() {
     else {
         panic!("expected Naive config");
     };
-    assert_eq!(config.listen, "[::]:8443".parse().unwrap());
+    assert_eq!(config.listen, "127.0.0.1:8443".parse().unwrap());
     assert_eq!(config.username, "alice@example.com");
     assert_eq!(config.password, "alice-pass");
     assert_eq!(config.users, vec!["bob@example.com:bob-pass"]);
@@ -555,7 +555,7 @@ async fn builds_hysteria2_server_config_from_xboard_obfs_fields() {
     else {
         panic!("expected Hysteria2 config");
     };
-    assert_eq!(config.listen, "[::]:8444".parse().unwrap());
+    assert_eq!(config.listen, "127.0.0.1:8444".parse().unwrap());
     assert_eq!(config.users, vec!["password-secret", "uuid-secret"]);
     assert_eq!(config.obfs.as_deref(), Some("salamander"));
     assert_eq!(config.obfs_password.as_deref(), Some("xboard-obfs-secret"));
@@ -713,6 +713,24 @@ fn credentials_changed_detects_user_modifications() {
         &user_removed
     ));
 
+    // TUIC password-only rotation must reload the listener.
+    let mut tuic_base = base_users.clone();
+    tuic_base[0].password = "old-password".to_string();
+    let mut tuic_rotated = tuic_base.clone();
+    tuic_rotated[0].password = "new-password".to_string();
+    assert!(credentials_changed(
+        ProtocolKind::Tuic,
+        &remote,
+        &tuic_base,
+        &tuic_rotated
+    ));
+    assert!(!credentials_changed(
+        ProtocolKind::Tuic,
+        &remote,
+        &tuic_base,
+        &tuic_base
+    ));
+
     // User credential changed -> true
     let mut credential_changed = base_users.clone();
     credential_changed[0].uuid = "new-uuid-1".to_string();
@@ -725,9 +743,10 @@ fn credentials_changed_detects_user_modifications() {
 }
 
 #[tokio::test]
-async fn builds_flux_xboard_and_pxboard_equivalently_and_dedups_listeners() -> anyhow::Result<()> {
+async fn builds_flux_xboard_and_dedups_listeners() -> anyhow::Result<()> {
     let (tcp_priv, _) = ::aerion::flux::generate_flux_x25519_keypair()?;
     let (udp_priv, _) = ::aerion::flux::generate_flux_x25519_keypair()?;
+    let (origin_priv, _) = ::aerion::flux::generate_flux_x25519_keypair()?;
     let xboard_remote: NodeConfigResponse = serde_json::from_value(json!({
         "protocol": "flux",
         "host": "edge.example.com",
@@ -769,7 +788,8 @@ async fn builds_flux_xboard_and_pxboard_equivalently_and_dedups_listeners() -> a
                     "http_host": "cdn.example.com",
                     "http_path": "/flux-ws",
                     "security": "tls",
-                    "cert_mode": "origin_plain"
+                    "cert_mode": "origin_plain",
+                    "private_key": origin_priv
                 },
                 {
                     "id": "udp-hop",
@@ -777,68 +797,6 @@ async fn builds_flux_xboard_and_pxboard_equivalently_and_dedups_listeners() -> a
                     "transport": "udp",
                     "security": "obfs",
                     "private_key": udp_priv,
-                    "role": "udp_relay",
-                    "weight": 80
-                }
-            ]
-        }
-    }))?;
-
-    let pxboard_remote = crate::pxboard::adapt_pxboard_node_config(json!({
-        "protocol": "flux",
-        "host": "edge.example.com",
-        "listen": { "host": "0.0.0.0", "port": 443 },
-        "transport": { "type": "tcp", "settings": {} },
-        "security": {
-            "mode": "none",
-            "serverName": "",
-            "tlsSettings": {},
-            "reality": null,
-            "certificate": null
-        },
-        "protocolOptions": {
-            "ipStrategy": "latency",
-            "standbyChannels": 2,
-            "channelMaxMbps": 35,
-            "rotationIntervalSec": 180,
-            "rotationBytesMb": 96,
-            "channels": [
-                {
-                    "id": "ct-v4-relay",
-                    "connectHost": "ct.example.com",
-                    "connectPorts": "20443",
-                    "listenPorts": "8443",
-                    "transport": "tcp",
-                    "security": "obfs",
-                    "privateKey": tcp_priv
-                },
-                {
-                    "id": "cu-v6-relay",
-                    "connectHost": "cu6.example.com",
-                    "connectPorts": "30443",
-                    "listenPorts": "8443",
-                    "transport": "tcp",
-                    "security": "obfs",
-                    "privateKey": tcp_priv
-                },
-                {
-                    "id": "cdn-ws",
-                    "connectHost": "cdn.example.com",
-                    "connectPorts": "443",
-                    "listenIp": "127.0.0.1",
-                    "listenPorts": "18080",
-                    "transport": "http",
-                    "httpMode": "ws",
-                    "httpHost": "cdn.example.com",
-                    "httpPath": "/flux-ws",
-                    "security": "tls",
-                    "certMode": "origin_plain"
-                },
-                {
-                    "id": "udp-hop",
-                    "connectPorts": "21000-21002",
-                    "transport": "udp",
-                    "privateKey": udp_priv,
                     "role": "udp_relay",
                     "weight": 80
                 }
@@ -864,35 +822,31 @@ async fn builds_flux_xboard_and_pxboard_equivalently_and_dedups_listeners() -> a
     else {
         panic!("expected Flux config for Xboard")
     };
-    let BuiltServerConfig::Flux(px_cfg) =
-        build_server_config(ProtocolKind::Flux, &pxboard_remote, &users).await?
-    else {
-        panic!("expected Flux config for PxBoard")
-    };
-
     assert!(!protocol_requires_listener_user_reload(ProtocolKind::Flux));
     assert_eq!(xb_cfg.key, "alice-flux-uuid");
     assert_eq!(xb_cfg.users, ["bob-flux-uuid"]);
-    assert_eq!(
-        pxboard_remote.flux.as_ref().unwrap()["channel_max_mbps"],
-        35
-    );
+    assert_eq!(xboard_remote.flux.as_ref().unwrap()["channel_max_mbps"], 35);
     // 4 logical channels -> 3 physical listener groups because ct-v4-relay & cu-v6-relay share :: :8443/tcp
     assert_eq!(xb_cfg.listeners.len(), 3);
-    assert_eq!(px_cfg.listeners.len(), 3);
     assert_eq!(xb_cfg.listeners[0].ports, vec![8443]);
     assert_eq!(xb_cfg.listeners[1].ports, vec![18080]);
     assert_eq!(xb_cfg.listeners[2].ports, vec![21000, 21001, 21002]);
-    for (a, b) in xb_cfg.listeners.iter().zip(px_cfg.listeners.iter()) {
-        assert_eq!(a.listen_ip, b.listen_ip);
-        assert_eq!(a.ports, b.ports);
-        assert_eq!(a.transport, b.transport);
-        assert_eq!(a.http_mode, b.http_mode);
-        assert_eq!(a.http_path, b.http_path);
-        assert_eq!(a.security, b.security);
-        assert_eq!(a.cert_mode, b.cert_mode);
-        assert_eq!(a.private_key, b.private_key);
-    }
+    // Listener groups keep the channel fields they were built
+    // from (tcp group first, then the ws/http group).
+    assert_eq!(
+        xb_cfg.listeners[0].transport,
+        ::aerion::FluxTransportKind::Tcp
+    );
+    assert_eq!(
+        xb_cfg.listeners[1].transport,
+        ::aerion::FluxTransportKind::Http
+    );
+    assert_eq!(xb_cfg.listeners[1].http_mode, ::aerion::FluxHttpMode::Ws);
+    assert_eq!(xb_cfg.listeners[1].http_path, "/flux-ws");
+    assert_eq!(
+        xb_cfg.listeners[1].cert_mode,
+        ::aerion::FluxCertMode::OriginPlain
+    );
 
     // Conflicting security on the same local port must be rejected explicitly
     let conflict_remote: NodeConfigResponse = serde_json::from_value(json!({
@@ -1051,11 +1005,57 @@ fn parse_multiplex_panel_shape() {
 }
 
 #[test]
+fn parse_anytls_multiplex_panel_shape() {
+    // Panel switch on: enabled + max_streams honoured for the
+    // native AnyTLS frame multiplexing; sing-mux tuning fields
+    // validated and warned, not fatal.
+    let mut remote = NodeConfigResponse {
+        multiplex: Some(json!({
+            "enabled": true,
+            "protocol": "yamux",
+            "max_connections": 4,
+            "min_streams": 8,
+            "max_streams": 32,
+            "padding": true,
+            "brutal": {"enabled": false, "up_mbps": 0, "down_mbps": 0}
+        })),
+        ..Default::default()
+    };
+    let options = parse_anytls_multiplex(&remote).unwrap();
+    assert!(options.enabled);
+    assert_eq!(options.max_streams, 32);
+    // The switch is accepted for anytls (not warn-ignored).
+    assert!(reject_unimplemented_security_config("anytls", &remote).is_ok());
+
+    // Oversized max_streams caps at the protocol limit.
+    remote.multiplex = Some(json!({"enabled": true, "max_streams": 99999}));
+    assert_eq!(parse_anytls_multiplex(&remote).unwrap().max_streams, 1024);
+
+    // Brutal still fails loudly, as for sing-mux protocols.
+    remote.multiplex = Some(json!({
+        "enabled": true,
+        "brutal": {"enabled": true, "up_mbps": 100, "down_mbps": 100}
+    }));
+    assert!(parse_anytls_multiplex(&remote).is_err());
+
+    // Off / absent keeps historical behaviour.
+    remote.multiplex = Some(json!({"enabled": false}));
+    assert!(!parse_anytls_multiplex(&remote).unwrap().enabled);
+    remote.multiplex = None;
+    assert!(!parse_anytls_multiplex(&remote).unwrap().enabled);
+    remote.multiplex = Some(json!(true));
+    let options = parse_anytls_multiplex(&remote).unwrap();
+    assert!(options.enabled);
+    assert_eq!(options.max_streams, 0);
+}
+
+#[test]
 fn counter_delta_treats_decrease_as_reset() {
     assert_eq!(counter_delta(100, 40), 60);
     assert_eq!(counter_delta(40, 40), 0);
+    // Same-generation decrease = refund, never re-bill.
+    assert_eq!(counter_delta(50, 1000), 0);
     // Fresh state after removal/re-add: whole value is new.
-    assert_eq!(counter_delta(50, 1000), 50);
 }
 
 fn ss_controller() -> (Arc<ServerController>, Arc<Accounting>) {
@@ -1157,9 +1157,54 @@ async fn removed_and_readded_user_counters_not_lost_or_doubled() -> anyhow::Resu
     Ok(())
 }
 
+#[tokio::test]
+async fn removed_and_readded_fresh_exceeding_retired_final_not_undercounted() -> anyhow::Result<()>
+{
+    // H3 end to end: retired final 100 (never flushed) plus a
+    // re-added state that already accrued 1500 before the next
+    // flush must bill 1600, not 1500.
+    let (controller, accounting) = ss_controller();
+    let probe = std::net::TcpListener::bind("[::]:0")?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    controller.apply_remote_config(&ss_remote(port)).await?;
+    controller.replace_users(&[ss_user()]).await?;
+    let session = controller.core.authenticate("user-secret").await?;
+    session.record_upload(100).await?;
+    drop(session);
+    // Remove + re-add directly on the core, without the
+    // controller's replace-time flushes, so the retired final
+    // and the fresh state land in ONE drained snapshot.
+    controller.core.replace_users(Vec::new())?;
+    controller
+        .core
+        .replace_users(vec![::aerion::core::CoreUser::password("7", "user-secret")])?;
+    let session = controller.core.authenticate("user-secret").await?;
+    session.record_upload(1_500).await?;
+    drop(session);
+    controller.flush_traffic().await?;
+    assert_eq!(accounting.snapshot_traffic(0).get(&7), Some(&[1_600, 0]));
+    // A second flush of the same cumulative counters bills 0.
+    controller.flush_traffic().await?;
+    assert!(accounting.snapshot_traffic(0).is_empty());
+    Ok(())
+}
+
 fn traffic_snapshot(user_id: &str, upload: u64, download: u64) -> ::aerion::core::TrafficSnapshot {
+    state_snapshot(user_id, upload, download, false, 1)
+}
+
+fn state_snapshot(
+    user_id: &str,
+    upload: u64,
+    download: u64,
+    retired: bool,
+    generation: u64,
+) -> ::aerion::core::TrafficSnapshot {
     ::aerion::core::TrafficSnapshot {
         user_id: user_id.to_string(),
+        retired,
+        generation,
         upload_bytes: upload,
         download_bytes: download,
         online_sessions: 0,
@@ -1169,6 +1214,14 @@ fn traffic_snapshot(user_id: &str, upload: u64, download: u64) -> ::aerion::core
         quota_remaining_bytes: None,
         max_online_sessions: None,
         max_online_ips: None,
+    }
+}
+
+fn baseline(counters: [u64; 2]) -> TrafficBaseline {
+    TrafficBaseline {
+        generation: 1,
+        counters,
+        settled_retired_generation: 0,
     }
 }
 
@@ -1185,10 +1238,10 @@ fn flush_parse_failure_does_not_lose_retired_tail_or_double_count() {
         traffic_snapshot("also-bad", 1, 1),
         traffic_snapshot("9", 300, 100),
     ];
-    let mut last: HashMap<String, [u64; 2]> = HashMap::from([
-        ("7".to_string(), [400, 500]),
-        ("8".to_string(), [2_000, 200]),
-        ("stale".to_string(), [1, 1]),
+    let mut last: HashMap<String, TrafficBaseline> = HashMap::from([
+        ("7".to_string(), baseline([400, 500])),
+        ("8".to_string(), baseline([2_000, 200])),
+        ("stale".to_string(), baseline([1, 1])),
     ]);
     let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
     let error = account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
@@ -1202,9 +1255,9 @@ fn flush_parse_failure_does_not_lose_retired_tail_or_double_count() {
     // Deltas only, in snapshot order, tail included.
     assert_eq!(recorded, vec![(7, 600, 0), (8, 0, 500), (9, 300, 100)]);
     // Baselines advanced for accounted users; stale pruned.
-    assert_eq!(last.get("7"), Some(&[1_000, 500]));
-    assert_eq!(last.get("8"), Some(&[2_000, 700]));
-    assert_eq!(last.get("9"), Some(&[300, 100]));
+    assert_eq!(last.get("7"), Some(&baseline([1_000, 500])));
+    assert_eq!(last.get("8"), Some(&baseline([2_000, 700])));
+    assert_eq!(last.get("9"), Some(&baseline([300, 100])));
     assert!(!last.contains_key("stale"));
 
     // Caller retries after the error with the same cumulative
@@ -1227,18 +1280,125 @@ fn flush_accounts_retired_then_fresh_same_user_in_order() {
     // user's fresh state (50) in one snapshot, with a bad id
     // between them: sequential diffing bills 1000 then 50.
     let snapshots = vec![
-        traffic_snapshot("7", 1_000, 0),
+        state_snapshot("7", 1_000, 0, true, 10),
         traffic_snapshot("bad", 5, 5),
-        traffic_snapshot("7", 50, 10),
+        state_snapshot("7", 50, 10, false, 11),
     ];
-    let mut last: HashMap<String, [u64; 2]> = HashMap::new();
+    let mut last: HashMap<String, TrafficBaseline> = HashMap::new();
     let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
     let _ = account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
         recorded.push((uid, up, down));
     })
     .expect_err("bad id reported");
     assert_eq!(recorded, vec![(7, 1_000, 0), (7, 50, 10)]);
-    assert_eq!(last.get("7"), Some(&[50, 10]));
+    assert_eq!(
+        last.get("7"),
+        Some(&TrafficBaseline {
+            generation: 11,
+            counters: [50, 10],
+            settled_retired_generation: 10,
+        })
+    );
+}
+
+#[test]
+fn retired_then_fresh_bills_both_in_full_on_both_sides_of_final() {
+    // H3: fresh cumulative N >= retired final F used to lose
+    // the retired increment (F=100, N=1500 billed 1400). With
+    // explicit retired/generation marking both sides bill in
+    // full, in either direction, and a duplicate accounting of
+    // the same drained snapshot bills nothing twice.
+    let mut last: HashMap<String, TrafficBaseline> = HashMap::from([(
+        "7".to_string(),
+        TrafficBaseline {
+            generation: 10,
+            counters: [40, 10],
+            settled_retired_generation: 0,
+        },
+    )]);
+    let snapshots = vec![
+        state_snapshot("7", 100, 30, true, 10),
+        state_snapshot("7", 1_500, 20, false, 11),
+    ];
+    let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
+    account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
+        recorded.push((uid, up, down));
+    })
+    .expect("account retired+fresh");
+    // Retired increment 60/20 plus the whole fresh 1500/20.
+    assert_eq!(recorded, vec![(7, 60, 20), (7, 1_500, 20)]);
+
+    // Duplicate snapshot: retired generation already settled,
+    // fresh baseline already advanced — nothing re-bills.
+    let mut recorded_again: Vec<(i64, u64, u64)> = Vec::new();
+    account_traffic_snapshots(&snapshots, &mut last, |uid, up, down| {
+        recorded_again.push((uid, up, down));
+    })
+    .expect("re-account same snapshot");
+    assert_eq!(recorded_again, vec![(7, 0, 0), (7, 0, 0)]);
+
+    // N < F side, double retired, and retired-only followed by
+    // a fresh state in the next snapshot.
+    let mut last: HashMap<String, TrafficBaseline> = HashMap::new();
+    let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
+    let mut account = |snapshots: &[::aerion::core::TrafficSnapshot],
+                       last: &mut HashMap<String, TrafficBaseline>| {
+        account_traffic_snapshots(snapshots, last, |uid, up, down| {
+            recorded.push((uid, up, down));
+        })
+        .expect("account");
+    };
+    account(
+        &[
+            state_snapshot("7", 1_000, 0, true, 20),
+            state_snapshot("7", 50, 10, false, 21),
+        ],
+        &mut last,
+    );
+    account(
+        &[
+            state_snapshot("7", 100, 0, true, 30),
+            state_snapshot("7", 1_500, 0, true, 31),
+        ],
+        &mut last,
+    );
+    account(&[state_snapshot("7", 100, 0, true, 40)], &mut last);
+    account(&[state_snapshot("7", 1_500, 0, false, 41)], &mut last);
+    assert_eq!(
+        recorded,
+        vec![
+            (7, 1_000, 0),
+            (7, 50, 10),
+            (7, 100, 0),
+            (7, 1_500, 0),
+            (7, 100, 0),
+            (7, 1_500, 0),
+        ]
+    );
+}
+
+#[test]
+fn fresh_generation_after_reset_bills_full_then_diffs() {
+    // Normal reset across flushes (retired final drained in an
+    // earlier cycle): the new generation bills its whole
+    // cumulative value once, then diffs normally.
+    let mut last: HashMap<String, TrafficBaseline> = HashMap::new();
+    let mut recorded: Vec<(i64, u64, u64)> = Vec::new();
+    for snapshot in [
+        state_snapshot("7", 1_000, 500, false, 50),
+        state_snapshot("7", 50, 10, false, 51),
+        state_snapshot("7", 80, 10, false, 51),
+        state_snapshot("7", 80, 10, false, 51),
+    ] {
+        account_traffic_snapshots(&[snapshot], &mut last, |uid, up, down| {
+            recorded.push((uid, up, down));
+        })
+        .expect("account");
+    }
+    assert_eq!(
+        recorded,
+        vec![(7, 1_000, 500), (7, 50, 10), (7, 30, 0), (7, 0, 0)]
+    );
 }
 
 #[tokio::test]
@@ -1467,8 +1627,10 @@ async fn builds_hysteria2_masquerade_config() {
     };
     assert!(build_hysteria_config(&remote, &users).await.is_err());
     // Masquerade on another protocol is rejected up front.
-    let mut other = NodeConfigResponse::default();
-    other.masquerade = Some(json!("https://example.com"));
+    let other = NodeConfigResponse {
+        masquerade: Some(json!("https://example.com")),
+        ..Default::default()
+    };
     assert!(reject_unimplemented_security_config("trojan", &other).is_ok());
     assert!(reject_unimplemented_security_config("hysteria", &other).is_ok());
 }
@@ -1635,4 +1797,556 @@ fn config_and_users_fingerprints_are_stable_and_sensitive() {
     limited[0].device_limit = 1;
     assert_ne!(users_fingerprint(&users), users_fingerprint(&limited));
     assert_ne!(users_fingerprint(&users), users_fingerprint(&[]));
+    // Near-quota hints churn every poll and must not break the
+    // duplicate-sync gate (they travel via note_near_quota).
+    let mut hinted = users.clone();
+    hinted[0].near_quota = Some(serde_json::json!(true));
+    hinted[0].remaining_bytes = Some(serde_json::json!(12345));
+    hinted[0].quota_bytes = Some(serde_json::json!(99999));
+    hinted[0].remaining_ratio = Some(serde_json::json!(0.5));
+    assert_eq!(users_fingerprint(&users), users_fingerprint(&hinted));
+}
+
+/// H1 regression: the config fingerprint must change when ANY
+/// field changes, not just protocol/server_port/server_name (the
+/// only fields the redacted hand-written Debug prints). A
+/// fingerprint that misses a field makes apply_remote_config
+/// report success while the listener keeps the old config.
+#[test]
+fn config_fingerprint_covers_every_field() {
+    let base: NodeConfigResponse = serde_json::from_value(json!({
+        "protocol": "vless",
+        "listen_ip": "0.0.0.0",
+        "server_port": 443,
+        "network": "tcp",
+        "server_name": "node.example.com",
+        "tls": 2,
+        "cipher": "aes-256-gcm",
+        "flow": "xtls-rprx-vision",
+        "transport": {"type": "ws", "path": "/ws"},
+        "reality_settings": {
+            "private_key": "reality-private-key-a",
+            "short_id": "abcd",
+            "dest": "www.example.com:443"
+        },
+        "cert_config": {"cert_mode": "file", "cert_path": "/etc/cert.pem", "key_path": "/etc/key.pem"},
+        "routes": [{"id": 1, "match": ["geosite:cn"], "action": "direct"}],
+        "custom_outbounds": [{"tag": "out-a", "type": "direct"}],
+        "masquerade": {"type": "proxy", "url": "https://example.com"},
+        "multiplex": {"enabled": true, "protocol": "smux"},
+        "obfs": "salamander",
+        "flux": {"channels": [{"id": "ch1", "listen_ports": "8443"}]},
+        "sudoku": {"key": "sudoku-key-a"}
+    }))
+    .expect("parse base config");
+    let base_fingerprint = config_fingerprint(&base);
+    // Same config, same fingerprint (the gate still dedups).
+    assert_eq!(config_fingerprint(&base.clone()), base_fingerprint);
+
+    let mut mutations: Vec<(&str, NodeConfigResponse)> = Vec::new();
+    let mut mutated = |name: &'static str, change: &dyn Fn(&mut NodeConfigResponse)| {
+        let mut config = base.clone();
+        change(&mut config);
+        mutations.push((name, config));
+    };
+    mutated("protocol", &|c| c.protocol = "trojan".into());
+    mutated("server_port", &|c| c.server_port = 8443);
+    mutated("server_name", &|c| {
+        c.server_name = "other.example.com".into()
+    });
+    mutated("listen_ip", &|c| c.listen_ip = "127.0.0.1".into());
+    mutated("network", &|c| c.network = "udp".into());
+    mutated("network_settings", &|c| {
+        c.network_settings = Some(json!({"path": "/other"}))
+    });
+    mutated("transport", &|c| {
+        c.transport = Some(json!({"type": "grpc", "service_name": "svc"}))
+    });
+    mutated("flow", &|c| c.flow = String::new());
+    mutated("decryption", &|c| {
+        c.decryption = "mlkem768x25519plus".into()
+    });
+    mutated("cipher", &|c| c.cipher = "chacha20-poly1305".into());
+    mutated("server_key", &|c| c.server_key = "server-key-b".into());
+    mutated("host", &|c| c.host = "cdn.example.com".into());
+    mutated("tls", &|c| c.tls = Some(json!(1)));
+    mutated("tls_settings.server_name", &|c| {
+        c.tls_settings.server_name = "tls.example.com".into()
+    });
+    mutated("tls_settings.private_key", &|c| {
+        c.tls_settings.private_key = "tls-reality-key-b".into()
+    });
+    mutated("reality private_key", &|c| {
+        c.reality_settings.private_key = "reality-private-key-b".into()
+    });
+    mutated("reality short_id", &|c| {
+        c.reality_settings.short_id = "1234".into()
+    });
+    mutated("reality dest", &|c| {
+        c.reality_settings.dest = "other.example.com:443".into()
+    });
+    mutated("cert_config mode", &|c| {
+        c.cert_config.as_mut().unwrap().cert_mode = "acme".into()
+    });
+    mutated("cert_config key_pem", &|c| {
+        c.cert_config.as_mut().unwrap().key_pem = "-----BEGIN KEY-----".into()
+    });
+    mutated("cert_config extra", &|c| {
+        c.cert_config
+            .as_mut()
+            .unwrap()
+            .extra
+            .insert("dns_env".into(), json!({"TOKEN": "x"}));
+    });
+    mutated("routes", &|c| c.routes[0].action = "block".into());
+    mutated("custom_outbounds", &|c| {
+        c.custom_outbounds = vec![json!({"tag": "out-b", "type": "block"})]
+    });
+    mutated("custom_routes", &|c| {
+        c.custom_routes = vec![json!({"domain": ["a.example"], "action": "reject"})]
+    });
+    mutated("masquerade", &|c| {
+        c.masquerade = Some(json!({"type": "file", "path": "/var/www"}))
+    });
+    mutated("multiplex", &|c| {
+        c.multiplex = Some(json!({"enabled": false}))
+    });
+    mutated("obfs", &|c| c.obfs = Some(json!("none")));
+    mutated("obfs_password", &|c| c.obfs_password = "obfs-pass".into());
+    mutated("flux", &|c| {
+        c.flux = Some(json!({"channels": [{"id": "ch1", "listen_ports": "9443"}]}))
+    });
+    mutated("sudoku", &|c| {
+        c.sudoku = Some(json!({"key": "sudoku-key-b"}))
+    });
+    mutated("alpn", &|c| c.alpn = vec!["h2".into()]);
+    mutated("padding_scheme", &|c| {
+        c.padding_scheme = vec!["stop=8".into()]
+    });
+    mutated("fallbacks", &|c| {
+        c.fallbacks = Some(json!([{"dest": "127.0.0.1:80"}]))
+    });
+    mutated("domain", &|c| c.domain = "node.example.com".into());
+    mutated("auto_tls", &|c| c.auto_tls = true);
+    mutated("base_config", &|c| {
+        c.base_config = Some(crate::panel::BaseConfig {
+            push_interval: Some(json!(30)),
+            pull_interval: None,
+            ..Default::default()
+        })
+    });
+    mutated("up_mbps", &|c| c.up_mbps = Some(json!(100)));
+    mutated("congestion_control", &|c| {
+        c.congestion_control = "bbr".into()
+    });
+    mutated("traffic_pattern", &|c| {
+        c.traffic_pattern = "pattern-b".into()
+    });
+    mutated("plugin_opts", &|c| c.plugin_opts = "obfs=http".into());
+
+    assert!(mutations.len() >= 35, "mutation coverage shrank");
+    for (name, config) in mutations {
+        assert_ne!(
+            config_fingerprint(&config),
+            base_fingerprint,
+            "changing {name} must change the config fingerprint"
+        );
+    }
+}
+
+/// H2 regression: cert_mode=origin_plain must carry the
+/// operator's private_key into the Aerion server config (Aerion
+/// validate requires it), must not be inferred as Obfs just
+/// because a private_key is present, and must fail clearly when
+/// the key is missing.
+#[tokio::test]
+async fn flux_origin_plain_carries_private_key_and_requires_it() -> anyhow::Result<()> {
+    let (origin_priv, _) = ::aerion::flux::generate_flux_x25519_keypair()?;
+    let users = vec![PanelUser {
+        id: 1,
+        uuid: "alice-flux-uuid".into(),
+        ..Default::default()
+    }];
+
+    // No explicit security: private_key + origin_plain stays TLS.
+    let remote: NodeConfigResponse = serde_json::from_value(json!({
+        "protocol": "flux",
+        "server_port": 443,
+        "flux": {"channels": [{
+            "id": "cdn-ws",
+            "listen_ip": "127.0.0.1",
+            "listen_ports": "18080",
+            "transport": "http",
+            "http_mode": "ws",
+            "cert_mode": "origin_plain",
+            "private_key": origin_priv
+        }]}
+    }))?;
+    let BuiltServerConfig::Flux(config) =
+        build_server_config(ProtocolKind::Flux, &remote, &users).await?
+    else {
+        panic!("expected Flux config");
+    };
+    assert_eq!(config.listeners.len(), 1);
+    assert_eq!(
+        config.listeners[0].security,
+        ::aerion::FluxSecurityMode::Tls
+    );
+    assert_eq!(
+        config.listeners[0].cert_mode,
+        ::aerion::FluxCertMode::OriginPlain
+    );
+    assert_eq!(
+        config.listeners[0].private_key.as_deref(),
+        Some(origin_priv.as_str())
+    );
+
+    // Missing private_key: clear channel-named failure, not a
+    // late validate error or a silently broken listener.
+    let remote: NodeConfigResponse = serde_json::from_value(json!({
+        "protocol": "flux",
+        "server_port": 443,
+        "flux": {"channels": [{
+            "id": "cdn-ws",
+            "listen_ip": "127.0.0.1",
+            "listen_ports": "18080",
+            "transport": "http",
+            "http_mode": "ws",
+            "security": "tls",
+            "cert_mode": "origin_plain"
+        }]}
+    }))?;
+    let error = match build_server_config(ProtocolKind::Flux, &remote, &users).await {
+        Ok(_) => panic!("origin_plain without private_key must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("origin_plain requires private_key"),
+        "{error:#}"
+    );
+
+    // Malformed private_key is rejected at build time too.
+    let remote: NodeConfigResponse = serde_json::from_value(json!({
+        "protocol": "flux",
+        "server_port": 443,
+        "flux": {"channels": [{
+            "id": "cdn-ws",
+            "listen_ports": "18080",
+            "transport": "tcp",
+            "security": "tls",
+            "cert_mode": "origin_plain",
+            "private_key": "not-a-key"
+        }]}
+    }))?;
+    assert!(
+        build_server_config(ProtocolKind::Flux, &remote, &users)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+/// M1 regression: a listener that dies after startup must be
+/// respawned by an unchanged-config / unchanged-users sync, not
+/// gated away forever.
+#[tokio::test]
+async fn dead_listener_respawns_on_unchanged_sync() -> anyhow::Result<()> {
+    let (controller, _accounting) = ss_controller();
+    let probe = std::net::TcpListener::bind("[::]:0")?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let remote = ss_remote(port);
+    controller.apply_remote_config(&remote).await?;
+    controller.replace_users(&[ss_user()]).await?;
+    assert!(controller.listener_running().await);
+
+    async fn kill_listener(controller: &ServerController) {
+        let inner = controller.inner.lock().await;
+        let server = inner.as_ref().expect("listener present");
+        for handle in &server.handles {
+            handle.abort();
+        }
+        drop(inner);
+        for _ in 0..100 {
+            if !controller.listener_running().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("listener did not die");
+    }
+
+    // Same users, dead listener: replace_users respawns.
+    kill_listener(&controller).await;
+    controller.replace_users(&[ss_user()]).await?;
+    assert!(
+        controller.listener_running().await,
+        "same-user sync must respawn a dead listener"
+    );
+
+    // Same config, dead listener: apply_remote_config respawns.
+    kill_listener(&controller).await;
+    controller.apply_remote_config(&remote).await?;
+    assert!(
+        controller.listener_running().await,
+        "same-config apply must respawn a dead listener"
+    );
+
+    // Healthy listener + unchanged sync stays a no-op (no
+    // restart cancelling live sessions).
+    controller.apply_remote_config(&remote).await?;
+    controller.replace_users(&[ss_user()]).await?;
+    assert!(controller.listener_running().await);
+    controller.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn password_credentials_keep_significant_spaces() {
+    // Subscription may carry the raw password; trimming it here
+    // made the raw form unauthenticatable (Aerion core accepts
+    // the trimmed form as an unambiguous alias on top of raw).
+    let user = PanelUser {
+        id: 1,
+        uuid: " 11111111-1111-1111-1111-111111111111 ".into(),
+        password: " spaced secret ".into(),
+        email: " alice@example.com ".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        credentials_for_server(ProtocolKind::Naive, std::slice::from_ref(&user)).unwrap(),
+        vec!["alice@example.com: spaced secret ".to_string()]
+    );
+    assert_eq!(
+        credentials_for_server(ProtocolKind::Hysteria, std::slice::from_ref(&user)).unwrap(),
+        vec![
+            " spaced secret ".to_string(),
+            "11111111-1111-1111-1111-111111111111".to_string()
+        ]
+    );
+    // UUID-identifier protocols still trim the identifier.
+    assert_eq!(
+        credentials_for_server(ProtocolKind::Vless, &[user]).unwrap(),
+        vec!["11111111-1111-1111-1111-111111111111".to_string()]
+    );
+}
+
+#[test]
+fn probe_targets_cover_all_transports() {
+    let remote = NodeConfigResponse {
+        listen_ip: "127.0.0.1".into(),
+        server_port: 8443,
+        ..Default::default()
+    };
+    // SS empty network = tcp+udp, both probed.
+    let targets = probe_targets(ProtocolKind::Shadowsocks, &remote).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().any(|(_, _, udp)| !udp));
+    assert!(targets.iter().any(|(_, _, udp)| *udp));
+    // SS udp-only probes udp only.
+    let udp_only = NodeConfigResponse {
+        network: "udp".into(),
+        ..remote.clone()
+    };
+    assert_eq!(
+        probe_targets(ProtocolKind::Shadowsocks, &udp_only).unwrap(),
+        vec![("127.0.0.1".parse().unwrap(), 8443, true)]
+    );
+    // Mieru udp underlay probes udp.
+    let mieru_udp = NodeConfigResponse {
+        network: "udp".into(),
+        ..remote.clone()
+    };
+    assert_eq!(
+        probe_targets(ProtocolKind::Mieru, &mieru_udp).unwrap(),
+        vec![("127.0.0.1".parse().unwrap(), 8443, true)]
+    );
+    // Flux probes every channel port/transport.
+    let flux_remote: NodeConfigResponse = serde_json::from_value(json!({
+        "protocol": "flux",
+        "listen_ip": "127.0.0.1",
+        "server_port": 443,
+        "flux": {"channels": [
+            {"id": "a", "listen_ports": "8443", "transport": "tcp"},
+            {"id": "b", "listen_ports": "21000-21001", "transport": "udp"}
+        ]}
+    }))
+    .unwrap();
+    let targets = probe_targets(ProtocolKind::Flux, &flux_remote).unwrap();
+    assert_eq!(targets.len(), 3);
+    assert!(targets.contains(&("127.0.0.1".parse().unwrap(), 8443, false)));
+    assert!(targets.contains(&("127.0.0.1".parse().unwrap(), 21000, true)));
+    assert!(targets.contains(&("127.0.0.1".parse().unwrap(), 21001, true)));
+}
+
+#[test]
+fn finalmask_salamander_maps_to_hy2_obfs_and_conflicts_fail() {
+    let mut remote = NodeConfigResponse {
+        protocol: "hysteria".to_string(),
+        finalmask: Some(json!({
+            "udp": [{"type": "salamander", "settings": {"password": "mask-secret"}}]
+        })),
+        ..Default::default()
+    };
+    let (obfs, password) = hysteria2_obfs(&remote).expect("map finalmask");
+    assert_eq!(obfs.as_deref(), Some("salamander"));
+    assert_eq!(password.as_deref(), Some("mask-secret"));
+    validate_finalmask("hysteria", &remote).expect("hy2 finalmask ok");
+
+    // Same password via node obfs fields: fine. Different: loud.
+    remote.is_obfs = true;
+    remote.obfs_password = "mask-secret".to_string();
+    assert!(hysteria2_obfs(&remote).is_ok());
+    remote.obfs_password = "other-secret".to_string();
+    assert!(hysteria2_obfs(&remote).is_err());
+
+    // Placeholder shapes are not a mask.
+    remote.finalmask = Some(json!({"tcp": [], "udp": [], "quicParams": {}}));
+    assert_eq!(finalmask_salamander_password(&remote).unwrap(), None);
+
+    // Unsupported shapes fail instead of silently dropping.
+    remote.finalmask = Some(json!({"tcp": [{"type": "fragment"}]}));
+    assert!(validate_finalmask("hysteria", &remote).is_err());
+    remote.finalmask = Some(json!({
+        "udp": [{"type": "salamander", "settings": {"password": "x"}}],
+        "quicParams": {"udpHop": {"ports": "20000-30000"}}
+    }));
+    assert!(validate_finalmask("hysteria", &remote).is_err());
+    remote.finalmask = Some(json!({
+        "udp": [{"type": "salamander", "settings": {"password": "x"}}]
+    }));
+    assert!(validate_finalmask("vless", &remote).is_err());
+
+    // audit12 M-01: `enabled:false` is not an xray finalmask
+    // field; it must not swallow a real mask anywhere.
+    for shape in [
+        json!({"enabled": false, "udp": [{"type": "salamander", "settings": {"password": "x"}}]}),
+        json!({"tcp": [{"type": "fragment", "enabled": false}]}),
+        json!({"udp": [{"type": "salamander", "enabled": false, "settings": {"password": "x"}}]}),
+        json!({"quicParams": {"enabled": false, "udpHop": {"ports": "20000-30000"}}}),
+        // Unknown mask/settings keys fail loudly like xray compat.
+        json!({"udp": [{"type": "salamander", "settings": {"password": "x", "packetSize": 64}}]}),
+        json!({"udp": [{"type": "salamander", "settings": {"password": "x"}, "extra": 1}]}),
+        // Dual quic spellings: the snake copy must not hide.
+        json!({"quicParams": {"bbrProfile": "standard"},
+               "quic_params": {"udpHop": {"ports": "20000-30000"}}}),
+        // Non-string bbrProfile is not "standard".
+        json!({"quicParams": {"bbrProfile": 3}}),
+    ] {
+        remote.finalmask = Some(shape);
+        assert!(
+            validate_finalmask("hysteria", &remote).is_err(),
+            "shape must fail: {}",
+            remote.finalmask.as_ref().unwrap()
+        );
+    }
+    // Password is verbatim, spaces included.
+    remote.finalmask = Some(json!({
+        "udp": [{"type": "salamander", "settings": {"password": " x "}}]
+    }));
+    assert_eq!(
+        finalmask_salamander_password(&remote).unwrap().as_deref(),
+        Some(" x ")
+    );
+}
+
+#[test]
+fn unknown_panel_fields_are_captured_not_dropped() {
+    let remote: NodeConfigResponse = crate::panel::decode_panel_value(json!({
+        "protocol": "vless",
+        "server_port": 443,
+        "finalmask": {"udp": []},
+        "brand_new_field": {"enabled": true},
+        "encryption": "mlkem768x25519plus.native.0rtt.example"
+    }))
+    .expect("decode panel config");
+    assert!(remote.finalmask.is_some());
+    assert!(remote.extra.contains_key("brand_new_field"));
+    assert!(remote.extra.contains_key("encryption"));
+    assert!(!remote.extra.contains_key("protocol"));
+}
+
+#[test]
+fn network_settings_shapes_fail_loud_audit14() {
+    // M-F: non-object / wrong-typed network_settings must not
+    // silently read as empty; a JSON-string object is accepted.
+    let base = |settings: serde_json::Value| NodeConfigResponse {
+        network: "ws".to_string(),
+        network_settings: Some(settings),
+        ..Default::default()
+    };
+    assert!(vless_transport(&base(json!("/ws"))).is_err());
+    assert!(vless_transport(&base(json!([{"path": "/ws"}]))).is_err());
+    assert!(vless_transport(&base(json!({"path": {"x": 1}}))).is_err());
+    assert!(vless_transport(&base(json!({"headers": "Host: a"}))).is_err());
+    let ok = vless_transport(&base(json!(r#"{"path":"/ws"}"#))).expect("JSON-string settings");
+    assert_eq!(ok.path, "/ws");
+    assert!(vless_transport(&base(json!([]))).is_ok());
+    assert!(vless_transport(&base(json!(null))).is_ok());
+}
+
+#[test]
+fn panel_user_extra_and_finalmask_alias_audit14() {
+    // M-G: unknown PanelUser fields are captured and change
+    // the fingerprint; L-18: finalmask+finalMask double-write
+    // decodes (canonical wins) instead of freezing sync.
+    let users: crate::panel::UsersResponse = crate::panel::decode_panel_value(json!({
+        "users": [{"id": 1, "uuid": "u1", "new_limit_field": 7}]
+    }))
+    .expect("decode users");
+    assert!(users.users[0].extra.contains_key("new_limit_field"));
+    let plain = vec![PanelUser {
+        id: 1,
+        uuid: "u1".to_string(),
+        ..Default::default()
+    }];
+    assert_ne!(users_fingerprint(&plain), users_fingerprint(&users.users));
+
+    let remote: NodeConfigResponse = crate::panel::decode_panel_value(json!({
+        "protocol": "vless",
+        "server_port": 443,
+        "finalmask": {"udp": []},
+        "finalMask": {"udp": [{"type": "salamander"}]}
+    }))
+    .expect("finalmask double-write decodes");
+    assert_eq!(remote.finalmask, Some(json!({"udp": []})));
+}
+
+#[tokio::test]
+async fn audit33_flux_panel_kebab_options_and_skip_cert_verify() -> anyhow::Result<()> {
+    // L1: kebab options and skipCertVerify read on the
+    // panel surface like the mihomo surface.
+    let (priv_key, _) = ::aerion::flux::generate_flux_x25519_keypair()?;
+    let remote: NodeConfigResponse = serde_json::from_value(json!({
+        "protocol": "flux",
+        "host": "edge.example.com",
+        "listen_ip": "0.0.0.0",
+        "server_port": 443,
+        "flux": {
+            "ip-strategy": "dual",
+            "standby-channels": 2,
+            "rotation-interval-sec": 180,
+            "rotation-bytes-mb": 96,
+            "channels": [{
+                "id": "ch1",
+                "listen_ports": "8443",
+                "transport": "udp",
+                "security": "obfs",
+                "private_key": priv_key,
+                "skipCertVerify": true
+            }]
+        }
+    }))?;
+    let users = vec![PanelUser {
+        id: 1,
+        uuid: "alice-flux-uuid".into(),
+        ..Default::default()
+    }];
+    let BuiltServerConfig::Flux(cfg) =
+        build_server_config(ProtocolKind::Flux, &remote, &users).await?
+    else {
+        panic!("expected Flux config");
+    };
+    assert_eq!(cfg.listeners.len(), 1);
+    Ok(())
 }

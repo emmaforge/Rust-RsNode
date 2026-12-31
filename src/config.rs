@@ -6,6 +6,15 @@ use std::path::Path;
 /// Default local health-check port (xbnode parity). `0` disables the
 /// `/healthz` listener entirely.
 pub const DEFAULT_HEALTH_PORT: u16 = 65530;
+/// Hard ceiling for push/pull intervals (local or panel-sent).
+/// Anything larger is a units mistake (ms as s) or corruption;
+/// unbounded values overflowed `Instant + Duration` and killed
+/// the report task, silently stopping billing reports.
+pub const MAX_INTERVAL_SECONDS: u64 = 3600;
+pub const MIN_INTERVAL_SECONDS: u64 = 5;
+pub fn clamp_interval_seconds(value: u64) -> u64 {
+    value.clamp(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
+}
 
 fn default_health_port() -> u16 {
     DEFAULT_HEALTH_PORT
@@ -19,7 +28,8 @@ fn adaptive_reporting_is_default(enabled: &bool) -> bool {
     *enabled
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     /// Local `GET /healthz` listener port, bound on 127.0.0.1 only.
     /// Defaults to [`DEFAULT_HEALTH_PORT`]; `0` disables it. Each
@@ -71,7 +81,8 @@ pub struct AppConfig {
 
 /// `[routing]` section of the instance config, toggled by
 /// `rsnode block-ads` / `rsnode block-rules`.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RoutingConfig {
     #[serde(default)]
     pub block_ads: bool,
@@ -114,9 +125,62 @@ pub struct RoutingConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_routes: Vec<serde_json::Value>,
 }
+impl std::fmt::Debug for RoutingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("RoutingConfig").finish_non_exhaustive()
+    }
+}
 
 fn default_true() -> bool {
     true
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("health_port", &self.health_port)
+            .field("panel", &self.panel)
+            .field("routing", &self.routing)
+            .field("standalone", &self.standalone)
+            .field("local_cert", &"<redacted>")
+            .field("push_interval", &self.push_interval)
+            .field("pull_interval", &self.pull_interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for StandaloneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneConfig")
+            .field("enabled", &self.enabled)
+            .field("node", &self.node)
+            .field("users", &self.users)
+            .field("cert", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for StandaloneNodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneNodeConfig")
+            .field("protocol", &self.protocol)
+            .field("listen_ip", &self.listen_ip)
+            .field("server_port", &self.server_port)
+            .field("server_key", &"<redacted>")
+            .field("obfs_password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for StandaloneUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneUser")
+            .field("id", &self.id)
+            .field("uuid", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RoutingConfig {
@@ -166,20 +230,36 @@ impl AppConfig {
     /// stable: the CLI sanitizer keys on them to withhold parse
     /// details that could echo the panel key line.
     pub fn parse(path: &Path, raw: &str) -> anyhow::Result<Self> {
+        // audit19 L09: BOM tolerated like custom_config.
+        let raw = raw.trim_start_matches('\u{feff}');
         let is_yaml = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
-        let config: Self = if is_yaml {
+        let mut config: Self = if is_yaml {
             crate::yaml_config::parse_yaml_config(raw).context("parse YAML config")?
         } else {
             toml::from_str(raw).context("parse TOML config")?
         };
+        config.panel.api = config.panel.api.trim().trim_end_matches('/').to_string();
+        config.panel.node_type = config.panel.node_type.trim().to_string();
         config.validate()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, interval) in [
+            ("push_interval", self.push_interval),
+            ("pull_interval", self.pull_interval),
+        ] {
+            if let Some(interval) = interval
+                && !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&interval)
+            {
+                anyhow::bail!(
+                    "{name} must be between {MIN_INTERVAL_SECONDS} and {MAX_INTERVAL_SECONDS} seconds, got {interval}"
+                );
+            }
+        }
         if let Some(custom) = &self.routing.custom_config
             && custom.trim().is_empty()
         {
@@ -221,6 +301,7 @@ pub enum BindingMode {
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PanelConfig {
     #[serde(default, rename = "type")]
     pub panel_type: PanelType,
@@ -299,7 +380,7 @@ impl PanelConfig {
 
     pub fn is_unconfigured(&self) -> bool {
         self.api.trim().is_empty()
-            && self.key.trim().is_empty()
+            && self.key.is_empty()
             && self.machine_id <= 0
             && self.node_id.is_none_or(|id| id <= 0)
     }
@@ -314,6 +395,9 @@ impl PanelConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        // The key itself is used verbatim (never trimmed), but a
+        // whitespace-only key is a configuration error, not a
+        // credential.
         if self.key.trim().is_empty() {
             anyhow::bail!("panel key must not be empty");
         }
@@ -325,11 +409,6 @@ impl PanelConfig {
                  node_id (node mode), got machine_id={} node_id={}",
                 self.machine_id,
                 self.node_id.unwrap_or_default()
-            );
-        }
-        if node && self.panel_type == PanelType::Pxboard {
-            anyhow::bail!(
-                "pxboard panels bind by machine only; node mode requires type = \"xboard\""
             );
         }
         let node_type = self.node_type.trim();
@@ -373,12 +452,17 @@ impl PanelConfig {
     }
 }
 
+/// Panel family this instance binds to. RsNode supports
+/// rust-xboard (Xboard) only: PxBoard compatibility was removed
+/// (2026-12-28), so `type = "pxboard"` in a config is now a
+/// parse error instead of a silently tolerated binding. The
+/// field itself stays so existing `type = "xboard"` configs
+/// keep parsing.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PanelType {
     #[default]
     Xboard,
-    Pxboard,
 }
 
 // ---------------------------------------------------------------------
@@ -387,7 +471,8 @@ pub enum PanelType {
 
 /// Locally managed node that runs without panel handshake, polling,
 /// reporting, or WebSocket sync (xbnode `StandaloneConfig`).
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -404,7 +489,8 @@ pub struct StandaloneConfig {
 
 /// The subset of panel node config needed for a working local
 /// inbound (xbnode `StandaloneNodeConfig`, field for field).
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneNodeConfig {
     #[serde(default)]
     pub protocol: String,
@@ -479,6 +565,7 @@ pub struct StandaloneNodeConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneRouteRule {
     #[serde(default, skip_serializing_if = "i64_is_zero")]
     pub id: i64,
@@ -491,6 +578,7 @@ pub struct StandaloneRouteRule {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneCustomRouteRule {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
@@ -503,6 +591,7 @@ pub struct StandaloneCustomRouteRule {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneRouteMatch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
@@ -521,6 +610,7 @@ pub struct StandaloneRouteMatch {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneRouteAction {
     #[serde(default, rename = "type", skip_serializing_if = "String::is_empty")]
     pub action_type: String,
@@ -529,6 +619,7 @@ pub struct StandaloneRouteAction {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneMultiplexConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -547,6 +638,7 @@ pub struct StandaloneMultiplexConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneBrutalConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -556,7 +648,8 @@ pub struct StandaloneBrutalConfig {
     pub down_mbps: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneUser {
     pub id: i64,
     #[serde(default)]
@@ -566,10 +659,19 @@ pub struct StandaloneUser {
     /// this is a superset — empty means "use uuid").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
+    /// Naive username. Required for standalone Naive nodes (the
+    /// credential is `email:password`); ignored by other
+    /// protocols. Absent in older configs (serde default).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub email: String,
     #[serde(default, skip_serializing_if = "i64_is_zero")]
     pub speed_limit: i64,
     #[serde(default, skip_serializing_if = "i64_is_zero")]
     pub device_limit: i64,
+    /// Max concurrent sessions (panel `connection_limit`
+    /// semantics; 0 = unlimited). Absent in older configs.
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub connection_limit: i64,
 }
 
 impl StandaloneConfig {
@@ -577,6 +679,12 @@ impl StandaloneConfig {
         let node = &self.node;
         if node.protocol.trim().is_empty() {
             anyhow::bail!("standalone.node.protocol is required");
+        }
+        if crate::protocols::ProtocolKind::parse(&node.protocol).is_none() {
+            anyhow::bail!(
+                "standalone.node.protocol {:?} is not a supported protocol",
+                node.protocol
+            );
         }
         if node.server_port == 0 {
             anyhow::bail!("standalone.node.server_port must be between 1 and 65535");
@@ -593,8 +701,47 @@ impl StandaloneConfig {
                 self.users.len()
             );
         }
+        if node.up_mbps < 0 || node.down_mbps < 0 || node.version < 0 {
+            anyhow::bail!("standalone.node up_mbps/down_mbps/version must not be negative");
+        }
+        if let Some(mux) = &node.multiplex {
+            if mux.max_connections < 0
+                || mux.min_streams < 0
+                || mux.max_streams < 0
+                || mux
+                    .brutal
+                    .as_ref()
+                    .is_some_and(|b| b.up_mbps < 0 || b.down_mbps < 0)
+            {
+                anyhow::bail!("standalone.node.multiplex values must not be negative");
+            }
+            if mux.max_connections > 1024 || mux.max_streams > 1024 || mux.min_streams > 1024 {
+                anyhow::bail!(
+                    "standalone.node.multiplex max_connections/min_streams/max_streams must not exceed 1024"
+                );
+            }
+            let protocol = mux.protocol.as_str();
+            if !protocol.trim().is_empty()
+                && !matches!(
+                    protocol.trim().to_ascii_lowercase().as_str(),
+                    "smux" | "yamux" | "h2mux"
+                )
+            {
+                anyhow::bail!("standalone.node.multiplex.protocol {protocol:?} is not supported");
+            }
+        }
+        if !node.listen_ip.trim().is_empty()
+            && node.listen_ip.trim().parse::<std::net::IpAddr>().is_err()
+        {
+            anyhow::bail!(
+                "standalone.node.listen_ip {:?} is not an IP address",
+                node.listen_ip
+            );
+        }
         let mut ids = HashSet::new();
         let mut uuids = HashSet::new();
+        let mut passwords = HashSet::new();
+        let mut emails = HashSet::new();
         for (index, user) in self.users.iter().enumerate() {
             if user.id <= 0 {
                 anyhow::bail!("standalone.users[{index}].id must be positive");
@@ -602,9 +749,9 @@ impl StandaloneConfig {
             if user.uuid.trim().is_empty() {
                 anyhow::bail!("standalone.users[{index}].uuid is required");
             }
-            if user.speed_limit < 0 || user.device_limit < 0 {
+            if user.speed_limit < 0 || user.device_limit < 0 || user.connection_limit < 0 {
                 anyhow::bail!(
-                    "standalone.users[{index}] speed_limit/device_limit must not be negative"
+                    "standalone.users[{index}] speed_limit/device_limit/connection_limit must not be negative"
                 );
             }
             if !ids.insert(user.id) {
@@ -612,6 +759,22 @@ impl StandaloneConfig {
             }
             if !uuids.insert(user.uuid.trim().to_string()) {
                 anyhow::bail!("standalone.users[{index}].uuid duplicates another user");
+            }
+            // Naive keys billing attribution on the email
+            // username; two users sharing one would be ambiguous.
+            let email = user.email.trim().to_ascii_lowercase();
+            if !email.is_empty() && !emails.insert(email) {
+                anyhow::bail!(
+                    "standalone.users[{index}].email duplicates another user; Naive username attribution would be ambiguous"
+                );
+            }
+            // Password-auth protocols (Trojan/SS/AnyTLS/TUIC) key
+            // billing attribution on the password alone.
+            let password = user.password.as_str();
+            if !password.is_empty() && !passwords.insert(password.to_string()) {
+                anyhow::bail!(
+                    "standalone.users[{index}].password duplicates another user; billing attribution would be ambiguous"
+                );
             }
         }
         Ok(())
@@ -832,6 +995,21 @@ mod tests {
 
     #[test]
     fn binding_requires_exactly_one_id() {
+        // PxBoard compatibility was removed: a pxboard binding
+        // must fail loudly at parse time, never bind as xboard.
+        assert!(
+            toml::from_str::<AppConfig>(
+                "[panel]\ntype = \"pxboard\"\napi = \"https://p.example.com\"\nkey = \"k\"\nmachine_id = 2\n"
+            )
+            .is_err()
+        );
+        // The surviving explicit spelling still parses.
+        assert!(
+            toml::from_str::<AppConfig>(
+                "[panel]\ntype = \"xboard\"\napi = \"https://p.example.com\"\nkey = \"k\"\nmachine_id = 2\n"
+            )
+            .is_ok()
+        );
         for raw in [
             // neither
             "[panel]\napi = \"https://p.example.com\"\nkey = \"k\"\n",
@@ -839,8 +1017,6 @@ mod tests {
             "[panel]\napi = \"https://p.example.com\"\nkey = \"k\"\nmachine_id = 1\nnode_id = 2\n",
             // negative node id
             "[panel]\napi = \"https://p.example.com\"\nkey = \"k\"\nnode_id = -3\n",
-            // pxboard node mode
-            "[panel]\ntype = \"pxboard\"\napi = \"https://p.example.com\"\nkey = \"k\"\nnode_id = 2\n",
             // bad node_type
             "[panel]\napi = \"https://p.example.com\"\nkey = \"k\"\nnode_id = 2\nnode_type = \"a b\"\n",
         ] {
@@ -908,5 +1084,21 @@ mod tests {
             let parsed: AppConfig = toml::from_str(raw).expect("parse");
             assert!(parsed.validate().is_err(), "{raw}");
         }
+    }
+    #[test]
+    fn unknown_fields_and_huge_intervals_fail_loud() {
+        // Typo'd security toggle must not silently stay off.
+        assert!(AppConfig::parse(
+            Path::new("config.toml"),
+            "[panel]\napi = \"https://p.example.com\"\nkey = \"k\"\nmachine_id = 1\n[routing]\nblock_smtpp = true\n"
+        )
+        .is_err());
+        assert!(AppConfig::parse(
+            Path::new("config.toml"),
+            "push_interval = 18446744073709551615\n[panel]\napi = \"https://p.example.com\"\nkey = \"k\"\nmachine_id = 1\n"
+        )
+        .is_err());
+        assert_eq!(clamp_interval_seconds(u64::MAX), MAX_INTERVAL_SECONDS);
+        assert_eq!(clamp_interval_seconds(0), MIN_INTERVAL_SECONDS);
     }
 }

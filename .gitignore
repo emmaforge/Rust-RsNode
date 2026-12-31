@@ -35,3 +35,9 @@ xboard-*.json
 
 # Release bundles assembled by scripts/package-release-bundle.sh
 dist/
+
+# Runtime traffic-recovery state, never source
+.rsnode-recovery/
+*.pem
+*.key
+*.crt

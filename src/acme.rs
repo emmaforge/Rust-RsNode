@@ -47,6 +47,17 @@ const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// are dropped immediately rather than queued, since a queued
 /// validator would just time out behind the flood.
 const HTTP01_MAX_CONCURRENT: usize = 64;
+/// Body caps for ACME JSON responses. Directory/order/
+/// authorization documents are a few KiB in practice (an order
+/// with many identifiers is the largest); without a cap a
+/// compromised or broken ACME endpoint could make reqwest
+/// allocate an unbounded body inside the request timeout
+/// before JSON decoding even starts. Certificate download
+/// (1 MiB) and error bodies (64 KiB) are capped at their call
+/// sites; DNS-provider responses are capped in dns_provider(s).
+const MAX_ACME_DIRECTORY_BYTES: usize = 256 * 1024;
+const MAX_ACME_ORDER_BYTES: usize = 1024 * 1024;
+const MAX_ACME_AUTHORIZATION_BYTES: usize = 256 * 1024;
 const DNS_PROPAGATION_RESOLVERS: &[&str] = &[
     "1.1.1.1:53",
     "[2606:4700:4700::1111]:53",
@@ -163,8 +174,12 @@ pub(crate) fn validate_dns_provider_config(config: &DnsProviderConfig) -> anyhow
 /// redirect account/order traffic). Plain http is accepted only
 /// for loopback test CAs (e.g. Pebble).
 pub(crate) fn validate_directory_url(directory_url: &str) -> anyhow::Result<()> {
-    let url = reqwest::Url::parse(directory_url.trim())
-        .map_err(|error| anyhow!("invalid ACME directory_url {directory_url:?}: {error}"))?;
+    let url = reqwest::Url::parse(directory_url.trim()).map_err(|error| {
+        anyhow!(
+            "invalid ACME directory_url {}: {error}",
+            crate::panel::redact_url_for_log(directory_url.trim())
+        )
+    })?;
     validate_acme_endpoint_url(&url, "directory_url")
 }
 
@@ -207,10 +222,17 @@ pub(crate) fn set_cert_state_dir(dir: PathBuf) {
 }
 
 pub(crate) fn cert_state_dir() -> PathBuf {
-    CERT_STATE_DIR
-        .get()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("certs"))
+    CERT_STATE_DIR.get().cloned().unwrap_or_else(|| {
+        // Tests must not write private keys into the source tree.
+        #[cfg(test)]
+        {
+            std::env::temp_dir().join(format!("rsnode-test-certs-{}", std::process::id()))
+        }
+        #[cfg(not(test))]
+        {
+            PathBuf::from("certs")
+        }
+    })
 }
 
 pub(crate) fn default_cert_dir(config_path: &Path) -> PathBuf {
@@ -231,20 +253,57 @@ pub(crate) fn default_cert_dir(config_path: &Path) -> PathBuf {
 /// overwritten. Issuance for one cert/account pair is therefore
 /// serialized; unrelated certificates still issue in parallel.
 /// Weak refs keep the map from pinning every path ever seen.
+/// Canonical lock key for a cert/key path: relative, `./`,
+/// `../` and absolute spellings of one file must share a lock
+/// (legacy relative paths and cert-state absolute paths can
+/// point at the same file). Existing files canonicalize
+/// directly; for not-yet-created files the parent directory is
+/// canonicalized when possible and `.`/`..` are resolved
+/// lexically against the current directory.
+fn normalize_lock_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    if let (Some(parent), Some(file_name)) = (absolute.parent(), absolute.file_name())
+        && let Ok(parent) = std::fs::canonicalize(parent)
+    {
+        return parent.join(file_name);
+    }
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 fn issuance_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let key = normalize_lock_path(path);
     let mut locks = LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .expect("ACME issuance lock map poisoned");
-    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
         return lock;
     }
     // Opportunistically drop dead entries so the map stays
     // proportional to in-flight issuances.
     locks.retain(|_, weak| weak.strong_count() > 0);
     let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    locks.insert(key, Arc::downgrade(&lock));
     lock
 }
 
@@ -256,16 +315,18 @@ pub async fn ensure_certificate(
     // Lock the certificate, the domain key and the account key
     // (sorted, so issuances sharing any of them cannot
     // deadlock). The domain key is included because
-    // `load_or_create_domain_key` is check-then-write too: two
+    // `load_or_generate_domain_key` is check-then-write too: two
     // nodes sharing a domain key under different cert/account
     // paths could otherwise race it. The renewal check runs
     // inside the lock: a waiter whose peer just renewed sees
     // the fresh certificate and returns without placing a
     // second order.
+    // Sort by normalized key so two issuances sharing files
+    // under different spellings take locks in the same order.
     let mut lock_paths = vec![
-        cert_path.to_path_buf(),
-        key_path.to_path_buf(),
-        config.account_key_path.clone(),
+        normalize_lock_path(cert_path),
+        normalize_lock_path(key_path),
+        normalize_lock_path(&config.account_key_path),
     ];
     lock_paths.sort();
     lock_paths.dedup();
@@ -283,10 +344,21 @@ pub async fn ensure_certificate(
         !domains.is_empty(),
         "ACME domains must not be empty when ACME mode is used"
     );
+    validate_acme_domains(&domains)?;
     if !needs_renewal(cert_path, key_path, &domains, config.renew_before_days).await? {
         return Ok(false);
     }
-    match issue_certificate(config, &domains, cert_path, key_path).await {
+    // Total issuance deadline (M-11): DNS propagation + polls
+    // + provider pagination each had local caps but summed to
+    // hours holding the issuance locks.
+    let issuance = tokio::time::timeout(
+        Duration::from_secs(30 * 60),
+        issue_certificate(config, &domains, cert_path, key_path),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("ACME issuance exceeded total deadline of 30 minutes"))
+    .and_then(|result| result);
+    match issuance {
         Ok(()) => Ok(true),
         Err(error) => {
             if !needs_renewal(cert_path, key_path, &domains, 0)
@@ -311,16 +383,27 @@ async fn issue_certificate(
     cert_path: &Path,
     key_path: &Path,
 ) -> anyhow::Result<()> {
+    // Load (or create) both keys and build the CSR before any
+    // order exists: a corrupt domain key must fail fast here,
+    // not after a full authorization round that burns CA rate
+    // limits and DNS record churn on every refresh tick.
+    let account_key = load_or_create_account_key(&config.account_key_path).await?;
+    let domain_key = load_or_generate_domain_key(key_path).await?;
+    let csr_der = build_certificate_signing_request(&domain_key, domains)?;
     let client = Client::builder()
         .user_agent(format!("RsNode/{} ACME", env!("CARGO_PKG_VERSION")))
         // Bound every ACME/DNS-provider request: a hung provider API
         // must fail issuance (keeping the old cert), not stall it.
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
+        // Never follow redirects: ACME signed POSTs and DNS
+        // provider custom auth headers (X-Auth-Key, AccessKey,
+        // X-Ovh-*, ...) are not stripped by reqwest on cross-host
+        // redirects and would leak to the redirect target.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build ACME HTTP client")?;
     let directory = fetch_directory(&client, &config.directory_url).await?;
-    let account_key = load_or_create_account_key(&config.account_key_path).await?;
     let acme = AcmeClient::new(client, directory, account_key)?;
     let account = acme.ensure_account(&config.email).await?;
     let mut order = acme.new_order(&account.kid, domains).await?;
@@ -328,11 +411,10 @@ async fn issue_certificate(
         &acme,
         &account.kid,
         &config.challenge,
+        domains,
         &order.authorizations,
     )
     .await?;
-    let domain_key = load_or_create_domain_key(key_path).await?;
-    let csr_der = build_certificate_signing_request(&domain_key, domains)?;
     order = acme
         .finalize_order(&account.kid, &order.url, &order.finalize, &csr_der)
         .await?;
@@ -345,6 +427,25 @@ async fn issue_certificate(
     let certificate_pem = acme
         .download_certificate(&account.kid, &certificate_url)
         .await?;
+    // Validate the downloaded chain before touching disk: a
+    // 200 error page / truncated chain / wrong certificate
+    // must not destroy a working key+cert pair.
+    anyhow::ensure!(
+        certificate_matches_domains(certificate_pem.as_bytes(), domains)?,
+        "downloaded ACME certificate does not cover the requested domains; keeping existing pair"
+    );
+    anyhow::ensure!(
+        key_matches_certificate(
+            certificate_pem.as_bytes(),
+            domain_key.serialize_pem().as_bytes()
+        )?,
+        "downloaded ACME certificate does not match the domain key; keeping existing pair"
+    );
+    let (not_before, not_after) = first_certificate_validity(certificate_pem.as_bytes())?;
+    anyhow::ensure!(
+        unix_now() >= not_before && unix_now() < not_after,
+        "downloaded ACME certificate is not currently valid; keeping existing pair"
+    );
     write_domain_key(key_path, &domain_key).await?;
     write_atomic(cert_path, certificate_pem.as_bytes()).await?;
     Ok(())
@@ -362,13 +463,40 @@ async fn needs_renewal(
     let cert_pem = crate::file_read::read_capped(cert_path, crate::file_read::MAX_CERT_BYTES)
         .await
         .with_context(|| format!("read certificate {}", cert_path.display()))?;
-    if !certificate_matches_domains(&cert_pem, domains)? {
-        return Ok(true);
+    // A corrupt certificate is re-issuable (unlike a corrupt
+    // key, which stays fail-closed): treat parse failure as
+    // "renew" instead of erroring every tick forever.
+    match certificate_matches_domains(&cert_pem, domains) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Ok(true),
     }
-    let not_after = match first_certificate_not_after(&cert_pem) {
-        Ok(timestamp) => timestamp,
+    // Key/cert pairing: a swapped or mismatched key otherwise
+    // passes the expiry check while every TLS handshake fails
+    // until the renewal window arrives.
+    let key_pem = crate::file_read::read_capped(key_path, crate::file_read::MAX_KEY_BYTES)
+        .await
+        .with_context(|| format!("read domain key {}", key_path.display()))?;
+    match key_matches_certificate(&cert_pem, &key_pem) {
+        Ok(true) => {}
+        Ok(false) => return Ok(true),
+        Err(error) => {
+            // Unparseable key material: fail closed with the
+            // root cause, do not burn orders against it.
+            return Err(error).with_context(|| {
+                format!(
+                    "existing ACME domain key {} is corrupt or unparseable; refusing to overwrite it (move it aside manually to generate a fresh domain key)",
+                    key_path.display()
+                )
+            });
+        }
+    }
+    let (not_before, not_after) = match first_certificate_validity(&cert_pem) {
+        Ok(validity) => validity,
         Err(_) => return Ok(true),
     };
+    if unix_now() < not_before {
+        return Ok(true);
+    }
     let renew_after = not_after.saturating_sub(renew_before_days.saturating_mul(24 * 60 * 60));
     Ok(unix_now() >= renew_after)
 }
@@ -387,21 +515,11 @@ pub(crate) fn validate_persisted_self_signed(
         .next()
         .context("persisted certificate PEM did not include any certificates")?;
     // Key pair must match, or TLS handshakes fail at runtime.
-    let cert_public = certificate
-        .public_key()
-        .context("read persisted certificate public key")?
-        .public_key_to_der()
-        .context("encode persisted certificate public key")?;
-    let private = boring::pkey::PKey::private_key_from_pem(key_pem)
-        .context("parse persisted private key PEM")?;
-    let key_public = private
-        .public_key_to_der()
-        .context("encode persisted private key public part")?;
-    if cert_public != key_public {
+    if !key_matches_certificate(cert_pem, key_pem)? {
         return Ok(false);
     }
-    let not_after = first_certificate_not_after(cert_pem)?;
-    if unix_now() >= not_after {
+    let (not_before, not_after) = first_certificate_validity(cert_pem)?;
+    if unix_now() < not_before || unix_now() >= not_after {
         return Ok(false);
     }
     let mut dns_names: HashSet<String> = HashSet::new();
@@ -442,9 +560,50 @@ pub(crate) fn validate_persisted_self_signed(
         if let Ok(ip) = name.parse::<IpAddr>() {
             ip_names.contains(&ip)
         } else {
-            dns_names.contains(&name.to_ascii_lowercase())
+            dns_name_covered(&dns_names, &name.to_ascii_lowercase())
         }
     }))
+}
+
+/// Whether the private key's public part equals the first
+/// certificate's public key.
+fn key_matches_certificate(cert_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<bool> {
+    let certificate = X509::stack_from_pem(cert_pem)
+        .context("parse certificate PEM")?
+        .into_iter()
+        .next()
+        .context("certificate PEM did not include any certificates")?;
+    let cert_public = certificate
+        .public_key()
+        .context("read certificate public key")?
+        .public_key_to_der()
+        .context("encode certificate public key")?;
+    let private =
+        boring::pkey::PKey::private_key_from_pem(key_pem).context("parse private key PEM")?;
+    let key_public = private
+        .public_key_to_der()
+        .context("encode private key public part")?;
+    Ok(cert_public == key_public)
+}
+
+/// Whether SAN set `actual` covers requested `name`: exact, or
+/// a wildcard SAN `*.example.com` covering exactly one label
+/// (`www.example.com`, not the apex, not `a.b.example.com`).
+/// A requested wildcard is covered only by the identical
+/// wildcard SAN.
+fn dns_name_covered(actual: &HashSet<String>, name: &str) -> bool {
+    if actual.contains(name) {
+        return true;
+    }
+    if name.starts_with("*.") {
+        return false;
+    }
+    match name.split_once('.') {
+        Some((label, parent)) if !label.is_empty() && !parent.is_empty() => {
+            actual.contains(&format!("*.{parent}"))
+        }
+        _ => false,
+    }
 }
 
 fn certificate_matches_domains(cert_pem: &[u8], domains: &[String]) -> anyhow::Result<bool> {
@@ -474,27 +633,46 @@ fn certificate_matches_domains(cert_pem: &[u8], domains: &[String]) -> anyhow::R
             }
         }
     }
-    Ok(domains
-        .iter()
-        .all(|domain| actual.contains(&domain.trim().trim_end_matches('.').to_ascii_lowercase())))
+    Ok(domains.iter().all(|domain| {
+        dns_name_covered(
+            &actual,
+            &domain.trim().trim_end_matches('.').to_ascii_lowercase(),
+        )
+    }))
 }
+/// Read and decode an ACME JSON response under a hard byte cap
+/// (Content-Length pre-check plus streaming enforcement via
+/// `panel::read_body_capped`). Deliberately not
+/// `panel::read_json_capped`: that runs panel alias
+/// deduplication, which must not rewrite ACME documents.
+async fn read_acme_json_capped<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+    what: &str,
+) -> anyhow::Result<T> {
+    let body = crate::panel::read_body_capped(response, limit)
+        .await
+        .with_context(|| format!("read ACME {what}"))?;
+    serde_json::from_slice(&body).with_context(|| format!("decode ACME {what}"))
+}
+
 async fn fetch_directory(client: &Client, directory_url: &str) -> anyhow::Result<AcmeDirectory> {
     validate_directory_url(directory_url)?;
-    let directory = client
+    let response = client
         .get(directory_url)
         .send()
         .await
         .map_err(|error| {
             anyhow!(
-                "request ACME directory {directory_url}: {}",
+                "request ACME directory {}: {}",
+                crate::panel::redact_url_for_log(directory_url),
                 error.without_url()
             )
         })?
         .error_for_status()
-        .context("ACME directory request failed")?
-        .json::<AcmeDirectory>()
-        .await
-        .context("decode ACME directory")?;
+        .context("ACME directory request failed")?;
+    let directory: AcmeDirectory =
+        read_acme_json_capped(response, MAX_ACME_DIRECTORY_BYTES, "directory").await?;
     // A compromised or spoofed directory must not downgrade the
     // account/order endpoints to plaintext.
     for (what, endpoint) in [
@@ -502,8 +680,12 @@ async fn fetch_directory(client: &Client, directory_url: &str) -> anyhow::Result
         ("newAccount URL", &directory.new_account),
         ("newOrder URL", &directory.new_order),
     ] {
-        let url = reqwest::Url::parse(endpoint)
-            .map_err(|error| anyhow!("invalid ACME {what} {endpoint:?}: {error}"))?;
+        let url = reqwest::Url::parse(endpoint).map_err(|error| {
+            anyhow!(
+                "invalid ACME {what} {}: {error}",
+                crate::panel::redact_url_for_log(endpoint)
+            )
+        })?;
         validate_acme_endpoint_url(&url, what)?;
     }
     Ok(directory)
@@ -541,11 +723,23 @@ async fn authorize_order(
     acme: &AcmeClient,
     kid: &str,
     challenge: &AcmeChallengeConfig,
+    domains: &[String],
     authorization_urls: &[String],
 ) -> anyhow::Result<()> {
+    ensure!(
+        authorization_urls.len() <= domains.len().max(1),
+        "ACME order returned {} authorizations for {} domains",
+        authorization_urls.len(),
+        domains.len()
+    );
     let mut authorizations = Vec::with_capacity(authorization_urls.len());
     for authorization_url in authorization_urls {
         let authorization = acme.fetch_authorization(kid, authorization_url).await?;
+        // Never answer a challenge for an identifier we did not
+        // order: a compromised/spoofed CA response could
+        // otherwise make us publish DNS TXT / HTTP tokens for a
+        // foreign domain (validating it for someone else).
+        validate_authorization_identifier(domains, &authorization)?;
         authorizations.push((authorization_url.clone(), authorization));
     }
     match challenge {
@@ -557,6 +751,51 @@ async fn authorize_order(
         }
     }
 }
+fn normalize_dns_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The authorization's identifier must be one of the ordered
+/// domains. Wildcard orders (`*.example.com`) are authorized
+/// as identifier `example.com` with `wildcard: true` (or the
+/// literal `*.example.com`); an apex order never matches a
+/// wildcard authorization.
+fn validate_authorization_identifier(
+    domains: &[String],
+    authorization: &AuthorizationBody,
+) -> anyhow::Result<()> {
+    ensure!(
+        authorization.identifier.kind.is_empty()
+            || authorization.identifier.kind.eq_ignore_ascii_case("dns"),
+        "ACME authorization identifier type {:?} is not dns; refusing to answer its challenge",
+        authorization.identifier.kind
+    );
+    let identifier = normalize_dns_name(&authorization.identifier.value);
+    let matched = domains.iter().any(|domain| {
+        let domain = normalize_dns_name(domain);
+        if authorization.wildcard {
+            domain == format!("*.{identifier}") || domain == identifier && domain.starts_with("*.")
+        } else {
+            domain == identifier
+        }
+    });
+    ensure!(
+        matched,
+        "ACME authorization is for {identifier}, which was not in the order; refusing to answer its challenge"
+    );
+    Ok(())
+}
+
+fn ensure_authorization_pending(authorization: &AuthorizationBody) -> anyhow::Result<()> {
+    ensure!(
+        matches!(authorization.status.as_str(), "pending" | "processing"),
+        "ACME authorization for {} is {} and cannot be challenged",
+        authorization.identifier.value,
+        authorization.status
+    );
+    Ok(())
+}
+
 async fn authorize_http01(
     acme: &AcmeClient,
     kid: &str,
@@ -569,6 +808,7 @@ async fn authorize_http01(
         if authorization.status == "valid" {
             continue;
         }
+        ensure_authorization_pending(authorization)?;
         let challenge = authorization
             .challenges
             .iter()
@@ -625,6 +865,7 @@ async fn authorize_dns01(
         if authorization.status == "valid" {
             continue;
         }
+        ensure_authorization_pending(authorization)?;
         let challenge = authorization
             .challenges
             .iter()
@@ -687,7 +928,15 @@ async fn authorize_dns01(
     .await;
     let cleanup_result = cleanup_dns_records(&provider, handles).await;
     match challenge_result {
-        Ok(()) => cleanup_result,
+        // Cleanup failure must not veto a successful
+        // authorization: the leftover TXT is harmless, while
+        // failing the order burns a fresh one next tick.
+        Ok(()) => {
+            if let Err(cleanup_error) = cleanup_result {
+                warn!(%cleanup_error, "cleanup ACME dns-01 records failed after successful authorization");
+            }
+            Ok(())
+        }
         Err(error) => {
             if let Err(cleanup_error) = cleanup_result {
                 warn!(%cleanup_error, "cleanup ACME dns-01 records failed");
@@ -696,13 +945,25 @@ async fn authorize_dns01(
         }
     }
 }
+
+/// Delete every record best-effort: one failure must not leak
+/// the remaining records. Errors are aggregated.
 async fn cleanup_dns_records(
     provider: &DnsProvider,
     handles: Vec<DnsRecordHandle>,
 ) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
     for handle in handles {
-        provider.delete_record(handle).await?;
+        if let Err(error) = provider.delete_record(handle).await {
+            failures.push(format!("{error:#}"));
+        }
     }
+    ensure!(
+        failures.is_empty(),
+        "failed to delete {} ACME dns-01 record(s): {}",
+        failures.len(),
+        failures.join("; ")
+    );
     Ok(())
 }
 async fn wait_for_dns_propagation(
@@ -710,8 +971,12 @@ async fn wait_for_dns_propagation(
     timeout_secs: u64,
     interval_secs: u64,
 ) -> anyhow::Result<()> {
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let interval = Duration::from_secs(interval_secs.max(1));
+    // Caps: panel-supplied values must not hold the per-cert
+    // issuance lock (and every cert sharing the account key)
+    // for unbounded time, and one sleep must not overshoot the
+    // timeout by up to a whole interval.
+    let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
+    let interval = Duration::from_secs(interval_secs.clamp(1, 60));
     let started_at = tokio::time::Instant::now();
     loop {
         let mut missing = Vec::new();
@@ -723,13 +988,14 @@ async fn wait_for_dns_propagation(
         if missing.is_empty() {
             return Ok(());
         }
-        if started_at.elapsed() >= timeout {
+        let elapsed = started_at.elapsed();
+        if elapsed >= timeout {
             bail!(
                 "timed out waiting for DNS propagation for {}",
                 missing.join(", ")
             );
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(interval.min(timeout - elapsed)).await;
     }
 }
 async fn txt_record_visible(record: &DnsChallengeRecord) -> bool {
@@ -826,13 +1092,17 @@ struct OrderState {
 struct AuthorizationBody {
     status: String,
     identifier: AuthorizationIdentifier,
+    #[serde(default)]
+    wildcard: bool,
     challenges: Vec<AuthorizationChallenge>,
 }
 #[derive(Debug, Deserialize, Clone)]
 struct AuthorizationIdentifier {
+    #[serde(rename = "type", default)]
+    kind: String,
     value: String,
 }
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 struct AuthorizationChallenge {
     #[serde(rename = "type")]
     kind: String,
@@ -841,6 +1111,14 @@ struct AuthorizationChallenge {
     #[serde(default)]
     status: String,
 }
+impl std::fmt::Debug for AuthorizationChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted: this type carries credentials/keys; never print them.
+        f.debug_struct("AuthorizationChallenge")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct AccountHandle {
     kid: String,
@@ -865,7 +1143,8 @@ impl AcmeClient {
         &self.jwk_thumbprint
     }
     async fn ensure_account(&self, email: &str) -> anyhow::Result<AccountHandle> {
-        let payload = if email.trim().is_empty() {
+        let email = email.trim();
+        let payload = if email.is_empty() {
             json!({                "termsOfServiceAgreed": true,            })
         } else {
             json!({                "termsOfServiceAgreed": true,                "contact": [format!("mailto:{email}")],            })
@@ -885,10 +1164,8 @@ impl AcmeClient {
             .await?;
         let location = header_value(response.headers(), LOCATION)
             .context("ACME order response did not include Location header")?;
-        let body = response
-            .json::<OrderBody>()
-            .await
-            .context("decode ACME order")?;
+        let body: OrderBody =
+            read_acme_json_capped(response, MAX_ACME_ORDER_BYTES, "order").await?;
         Ok(OrderState::from_body(location, body))
     }
     async fn fetch_authorization(
@@ -896,11 +1173,10 @@ impl AcmeClient {
         kid: &str,
         authorization_url: &str,
     ) -> anyhow::Result<AuthorizationBody> {
-        self.signed_request(authorization_url, Some(kid), None)
-            .await?
-            .json::<AuthorizationBody>()
-            .await
-            .context("decode ACME authorization")
+        let response = self
+            .signed_request(authorization_url, Some(kid), None)
+            .await?;
+        read_acme_json_capped(response, MAX_ACME_AUTHORIZATION_BYTES, "authorization").await
     }
     async fn trigger_challenge(&self, kid: &str, challenge_url: &str) -> anyhow::Result<()> {
         let payload = json!({});
@@ -920,10 +1196,9 @@ impl AcmeClient {
                 .signed_request(authorization_url, Some(kid), None)
                 .await?;
             let delay = retry_after(response.headers());
-            let authorization = response
-                .json::<AuthorizationBody>()
-                .await
-                .context("decode ACME authorization poll")?;
+            let authorization: AuthorizationBody =
+                read_acme_json_capped(response, MAX_ACME_AUTHORIZATION_BYTES, "authorization poll")
+                    .await?;
             match authorization.status.as_str() {
                 "valid" => return Ok(authorization),
                 "pending" | "processing" => tokio::time::sleep(delay).await,
@@ -956,15 +1231,16 @@ impl AcmeClient {
         for _ in 0..MAX_POLL_ATTEMPTS {
             let response = self.signed_request(order_url, Some(kid), None).await?;
             let delay = retry_after(response.headers());
-            let body = response
-                .json::<OrderBody>()
-                .await
-                .context("decode ACME order poll")?;
+            let body: OrderBody =
+                read_acme_json_capped(response, MAX_ACME_ORDER_BYTES, "order poll").await?;
             let order = OrderState::from_body(order_url.to_string(), body);
             match order.status.as_str() {
                 "valid" => return Ok(order),
                 "pending" | "processing" | "ready" => tokio::time::sleep(delay).await,
-                "invalid" => bail!("ACME order became invalid for {}", order.url),
+                "invalid" => bail!(
+                    "ACME order became invalid for {}",
+                    crate::panel::redact_url_for_log(&order.url)
+                ),
                 status => bail!("unexpected ACME order status {status}"),
             }
         }
@@ -991,11 +1267,21 @@ impl AcmeClient {
         kid: Option<&str>,
         payload: Option<&Value>,
     ) -> anyhow::Result<reqwest::Response> {
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|error| anyhow!("invalid ACME endpoint URL {url:?}: {error}"))?;
+        let parsed = reqwest::Url::parse(url).map_err(|error| {
+            anyhow!(
+                "invalid ACME endpoint URL {}: {error}",
+                crate::panel::redact_url_for_log(url)
+            )
+        })?;
         validate_acme_endpoint_url(&parsed, "endpoint URL")?;
+        let mut nonce_override: Option<String> = None;
         for _ in 0..2 {
-            let nonce = self.fetch_nonce().await?;
+            // Reuse the Replay-Nonce from a badNonce error
+            // response instead of an extra HEAD round trip.
+            let nonce = match nonce_override.take() {
+                Some(nonce) => nonce,
+                None => self.fetch_nonce().await?,
+            };
             let body = self.signed_payload(url, &nonce, kid, payload)?;
             let response = self
                 .client
@@ -1004,11 +1290,17 @@ impl AcmeClient {
                 .body(body)
                 .send()
                 .await
-                .with_context(|| format!("send ACME POST to {url}"))?;
+                .with_context(|| {
+                    format!(
+                        "send ACME POST to {}",
+                        crate::panel::redact_url_for_log(url)
+                    )
+                })?;
             if response.status().is_success() {
                 return Ok(response);
             }
             let status = response.status();
+            nonce_override = header_value(response.headers(), "Replay-Nonce");
             let body = crate::panel::read_text_capped(response, 64 * 1024)
                 .await
                 .unwrap_or_default();
@@ -1016,11 +1308,15 @@ impl AcmeClient {
                 continue;
             }
             bail!(
-                "ACME request to {url} failed with {status}: {}",
+                "ACME request to {} failed with {status}: {}",
+                crate::panel::redact_url_for_log(url),
                 summarize_problem(&body)
             );
         }
-        bail!("ACME request to {url} kept failing with badNonce")
+        bail!(
+            "ACME request to {} kept failing with badNonce",
+            crate::panel::redact_url_for_log(url)
+        )
     }
     async fn fetch_nonce(&self) -> anyhow::Result<String> {
         let response = self
@@ -1028,7 +1324,12 @@ impl AcmeClient {
             .head(&self.directory.new_nonce)
             .send()
             .await
-            .with_context(|| format!("request ACME nonce {}", self.directory.new_nonce))?
+            .with_context(|| {
+                format!(
+                    "request ACME nonce {}",
+                    crate::panel::redact_url_for_log(&self.directory.new_nonce)
+                )
+            })?
             .error_for_status()
             .context("ACME nonce request failed")?;
         header_value(response.headers(), "Replay-Nonce")
@@ -1115,7 +1416,13 @@ impl Http01ChallengeServer {
         );
         let conn_limit = Arc::new(tokio::sync::Semaphore::new(HTTP01_MAX_CONCURRENT));
         let handle = tokio::spawn(async move {
+            // Connection tasks live in a JoinSet owned by the
+            // listener task: aborting the listener (stop) drops
+            // the set and aborts in-flight connections instead
+            // of leaving them detached serving tokens.
+            let mut connections = tokio::task::JoinSet::new();
             loop {
+                while connections.try_join_next().is_some() {}
                 let stream = match listener.accept().await {
                     Ok((stream, _)) => stream,
                     Err(error) => {
@@ -1135,7 +1442,7 @@ impl Http01ChallengeServer {
                     continue;
                 };
                 let responses = responses.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _permit = permit;
                     if let Err(error) = serve_http_request(stream, responses).await {
                         tracing::debug!(%error, "serve ACME http-01 request failed");
@@ -1175,7 +1482,8 @@ async fn serve_http_request(
     let path = request
         .lines()
         .next()
-        .and_then(|line| line.split_whitespace().nth(1));
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(|path| path.split('?').next().unwrap_or(path));
     let (status_line, body) = match path.and_then(|path| responses.get(path)) {
         Some(body) => ("HTTP/1.1 200 OK", body.as_str()),
         None => ("HTTP/1.1 404 Not Found", "not found"),
@@ -1184,14 +1492,21 @@ async fn serve_http_request(
         "{status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream
-        .write_all(response.as_bytes())
-        .await
-        .context("write HTTP challenge response")?;
-    stream
-        .flush()
-        .await
-        .context("flush HTTP challenge response")?;
+    // A slow-reading client must not hold its concurrency
+    // permit indefinitely on the write side either.
+    tokio::time::timeout(HTTP_REQUEST_TIMEOUT, async {
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .context("write HTTP challenge response")?;
+        stream
+            .flush()
+            .await
+            .context("flush HTTP challenge response")?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("ACME HTTP-01 response write timed out")??;
     Ok(())
 }
 /// Read an existing key file for `load_or_create_*`.
@@ -1256,7 +1571,11 @@ async fn write_account_key(path: &Path, key: &SigningKey) -> anyhow::Result<()> 
     .context("join account key encoder")??;
     write_atomic(path, pem.as_bytes()).await
 }
-async fn load_or_create_domain_key(path: &Path) -> anyhow::Result<KeyPair> {
+/// Load the existing domain key, or generate a fresh one in
+/// memory WITHOUT persisting it: issuance writes the key only
+/// after the certificate downloads, so a failed order never
+/// leaves a new key paired with the old certificate on disk.
+async fn load_or_generate_domain_key(path: &Path) -> anyhow::Result<KeyPair> {
     if let Some(existing) = read_existing_key(path, "domain").await? {
         let key = parse_domain_key(existing).await.with_context(|| {
             format!(
@@ -1272,7 +1591,6 @@ async fn load_or_create_domain_key(path: &Path) -> anyhow::Result<KeyPair> {
     })
     .await
     .context("join P-256 domain key generation")??;
-    write_domain_key(path, &key).await?;
     Ok(key)
 }
 async fn parse_domain_key(pem: String) -> anyhow::Result<KeyPair> {
@@ -1302,7 +1620,10 @@ async fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             .await;
     }
     file.write_all(bytes).await?;
-    file.flush().await?;
+    // fsync before rename: directory sync alone does not make
+    // the file contents durable; a power loss could otherwise
+    // leave a zero-length key/cert after the rename.
+    file.sync_all().await?;
     Ok(())
 }
 
@@ -1312,6 +1633,13 @@ async fn tighten_key_file(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Never chmod through a symlink onto its target.
+        if tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.file_type().is_symlink() || !metadata.is_file())
+        {
+            return;
+        }
         let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
     }
     #[cfg(not(unix))]
@@ -1328,10 +1656,10 @@ pub(crate) fn tighten_key_file_sync(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let Ok(metadata) = std::fs::metadata(path) else {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
             return;
         };
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return;
         }
         let mode = metadata.permissions().mode() & 0o777;
@@ -1367,9 +1695,19 @@ pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        let existed = tokio::fs::metadata(parent).await.is_ok();
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create directory {}", parent.display()))?;
+        // A newly created cert/key directory starts private;
+        // an existing (possibly shared) directory is left as
+        // the operator set it.
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await;
+        }
     }
     // Never write through a symlink: a planted link inside the
     // cert state dir must not redirect key material (or the cert
@@ -1404,6 +1742,7 @@ pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()
                 continue;
             }
             Err(error) => {
+                let _ = tokio::fs::remove_file(&candidate).await;
                 return Err(error)
                     .with_context(|| format!("write temporary file {}", candidate.display()));
             }
@@ -1412,10 +1751,13 @@ pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()
     let temp_path = temp_path.context("could not allocate a temporary file name")?;
     // Rename directly over the target (atomic on POSIX): deleting
     // first left a window with no cert/key and lost the old file
-    // if rename then failed.
-    tokio::fs::rename(&temp_path, path)
-        .await
-        .with_context(|| format!("move {} to {}", temp_path.display(), path.display()))?;
+    // if rename then failed. On failure remove the temp file
+    // (it may contain key material) instead of accumulating it.
+    if let Err(error) = tokio::fs::rename(&temp_path, path).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(error)
+            .with_context(|| format!("move {} to {}", temp_path.display(), path.display()));
+    }
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1470,14 +1812,59 @@ fn build_certificate_signing_request(
     ensure!(!domains.is_empty(), "ACME CSR domains must not be empty");
     let mut params =
         CertificateParams::new(domains.clone()).context("build ACME certificate parameters")?;
-    let mut distinguished_name = DistinguishedName::new();
-    distinguished_name.push(DnType::CommonName, &domains[0]);
-    params.distinguished_name = distinguished_name;
+    // CN is limited to 64 chars and ignored by modern CAs (SAN
+    // carries the names); omit it for long first domains rather
+    // than failing CSR serialization.
+    if domains[0].len() <= 64 {
+        let mut distinguished_name = DistinguishedName::new();
+        distinguished_name.push(DnType::CommonName, &domains[0]);
+        params.distinguished_name = distinguished_name;
+    }
     let csr = params
         .serialize_request(private_key)
         .context("serialize P-256 certificate signing request")?;
     Ok(csr.der().as_ref().to_vec())
 }
+/// Validate ACME identifiers before ordering: LDH labels with
+/// an optional `*.` wildcard prefix. Non-ASCII names must be
+/// supplied in punycode (no IDNA conversion here), so the
+/// error says so instead of failing obscurely at the CA.
+fn validate_acme_domains(domains: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        domains.len() <= 100,
+        "ACME domains exceed 100-name limit ({})",
+        domains.len()
+    );
+    for domain in domains {
+        let name = domain.strip_prefix("*.").unwrap_or(domain);
+        ensure!(
+            !name.is_empty() && name.len() <= 253,
+            "invalid ACME domain {domain:?}"
+        );
+        ensure!(
+            name.is_ascii(),
+            "ACME domain {domain:?} is not ASCII; supply it in punycode (xn--...) form"
+        );
+        for label in name.split('.') {
+            ensure!(
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+                "invalid ACME domain {domain:?}"
+            );
+        }
+        ensure!(
+            name.contains('.'),
+            "ACME domain {domain:?} must be a fully qualified domain name"
+        );
+    }
+    Ok(())
+}
+
 fn normalize_domains(domains: &[String]) -> Vec<String> {
     let mut normalized = Vec::new();
     let mut seen = HashSet::new();
@@ -1493,15 +1880,15 @@ fn normalize_domains(domains: &[String]) -> Vec<String> {
     }
     normalized
 }
-fn first_certificate_not_after(cert_pem: &[u8]) -> anyhow::Result<u64> {
+fn first_certificate_validity(cert_pem: &[u8]) -> anyhow::Result<(u64, u64)> {
     let certificate = CertificateDer::pem_slice_iter(cert_pem)
         .next()
         .transpose()
         .context("parse certificate PEM")?
         .context("certificate PEM did not include any certificates")?;
-    parse_certificate_not_after(certificate.as_ref())
+    parse_certificate_validity(certificate.as_ref())
 }
-fn parse_certificate_not_after(certificate_der: &[u8]) -> anyhow::Result<u64> {
+fn parse_certificate_validity(certificate_der: &[u8]) -> anyhow::Result<(u64, u64)> {
     let mut certificate = DerReader::new(certificate_der);
     let cert_sequence = certificate.read_tag(0x30)?;
     ensure!(certificate.is_empty(), "trailing bytes after certificate");
@@ -1516,9 +1903,12 @@ fn parse_certificate_not_after(certificate_der: &[u8]) -> anyhow::Result<u64> {
     let _ = tbs.read_tag(0x30)?;
     let validity = tbs.read_tag(0x30)?;
     let mut validity_fields = DerReader::new(validity);
-    let _ = validity_fields.read_any()?;
+    let not_before = validity_fields.read_any()?;
     let not_after = validity_fields.read_any()?;
-    parse_der_time(not_after.tag, not_after.content)
+    Ok((
+        parse_der_time(not_before.tag, not_before.content)?,
+        parse_der_time(not_after.tag, not_after.content)?,
+    ))
 }
 fn parse_der_time(tag: u8, bytes: &[u8]) -> anyhow::Result<u64> {
     let text = std::str::from_utf8(bytes).context("decode certificate time")?;
@@ -1564,10 +1954,22 @@ fn unix_timestamp(
     second: u32,
 ) -> anyhow::Result<u64> {
     ensure!((1..=12).contains(&month), "invalid month {month}");
-    ensure!((1..=31).contains(&day), "invalid day {day}");
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    ensure!(
+        (1..=days_in_month).contains(&day),
+        "invalid day {day} for {year}-{month:02}"
+    );
     ensure!(hour < 24, "invalid hour {hour}");
     ensure!(minute < 60, "invalid minute {minute}");
-    ensure!(second < 60, "invalid second {second}");
+    // Leap second 60 is legal in GeneralizedTime; clamp it.
+    ensure!(second <= 60, "invalid second {second}");
+    let second = second.min(59);
     let days = days_from_civil(year, month as i32, day as i32);
     let epoch_days = days_from_civil(1970, 1, 1);
     let seconds = (days - epoch_days) * 86_400
@@ -1596,11 +1998,14 @@ fn header_value(
         .map(str::to_string)
 }
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    // Seconds form only (HTTP-date falls back to the default
+    // poll interval); clamp to [1, 60] so a `Retry-After: 0`
+    // cannot busy-poll through all attempts instantly.
     headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|secs| Duration::from_secs(secs.min(60)))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.clamp(1, 60)))
         .unwrap_or(DEFAULT_POLL_INTERVAL)
 }
 fn summarize_problem(body: &str) -> String {
@@ -1610,7 +2015,7 @@ fn summarize_problem(body: &str) -> String {
         typ: Option<String>,
         detail: Option<String>,
     }
-    serde_json::from_str::<ProblemBody>(body)
+    let summary = serde_json::from_str::<ProblemBody>(body)
         .ok()
         .map(|problem| match (problem.typ, problem.detail) {
             (Some(typ), Some(detail)) => format!("{typ}: {detail}"),
@@ -1618,7 +2023,15 @@ fn summarize_problem(body: &str) -> String {
             (None, Some(detail)) => detail,
             (None, None) => body.to_string(),
         })
-        .unwrap_or_else(|| body.to_string())
+        .unwrap_or_else(|| body.to_string());
+    // The body cap is 64 KiB; an error/log line must not carry
+    // all of it.
+    if summary.chars().count() > 500 {
+        let truncated: String = summary.chars().take(500).collect();
+        format!("{truncated}...")
+    } else {
+        summary
+    }
 }
 fn base64url(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -1701,6 +2114,54 @@ struct DerElement<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_paths_normalize_spellings() {
+        let absolute = normalize_lock_path(Path::new("/srv/certs/example/fullchain.pem"));
+        assert_eq!(
+            absolute,
+            normalize_lock_path(Path::new("/srv/certs/example/../example/fullchain.pem"))
+        );
+        assert_eq!(
+            absolute,
+            normalize_lock_path(Path::new("/srv/certs/./example/fullchain.pem"))
+        );
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            normalize_lock_path(&cwd.join("certs/example/fullchain.pem")),
+            normalize_lock_path(Path::new("certs/example/fullchain.pem"))
+        );
+    }
+
+    #[test]
+    fn acme_domain_validation() {
+        assert!(validate_acme_domains(&["example.com".into(), "*.example.com".into()]).is_ok());
+        assert!(validate_acme_domains(&["xn--nxasmq6b.example".into()]).is_ok());
+        for bad in [
+            "localhost",
+            "-bad.example.com",
+            "bad_label.example.com",
+            "exa mple.com",
+            "*.",
+        ] {
+            assert!(
+                validate_acme_domains(&[bad.to_string()]).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(validate_acme_domains(&["bücher.example".into()]).is_err());
+    }
+
+    #[test]
+    fn der_time_validates_calendar_dates() {
+        assert!(parse_time_string("260231120000Z", false).is_err());
+        assert!(parse_time_string("20260231120000Z", true).is_err());
+        assert!(parse_time_string("20240229120000Z", true).is_ok());
+        assert!(parse_time_string("20230229120000Z", true).is_err());
+        // Leap second clamps instead of erroring.
+        assert!(parse_time_string("20261231235960Z", true).is_ok());
+    }
+
     use serde_json::Value;
     use tokio::net::{TcpListener, TcpStream};
     #[tokio::test]
@@ -1755,7 +2216,7 @@ mod tests {
                 format!("{account_error:#}").contains("refusing to overwrite"),
                 "{account_error:#}"
             );
-            let domain_error = load_or_create_domain_key(&path)
+            let domain_error = load_or_generate_domain_key(&path)
                 .await
                 .expect_err("corrupt domain key must fail, not be replaced");
             assert!(
@@ -1803,10 +2264,15 @@ mod tests {
         assert_eq!(created.verifying_key(), reloaded.verifying_key());
 
         let domain_path = dir.join("domain.key");
-        let created = load_or_create_domain_key(&domain_path)
+        let created = load_or_generate_domain_key(&domain_path)
             .await
-            .expect("create domain key");
-        let reloaded = load_or_create_domain_key(&domain_path)
+            .expect("generate domain key");
+        // Not persisted until issuance succeeds.
+        assert!(!domain_path.exists());
+        write_domain_key(&domain_path, &created)
+            .await
+            .expect("persist domain key");
+        let reloaded = load_or_generate_domain_key(&domain_path)
             .await
             .expect("reload domain key");
         assert_eq!(created.serialize_pem(), reloaded.serialize_pem());
@@ -1825,6 +2291,39 @@ mod tests {
         );
         assert!(!build_dns01_txt_value("token", "thumb").is_empty());
     }
+    #[test]
+    fn authorization_identifier_must_match_order() {
+        let auth = |value: &str, wildcard: bool| AuthorizationBody {
+            status: "pending".to_string(),
+            identifier: AuthorizationIdentifier {
+                kind: "dns".to_string(),
+                value: value.to_string(),
+            },
+            wildcard,
+            challenges: Vec::new(),
+        };
+        let domains = vec!["example.com".to_string(), "*.example.com".to_string()];
+        assert!(validate_authorization_identifier(&domains, &auth("example.com", false)).is_ok());
+        assert!(validate_authorization_identifier(&domains, &auth("example.com", true)).is_ok());
+        assert!(validate_authorization_identifier(&domains, &auth("*.example.com", false)).is_ok());
+        // Foreign identifier: never answer its challenge.
+        assert!(
+            validate_authorization_identifier(&domains, &auth("evil.example.net", false)).is_err()
+        );
+        // Apex-only order must not match a wildcard authorization.
+        let apex = vec!["example.com".to_string()];
+        assert!(validate_authorization_identifier(&apex, &auth("example.com", true)).is_err());
+    }
+
+    #[test]
+    fn wildcard_san_covers_one_label() {
+        let actual: HashSet<String> = ["*.example.com".to_string()].into_iter().collect();
+        assert!(dns_name_covered(&actual, "www.example.com"));
+        assert!(!dns_name_covered(&actual, "example.com"));
+        assert!(!dns_name_covered(&actual, "a.b.example.com"));
+        assert!(dns_name_covered(&actual, "*.example.com"));
+    }
+
     #[test]
     fn parses_utc_time() {
         assert_eq!(parse_der_time(0x17, b"260308000000Z").unwrap(), 1772928000);
@@ -1879,6 +2378,56 @@ mod tests {
         assert_eq!(header["nonce"], "nonce-1");
         assert_eq!(header["url"], "https://example.invalid/new-account");
         assert!(header.get("jwk").is_some());
+    }
+    #[tokio::test]
+    async fn acme_json_body_cap_rejects_oversize_and_accepts_small() {
+        // One-shot HTTP server: /small serves a valid directory
+        // document, /big serves the same document padded past
+        // the test cap (declared via Content-Length).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]);
+                let mut body = br#"{"newNonce":"https://example.invalid/n","newAccount":"https://example.invalid/a","newOrder":"https://example.invalid/o"}"#
+                    .to_vec();
+                if request.contains("/big") {
+                    body.extend(std::iter::repeat_n(b' ', 4096));
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        let client = Client::new();
+        let small = client
+            .get(format!("http://{address}/small"))
+            .send()
+            .await
+            .unwrap();
+        let directory: AcmeDirectory = read_acme_json_capped(small, 1024, "directory")
+            .await
+            .unwrap();
+        assert_eq!(directory.new_order, "https://example.invalid/o");
+        let big = client
+            .get(format!("http://{address}/big"))
+            .send()
+            .await
+            .unwrap();
+        let error = read_acme_json_capped::<AcmeDirectory>(big, 1024, "directory")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exceeds 1024 byte cap"),
+            "{error:#}"
+        );
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn serves_http01_token() {

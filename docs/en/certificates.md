@@ -11,7 +11,7 @@ RsNode does not keep certificates in the local TOML file — all certificate beh
 | `file` / `path` | Use the certificate and private key file paths given by the panel (paths on the node machine) |
 | `inline` / `pem` / `content` | Use the PEM certificate and private key issued directly by the panel |
 | `http` / `acme` / `letsencrypt` | Let's Encrypt HTTP-01 automatic issuance |
-| `dns` | Let's Encrypt DNS-01 automatic issuance (Cloudflare, AliDNS) |
+| `dns` | Let's Encrypt DNS-01 automatic issuance (21 DNS providers incl. Cloudflare, AliDNS) |
 | `none` / `self_signed` | Generate a self-signed certificate locally (an empty value is treated as `none`) |
 
 ## HTTP-01
@@ -27,7 +27,7 @@ The ACME directory URL defaults to Let's Encrypt production (`https://acme-v02.a
 
 ## DNS-01
 
-Set `cert_mode` to `dns` in the panel and provide the DNS provider and credentials. This is the right choice when port 80 is unavailable or you need a wildcard certificate (`*.example.com`). Two providers are supported:
+Set `cert_mode` to `dns` in the panel and provide the DNS provider and credentials. This is the right choice when port 80 is unavailable or you need a wildcard certificate (`*.example.com`). 21 providers are supported (the xbnode registry): `cloudflare`, `alidns`, `tencentcloud`, `route53`, `godaddy`, `namecheap`, `namesilo`, `digitalocean`, `linode`, `hetzner`, `gandi`, `porkbun`, `netlify`, `azure`, `googleclouddns`, `huaweicloud`, `bunny`, `duckdns`, `ovh`, `vultr`, and `desec`. Credentials are passed through the panel's `dns_env` map using each provider's conventional variable names (for example `TENCENTCLOUD_SECRET_ID`/`TENCENTCLOUD_SECRET_KEY`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `DO_AUTH_TOKEN`, `HETZNER_API_TOKEN`, `PORKBUN_API_KEY`/`PORKBUN_API_SECRET_KEY`, `DUCKDNS_TOKEN`); only explicit keys are read — no ambient cloud credential chains. Cloudflare and AliDNS additionally accept the dedicated fields below.
 
 ### Cloudflare
 

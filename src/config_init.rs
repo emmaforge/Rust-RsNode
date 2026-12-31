@@ -21,7 +21,7 @@ usage: rsnode config init --mode node|machine|standalone [flags]
   --node-id ID           Node mode: bound node id
   --node-type TYPE       Node mode: optional node type hint
   --machine-id ID        Machine mode: bound machine id
-  --panel-type TYPE      xboard (default) or pxboard (machine mode)
+  --panel-type TYPE      xboard only (default; pxboard was removed)
   --protocol NAME        Standalone: node protocol (e.g. vless)
   --server-port PORT     Standalone: listen port
   --uuid UUID            Standalone: first user uuid (repeatable)
@@ -113,8 +113,13 @@ fn parse_args(arguments: &[String]) -> anyhow::Result<InitArgs> {
             "--panel-type" => {
                 args.panel_type = match take(&mut index)?.to_ascii_lowercase().as_str() {
                     "xboard" => PanelType::Xboard,
-                    "pxboard" => PanelType::Pxboard,
-                    other => bail!("--panel-type must be xboard or pxboard, got {other:?}"),
+                    // PxBoard compatibility was removed
+                    // (2026-12-28): fail loud, never bind a
+                    // PxBoard machine as xboard.
+                    "pxboard" => bail!(
+                        "--panel-type pxboard is no longer supported; RsNode supports rust-xboard (xboard) only"
+                    ),
+                    other => bail!("--panel-type must be xboard, got {other:?}"),
                 };
             }
             "--protocol" => args.protocol = take(&mut index)?,
@@ -143,19 +148,19 @@ fn parse_args(arguments: &[String]) -> anyhow::Result<InitArgs> {
                         .with_context(|| format!("--health-port must be 0-65535, got {raw:?}"))?,
                 );
             }
-            "--allow-insecure-panel" => args.allow_insecure_panel = true,
+            "--allow-insecure-panel" => {
+                args.allow_insecure_panel = parse_bool_flag(flag, inline.as_deref())?
+            }
             "--output" | "--config" => args.output = PathBuf::from(take(&mut index)?),
-            "--force" => args.force = true,
+            "--force" => args.force = parse_bool_flag(flag, inline.as_deref())?,
             "--kernel" => {
-                // xbnode accepts --kernel singbox|xray; RsNode is a
-                // single Aerion kernel, so accept and note it.
+                // RsNode is a single Aerion kernel: naming
+                // another kernel is an operator error, not a
+                // choice to silently ignore.
                 let kernel = take(&mut index)?;
                 ensure!(
-                    matches!(
-                        kernel.to_ascii_lowercase().as_str(),
-                        "singbox" | "sing-box" | "xray" | "aerion"
-                    ),
-                    "--kernel must be singbox or xray"
+                    kernel.eq_ignore_ascii_case("aerion"),
+                    "--kernel {kernel} is not supported: RsNode runs the Aerion kernel only"
                 );
             }
             other => bail!("unknown config init flag: {other}\n{INIT_USAGE}"),
@@ -163,6 +168,20 @@ fn parse_args(arguments: &[String]) -> anyhow::Result<InitArgs> {
         index += 1;
     }
     Ok(args)
+}
+
+fn parse_bool_flag(flag: &str, inline: Option<&str>) -> anyhow::Result<bool> {
+    // `--force=false` must mean false: scripted deployments pass
+    // explicit values and silently treating them as true once
+    // downgraded a panel connection to plaintext http.
+    match inline {
+        None => Ok(true),
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            other => bail!("{flag} must be true or false, got {other:?}"),
+        },
+    }
 }
 
 fn parse_positive_id(raw: &str, flag: &str) -> anyhow::Result<i64> {
@@ -190,15 +209,27 @@ fn build_config(args: &InitArgs) -> anyhow::Result<AppConfig> {
         "node" | "machine" => {
             ensure!(!args.panel_url.trim().is_empty(), "--panel-url is required");
             ensure!(
-                !args.token.trim().is_empty(),
+                !args.token.is_empty(),
                 "--token is required (panel/machine key must not be empty)"
             );
             let mut panel = PanelConfig {
                 panel_type: args.panel_type,
-                api: args.panel_url.trim().trim_end_matches('/').to_string(),
+                api: {
+                    let url = args.panel_url.trim().trim_end_matches('/');
+                    match url.split_once("://") {
+                        Some((scheme, rest)) => {
+                            format!("{}://{}", scheme.to_ascii_lowercase(), rest)
+                        }
+                        None => url.to_string(),
+                    }
+                },
                 key: args.token.clone(),
                 allow_insecure_panel: args.allow_insecure_panel
-                    && args.panel_url.trim().starts_with("http://"),
+                    && args
+                        .panel_url
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("http://"),
                 ..PanelConfig::default()
             };
             if args.mode == "node" {
@@ -315,16 +346,34 @@ pub(crate) async fn run_config_init(arguments: &[String]) -> anyhow::Result<()> 
                 if args.health_port.is_none() {
                     config.health_port = existing.health_port;
                 }
-                if was_standalone && config.is_standalone() {
-                    // Keep the fuller standalone definition unless
-                    // the operator explicitly re-inits with --force.
-                    if !args.force {
+                if was_standalone && config.is_standalone() && !args.force {
+                    // Identical re-init is a no-op; differing
+                    // parameters must not silently no-op (scripts
+                    // would believe they took effect) nor wipe the
+                    // fuller existing definition.
+                    let same = existing.standalone.as_ref().is_some_and(|old| {
+                        let new = config.standalone.as_ref().expect("standalone");
+                        old.node.protocol == new.node.protocol
+                            && old.node.server_port == new.node.server_port
+                            && old.node.tls == new.node.tls
+                            && old.users.len() == new.users.len()
+                            && old
+                                .users
+                                .iter()
+                                .zip(&new.users)
+                                .all(|(a, b)| a.uuid.trim() == b.uuid.trim())
+                    });
+                    if same {
                         println!(
                             "standalone config already exists at {}; keeping it (use --force to replace)",
                             output.display()
                         );
                         return Ok(());
                     }
+                    bail!(
+                        "{} already holds a standalone config with different parameters; refusing to overwrite without --force",
+                        output.display()
+                    );
                 }
             }
             Ok(_) if !args.force => {
@@ -333,7 +382,19 @@ pub(crate) async fn run_config_init(arguments: &[String]) -> anyhow::Result<()> 
                     output.display()
                 );
             }
-            Ok(_) => {}
+            Ok(existing) => {
+                // --force rebind: operator sections survive
+                // (routing/block rules silently resetting to
+                // defaults was a fail-open surprise).
+                config.routing = existing.routing;
+                config.local_cert = existing.local_cert;
+                config.push_interval = existing.push_interval;
+                config.pull_interval = existing.pull_interval;
+                config.adaptive_traffic_reporting = existing.adaptive_traffic_reporting;
+                if args.health_port.is_none() {
+                    config.health_port = existing.health_port;
+                }
+            }
             Err(_) if !args.force => {
                 bail!(
                     "{} exists but is not a valid RsNode config; refusing to overwrite without --force",
@@ -347,9 +408,16 @@ pub(crate) async fn run_config_init(arguments: &[String]) -> anyhow::Result<()> 
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
+        let existed = tokio::fs::metadata(parent).await.is_ok();
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create config directory {}", parent.display()))?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await;
+        }
     }
     let rendered = toml::to_string_pretty(&config).context("render config")?;
     write_private_atomic(output, rendered.as_bytes()).await?;
@@ -387,8 +455,10 @@ async fn write_private_atomic(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(format!(".tmp-{nonce}"));
+    temporary.push(format!(".tmp-{}-{unique}-{nonce}", std::process::id()));
     let temporary = PathBuf::from(temporary);
     let mut options = tokio::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -398,12 +468,28 @@ async fn write_private_atomic(path: &Path, raw: &[u8]) -> anyhow::Result<()> {
         .open(&temporary)
         .await
         .with_context(|| format!("create {}", temporary.display()))?;
-    file.write_all(raw).await?;
-    file.sync_all().await?;
+    let write_result = async {
+        file.write_all(raw).await?;
+        file.sync_all().await
+    }
+    .await;
     drop(file);
-    tokio::fs::rename(&temporary, path)
-        .await
-        .with_context(|| format!("replace {}", path.display()))?;
+    if let Err(error) = write_result {
+        // Never leave a token-bearing temp file behind.
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error.into());
+    }
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error).with_context(|| format!("replace {}", path.display()));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -527,6 +613,28 @@ mod tests {
             .expect("read written");
         assert!(written.contains("node_id = 7"), "{written}");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn boolean_flags_honor_explicit_false() {
+        let parsed = parse_args(&args(&[
+            "--mode",
+            "node",
+            "--panel-url",
+            "http://127.0.0.1:9999",
+            "--token",
+            "t",
+            "--node-id",
+            "7",
+            "--allow-insecure-panel=false",
+            "--force=false",
+        ]))
+        .expect("parse");
+        assert!(!parsed.allow_insecure_panel);
+        assert!(!parsed.force);
+        // http panel without the flag must then fail validation.
+        assert!(build_config(&parsed).is_err());
+        assert!(parse_args(&args(&["--force=maybe"])).is_err());
     }
 
     #[test]

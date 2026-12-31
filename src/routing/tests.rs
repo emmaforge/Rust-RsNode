@@ -64,18 +64,21 @@ async fn panel_routes_compile_all_actions() {
                 ])),
                 action: "block".into(),
                 action_value: String::new(),
+                extra: Default::default(),
             },
             RouteConfig {
                 id: 2,
                 match_value: Some(RouteMatch::String("geosite:cn".into())),
                 action: "proxy".into(),
                 action_value: "direct".into(),
+                extra: Default::default(),
             },
             RouteConfig {
                 id: 3,
                 match_value: Some(RouteMatch::String("dns.example".into())),
                 action: "dns".into(),
                 action_value: String::new(),
+                extra: Default::default(),
             },
         ],
         custom_outbounds: vec![json!({"tag": "direct", "protocol": "freedom"})],
@@ -229,6 +232,7 @@ async fn unsupported_routing_fails_loudly() {
                     match_value: Some(RouteMatch::String("a.example".into())),
                     action: "teleport".into(),
                     action_value: String::new(),
+                    extra: Default::default(),
                 }],
                 ..Default::default()
             },
@@ -333,6 +337,7 @@ async fn loopback_dial_allowed_and_blocked() {
             match_value: Some(RouteMatch::String("blocked.example".into())),
             action: "block".into(),
             action_value: String::new(),
+            extra: Default::default(),
         }],
         ..Default::default()
     };
@@ -987,6 +992,7 @@ async fn geo_refresh_gate_skips_unchanged_and_detects_change() {
             match_value: Some(RouteMatch::String("geosite:cn".into())),
             action: "block".into(),
             action_value: String::new(),
+            extra: Default::default(),
         }],
         ..Default::default()
     };
@@ -1070,6 +1076,8 @@ async fn geo_refresh_gate_retries_failed_and_stale() {
                 fingerprint: Some(fingerprint),
                 failed: true,
                 stale_triggers: true,
+                stale_after: None,
+                content_hash: None,
             },
         )],
     );
@@ -1083,6 +1091,8 @@ async fn geo_refresh_gate_retries_failed_and_stale() {
                 fingerprint: Some(fingerprint),
                 failed: false,
                 stale_triggers: true,
+                stale_after: None,
+                content_hash: None,
             },
         )],
     );
@@ -1104,6 +1114,8 @@ async fn geo_refresh_gate_retries_failed_and_stale() {
                 fingerprint: Some(aged),
                 failed: false,
                 stale_triggers: true,
+                stale_after: None,
+                content_hash: None,
             },
         )],
     );
@@ -1159,4 +1171,519 @@ fn sidecar_hash_token_parsing() {
     assert_eq!(sidecar_expected_hash(b"<html>not found</html>"), None);
     assert_eq!(sidecar_expected_hash(b"abc123"), None);
     assert_eq!(sidecar_expected_hash(&[0xff; 64]), None);
+}
+
+#[tokio::test]
+async fn empty_domain_keyword_and_inverted_and_child_are_rejected() {
+    let dir = temp_geo_dir();
+    // Empty keyword substring-matches every domain (catch-all).
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({"domain_keyword": [""], "action": "reject"})],
+        ..Default::default()
+    };
+    let result = build_router(&remote, &settings(), &dir, false).await;
+    let error = match result {
+        Ok(built) => {
+            built.abort();
+            panic!("empty domain_keyword must be rejected");
+        }
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("domain_keyword"), "{error:#}");
+
+    // First logical-AND child inverted: previously overwritten
+    // by the parent invert and silently dropped.
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({
+            "type": "logical", "mode": "and", "action": "reject",
+            "rules": [
+                {"domain_suffix": ["example.com"], "invert": true},
+                {"network": ["udp"]}
+            ]
+        })],
+        ..Default::default()
+    };
+    let result = build_router(&remote, &settings(), &dir, false).await;
+    let error = match result {
+        Ok(built) => {
+            built.abort();
+            panic!("inverted AND child must be rejected");
+        }
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("inverted child"), "{error:#}");
+
+    // Parent invert over plain children still compiles.
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({
+            "type": "logical", "mode": "and", "invert": true, "action": "reject",
+            "rules": [
+                {"domain_suffix": ["example.com"]},
+                {"network": ["udp"]}
+            ]
+        })],
+        ..Default::default()
+    };
+    let built = build_router(&remote, &settings(), &dir, false)
+        .await
+        .expect("parent invert compiles");
+    built.abort();
+}
+
+#[test]
+fn rule_set_update_interval_overflow_is_explicit_error() {
+    // Normal forms still parse.
+    assert_eq!(
+        parse_rule_set_update_interval(None, "t").expect("default"),
+        Duration::from_secs(24 * 3600)
+    );
+    assert_eq!(
+        parse_rule_set_update_interval(Some(&json!("24h")), "t").expect("24h"),
+        Duration::from_secs(24 * 3600)
+    );
+    assert_eq!(
+        parse_rule_set_update_interval(Some(&json!(3600)), "t").expect("secs"),
+        Duration::from_secs(3600)
+    );
+    // amount * unit overflowing u64: explicit error, no wrap/panic.
+    for text in [
+        format!("{}d", u64::MAX / 86400 + 1),
+        format!("{}h", u64::MAX / 3600 + 1),
+        format!("{}m", u64::MAX / 60 + 1),
+    ] {
+        let error = parse_rule_set_update_interval(Some(&json!(text)), "t")
+            .expect_err("overflowing interval must error");
+        assert!(error.to_string().contains("overflows"), "{error}");
+    }
+    // Largest non-overflowing day count still works; zero rejected.
+    assert!(
+        parse_rule_set_update_interval(Some(&json!(format!("{}d", u64::MAX / 86400))), "t").is_ok()
+    );
+    assert!(parse_rule_set_update_interval(Some(&json!("0h")), "t").is_err());
+}
+
+#[test]
+fn geo_redirect_private_target_decision() {
+    // Initial operator URL: private allowed (logged), state set.
+    assert_eq!(geo_hop_private_allowed(true, true, false, true), Ok(true));
+    assert_eq!(geo_hop_private_allowed(true, true, false, false), Ok(false));
+    // Redirect to a different authority resolving private: blocked,
+    // even when the initial target was operator-private.
+    assert!(geo_hop_private_allowed(false, false, false, true).is_err());
+    assert!(geo_hop_private_allowed(false, false, true, true).is_err());
+    // Same-authority redirect rebinding a public initial host to
+    // private: blocked.
+    assert!(geo_hop_private_allowed(false, true, false, true).is_err());
+    // Same host+port redirect from an operator-private initial
+    // target inherits the allowance.
+    assert_eq!(geo_hop_private_allowed(false, true, true, true), Ok(true));
+    // Public redirect targets always pass.
+    assert_eq!(
+        geo_hop_private_allowed(false, false, false, false),
+        Ok(false)
+    );
+    assert!(geo_host_is_localhost("localhost"));
+    assert!(geo_host_is_localhost("foo.localhost."));
+    assert!(!geo_host_is_localhost("localhost.example.com"));
+}
+
+#[tokio::test]
+async fn geo_fetch_rejects_non_https_and_private_redirect_hop() {
+    // Non-https initial URL fails before any connection.
+    let error = match fetch_geo_url("http://127.0.0.1:9/x.srs", 1024, "x.srs").await {
+        Ok(_) => panic!("http geo URL must fail"),
+        Err(error) => error.into_anyhow(),
+    };
+    assert!(error.to_string().contains("non-https"), "{error}");
+    // A redirect hop (not initial) to a private literal is
+    // rejected by resolve_geo_hop before connecting.
+    let url = reqwest::Url::parse("https://127.0.0.1:8443/x.srs").expect("url");
+    let authority = ("example.com".to_string(), 443);
+    let error = match resolve_geo_hop(&url, false, &authority, false).await {
+        Ok(_) => panic!("private redirect hop must fail"),
+        Err(error) => error.into_anyhow(),
+    };
+    assert!(error.to_string().contains("blocked"), "{error}");
+    // The same target as the operator-chosen initial URL is
+    // allowed and reports the private allowance state.
+    let (_pin, allowed) = resolve_geo_hop(&url, true, &("127.0.0.1".to_string(), 8443), false)
+        .await
+        .expect("operator initial private URL allowed");
+    assert!(allowed);
+}
+
+/// H1 regression: chain UDP replies arrive from the SOCKS UDP
+/// association relay endpoint, whose port differs from the SOCKS
+/// TCP listener (`chain_addr`). Validating replies against
+/// `chain_addr` dropped every legitimate reply; a forged reply
+/// from any other source must still be dropped.
+#[tokio::test]
+#[ignore = "sandbox blocks UDP send (EPERM); run on a real host"]
+async fn chain_udp_relay_accepts_association_bind_source_and_drops_forged() {
+    // Fake SOCKS server: TCP listener is `chain_addr`; the UDP
+    // association relay socket binds a different ephemeral port.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
+    let chain_addr = listener.local_addr().expect("chain addr");
+    let relay_udp = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind relay udp");
+    let bind_addr = relay_udp.local_addr().expect("bind addr");
+    assert_ne!(
+        bind_addr.port(),
+        chain_addr.port(),
+        "test requires relay port != chain listener port"
+    );
+    let forged_udp = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind forged udp");
+    tokio::spawn(async move {
+        let Ok((mut control, _)) = listener.accept().await else {
+            return;
+        };
+        // Greeting: VER, NMETHODS, METHODS...
+        let mut greeting = [0u8; 2];
+        if control.read_exact(&mut greeting).await.is_err() {
+            return;
+        }
+        let mut methods = vec![0u8; greeting[1] as usize];
+        if control.read_exact(&mut methods).await.is_err() {
+            return;
+        }
+        // Request: VER, CMD=UDP ASSOCIATE, RSV, ATYP, addr, port.
+        let mut head = [0u8; 4];
+        if control.read_exact(&mut head).await.is_err() || head[1] != 0x03 {
+            return;
+        }
+        let addr_len = match head[3] {
+            1 => 4,
+            4 => 16,
+            3 => {
+                let mut len = [0u8; 1];
+                if control.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                len[0] as usize
+            }
+            _ => return,
+        };
+        let mut rest = vec![0u8; addr_len + 2];
+        if control.read_exact(&mut rest).await.is_err() {
+            return;
+        }
+        // Method selection first (the loopback client pipelines
+        // greeting+request and reads [5,0] before the reply),
+        // then the reply names the relay UDP endpoint
+        // (different port).
+        let mut reply = vec![5, 0, 5, 0, 0, 1];
+        match bind_addr.ip() {
+            std::net::IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
+            _ => unreachable!(),
+        }
+        reply.extend_from_slice(&bind_addr.port().to_be_bytes());
+        if control.write_all(&reply).await.is_err() {
+            return;
+        }
+        let mut buffer = vec![0u8; 65535];
+        if let Ok((read, peer)) = relay_udp.recv_from(&mut buffer).await
+            && let Ok((target, payload)) = ::aerion::uot::parse_socks_udp_packet(&buffer[..read])
+        {
+            // Forged reply from a different source first: the
+            // relay must drop it, not forward it to the client.
+            if let Ok(forged) = ::aerion::uot::encode_socks_udp_packet(&target, b"forged") {
+                let _ = forged_udp.send_to(&forged, peer).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(echo) = ::aerion::uot::encode_socks_udp_packet(&target, payload) {
+                let _ = relay_udp.send_to(&echo, peer).await;
+            }
+        }
+        // Keep the control connection open until the test ends.
+        let mut byte = [0u8; 1];
+        let _ = control.read(&mut byte).await;
+    });
+
+    let tasks = crate::task_registry::TaskRegistry::new();
+    let target = ProxyTarget::Ip("203.0.113.9:53".parse().expect("target"));
+    let relay_port = spawn_chain_udp_relay(chain_addr, target, &tasks)
+        .await
+        .expect("spawn chain udp relay");
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+    client
+        .send_to(b"ping-chain", ("127.0.0.1", relay_port))
+        .await
+        .expect("send via chain relay");
+    let mut buffer = vec![0u8; 65535];
+    let (read, _from) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+        .await
+        .expect("legitimate chain UDP reply must not be dropped")
+        .expect("recv chain reply");
+    assert_eq!(
+        &buffer[..read],
+        b"ping-chain",
+        "first forwarded reply must be the legitimate echo, not the forged packet"
+    );
+    tasks.abort_all();
+}
+
+#[test]
+fn chain_udp_reply_source_validation_uses_bind_not_chain_addr() {
+    let bind: SocketAddr = "127.0.0.1:41000".parse().expect("bind");
+    let chain_addr: SocketAddr = "127.0.0.1:1080".parse().expect("chain");
+    assert!(chain_udp_reply_source_allowed(bind, bind));
+    assert!(!chain_udp_reply_source_allowed(chain_addr, bind));
+    assert!(!chain_udp_reply_source_allowed(
+        "127.0.0.1:41001".parse().expect("forged"),
+        bind
+    ));
+    // IPv4-mapped form of the same endpoint still matches.
+    assert!(chain_udp_reply_source_allowed(
+        "[::ffff:127.0.0.1]:41000".parse().expect("mapped"),
+        bind
+    ));
+}
+
+#[test]
+fn audit15_raw_direct_block_extra_fields_rejected() {
+    // M-C: dial fields on raw direct/freedom/blackhole must
+    // fail loudly, placeholders exempt.
+    for value in [
+        json!({"tag": "d", "type": "direct", "domain_resolver": "x"}),
+        json!({"tag": "d", "type": "freedom", "domainStrategy": "UseIPv4"}),
+        json!({"tag": "d", "type": "freedom", "settings": {"domainStrategy": "UseIPv4"}}),
+        json!({"tag": "d", "type": "blackhole", "routing_mark": 7}),
+        json!({"tag": "d", "type": "block", "interface_name": "eth1"}),
+    ] {
+        assert!(compile_outbounds(&[value]).is_err());
+    }
+    assert!(
+        compile_outbounds(&[json!({"tag": "d", "type": "direct", "domain_resolver": null})])
+            .is_ok()
+    );
+    assert!(compile_outbounds(&[json!({"tag": "d", "type": "direct"})]).is_ok());
+}
+
+#[test]
+fn audit15_xray_unknown_keys_rejected() {
+    // M-D: ws/grpc sub-objects, server/user keys, mux.enabled
+    // type, misplaced stream blocks.
+    let base = |stream: Value| {
+        json!({"tag": "v", "protocol": "vless", "settings": {
+            "vnext": [{"address": "example.com", "port": 443,
+                       "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}],
+            "streamSettings": stream
+        }})
+    };
+    assert!(
+        compile_outbounds(&[base(
+            json!({"network": "ws", "wsSettings": {"path": "/", "maxEarlyData": 2048}})
+        )])
+        .is_err()
+    );
+    assert!(
+        compile_outbounds(&[base(
+            json!({"network": "grpc", "grpcSettings": {"serviceName": "s", "multiMode": true}})
+        )])
+        .is_err()
+    );
+    assert!(
+        compile_outbounds(&[base(json!({"network": "tcp", "wsSettings": {"path": "/"}}))]).is_err()
+    );
+    assert!(
+        compile_outbounds(&[base(
+            json!({"network": "ws", "security": "none", "tlsSettings": {"serverName": "x"}})
+        )])
+        .is_err()
+    );
+    assert!(
+        compile_outbounds(&[base(json!({"network": "ws", "wsSettings": {"path": "/"}}))]).is_ok()
+    );
+    let mut user_extra = base(json!({"network": "tcp"}));
+    user_extra["settings"]["vnext"][0]["users"][0]["email"] = json!("a@b.c");
+    assert!(compile_outbounds(&[user_extra]).is_err());
+    let mut mux_string = base(json!({"network": "tcp"}));
+    mux_string["settings"]["mux"] = json!({"enabled": "true"});
+    assert!(compile_outbounds(&[mux_string]).is_err());
+}
+
+#[test]
+fn audit16_wrong_typed_known_fields_rejected() {
+    // M3: correct-position blocks / known fields with wrong
+    // types must bail, not read as empty/absent.
+    let base = |stream: Value| {
+        json!({"tag": "v", "protocol": "vless", "settings": {
+            "vnext": [{"address": "example.com", "port": 443,
+                       "users": [{"id": "11111111-2222-3333-4444-555555555555"}]}],
+            "streamSettings": stream
+        }})
+    };
+    for value in [
+        base(json!({"network": "ws", "wsSettings": "/path"})),
+        base(json!({"network": "tcp", "security": "tls", "tlsSettings": "example.com"})),
+        base(json!({"network": "xhttp", "xhttpSettings": "stream-up"})),
+        base(json!({"network": "xhttp",
+                    "xhttpSettings": {"path": "/a"},
+                    "splithttpSettings": {"path": "/b"}})),
+        json!({"tag": "f", "protocol": "freedom", "settings": "domainStrategy=UseIPv4"}),
+        json!({"tag": "s", "protocol": "socks", "settings": {
+            "servers": [{"address": "127.0.0.1", "port": 1080,
+                         "users": {"user": "u", "pass": "p"}}]}}),
+        json!({"tag": "d", "type": "direct", "port": 443, "server_port": null}),
+        json!({"tag": "x", "type": "vless", "server": "example.com",
+               "port": 443, "server_port": 8443,
+               "uuid": "11111111-2222-3333-4444-555555555555"}),
+    ] {
+        assert!(compile_outbounds(&[value]).is_err());
+    }
+    let mut flow_object = base(json!({"network": "tcp"}));
+    flow_object["settings"]["vnext"][0]["users"][0]["flow"] = json!({"x": 1});
+    assert!(compile_outbounds(&[flow_object]).is_err());
+    // Placeholders stay exempt; mux.concurrency:null included.
+    let mut mux_null = base(json!({"network": "tcp"}));
+    mux_null["settings"]["mux"] = json!({"enabled": false, "concurrency": null});
+    assert!(compile_outbounds(&[mux_null]).is_ok());
+}
+
+#[tokio::test]
+async fn audit16_route_wrong_typed_bools_rejected() {
+    // M4: invert:"true" must not compile as non-inverted.
+    let tags: BTreeSet<String> = BTreeSet::new();
+    let dir = temp_geo_dir();
+    let mut geo = GeoStore::new(dir.clone(), false);
+    for value in [
+        json!({"outbound": "direct", "domain": ["example.com"], "invert": "true"}),
+        json!({"outbound": "direct", "ip_is_private": "true"}),
+        json!({"action": 123, "outbound": "direct", "domain": ["example.com"]}),
+        json!({"action": "direct", "outbound": 123, "domain": ["example.com"]}),
+        json!({"type": 123, "outbound": "direct", "domain": ["example.com"]}),
+        json!({"type": "field", "outboundTag": "direct",
+               "domain": ["example.com"], "domainMatcher": "garbage"}),
+    ] {
+        assert!(
+            compile_custom_routes(&[value], &tags, &mut geo)
+                .await
+                .is_err(),
+            "wrong-typed route field must bail"
+        );
+    }
+    assert!(
+        compile_custom_routes(
+            &[json!({"outbound": "direct", "domain": ["example.com"], "invert": true})],
+            &tags,
+            &mut geo,
+        )
+        .await
+        .is_ok()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn audit17_logical_parent_condition_rejected() {
+    // audit17 M3: parent-level conditions on a logical rule
+    // were silently dropped; they must fail loudly, while
+    // placeholder parent fields stay accepted.
+    let dir = temp_geo_dir();
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({
+            "type": "logical", "mode": "and", "outbound": "block",
+            "domain_suffix": ["example.com"],
+            "rules": [{"network": ["udp"]}]
+        })],
+        ..Default::default()
+    };
+    let error = build_router(&remote, &settings(), &dir, false)
+        .await
+        .err()
+        .expect("logical parent condition must fail");
+    assert!(
+        format!("{error:#}").contains("parent condition"),
+        "unexpected error: {error:#}"
+    );
+    // audit24 M1: a placeholder parent condition is written
+    // intent the compiler cannot honour; it rejects like a
+    // real one instead of silently widening to the children.
+    // null stays absent.
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({
+            "type": "logical", "mode": "and", "outbound": "block",
+            "domain_suffix": "",
+            "rules": [{"network": ["udp"]}]
+        })],
+        ..Default::default()
+    };
+    assert!(
+        build_router(&remote, &settings(), &dir, false)
+            .await
+            .is_err(),
+        "placeholder parent condition must reject"
+    );
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({
+            "type": "logical", "mode": "and", "outbound": "block",
+            "domain_suffix": null,
+            "rules": [{"network": ["udp"]}]
+        })],
+        ..Default::default()
+    };
+    let built = build_router(&remote, &settings(), &dir, false)
+        .await
+        .expect("null parent condition is absent");
+    built.abort();
+}
+
+#[test]
+fn audit19_duplicate_key_scanner_depth_capped() {
+    // M1: a multi-MB run of open brackets must not grow the
+    // scanner stack without bound; past the serde depth cap
+    // the scanner abstains and serde rejects the input.
+    let deep = "[".repeat(1_000_000);
+    assert_eq!(find_duplicate_json_key(&deep), None);
+    assert!(serde_json::from_str::<serde_json::Value>(&deep).is_err());
+    // Escape-spelled duplicate still collides.
+    assert_eq!(
+        find_duplicate_json_key("{\"a\":1,\"\\u0061\":2}").as_deref(),
+        Some("a")
+    );
+    // Sibling objects may reuse keys.
+    assert_eq!(
+        find_duplicate_json_key(r#"{"a":{"x":1},"b":{"x":2}}"#),
+        None
+    );
+}
+
+#[test]
+fn audit23_long_duplicate_key_literal_vs_escape() {
+    let key = "k".repeat(300);
+    let escaped = format!("\\u{:04x}{}", 'k' as u32, "k".repeat(299));
+    let text = format!("{{\"{key}\":1,\"{escaped}\":2}}");
+    assert!(find_duplicate_json_key(&text).is_some());
+}
+
+#[tokio::test]
+async fn audit28_invert_two_binary_sets_negates_union() {
+    let dir = temp_geo_dir();
+    copy_fixture(&dir, "geosite-cn.srs");
+    copy_fixture(&dir, "geosite-ads.srs");
+    let remote = NodeConfigResponse {
+        custom_routes: vec![json!({
+            "rule_set": ["geosite-cn", "geosite-ads"],
+            "invert": true,
+            "outbound": "block"
+        })],
+        ..Default::default()
+    };
+    let built = build_router(&remote, &settings(), &dir, false)
+        .await
+        .expect("build router");
+    // In either set -> inverted rule does not fire.
+    assert_eq!(
+        decide(&built.router, "www.pangle.cn", 443),
+        RouteDecision::Direct
+    );
+    // In neither -> fires.
+    assert_eq!(
+        decide(&built.router, "unmatched.example", 443),
+        RouteDecision::Block
+    );
+    built.abort();
 }

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, UdpSocket};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::RoutingConfig;
 use crate::panel::{NodeConfigResponse, RouteMatch};
@@ -62,11 +62,26 @@ pub struct BuiltRouter {
     /// True when geo data content changed during this build (used by
     /// the weekly refresh to decide whether to hot-swap).
     pub geo_changed: bool,
+    /// audit18 L19: dropping a built router without installing
+    /// it aborts its task tree; install disarms first.
+    armed: bool,
 }
 
 impl BuiltRouter {
     pub fn abort(self) {
         self.tasks.abort_all();
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BuiltRouter {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tasks.abort_all();
+        }
     }
 }
 
@@ -99,7 +114,7 @@ fn geo_parse_cache() -> &'static Mutex<HashMap<PathBuf, CachedGeo>> {
 }
 
 fn cached_geo(path: &Path, fingerprint: FileFingerprint) -> Option<Arc<Vec<HeadlessRule>>> {
-    let cache = geo_parse_cache().lock().expect("geo parse cache poisoned");
+    let cache = geo_parse_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache
         .get(path)
         .filter(|entry| entry.fingerprint == fingerprint)
@@ -107,7 +122,7 @@ fn cached_geo(path: &Path, fingerprint: FileFingerprint) -> Option<Arc<Vec<Headl
 }
 
 fn store_geo_cache(path: &Path, fingerprint: FileFingerprint, rules: &Arc<Vec<HeadlessRule>>) {
-    let mut cache = geo_parse_cache().lock().expect("geo parse cache poisoned");
+    let mut cache = geo_parse_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Bound the cache: panel-driven category churn must not pin
     // every set ever loaded. Clearing only drops the cache's own
     // Arc; live route tables keep their sets alive.
@@ -138,6 +153,12 @@ struct GeoFileState {
     /// `GEO_STALE_AFTER` (the weekly re-download); the operator
     /// custom_config file only triggers on change.
     stale_triggers: bool,
+    /// Per-file staleness bound (remote rule_set update_interval);
+    /// `None` uses GEO_STALE_AFTER.
+    stale_after: Option<Duration>,
+    /// Content hash for small operator files (custom_config):
+    /// (len, mtime) alone misses same-length same-mtime edits.
+    content_hash: Option<String>,
 }
 
 type GeoRegistry = HashMap<(PathBuf, String), Vec<(PathBuf, GeoFileState)>>;
@@ -189,7 +210,7 @@ pub async fn geo_refresh_due(
 ) -> bool {
     let key = (geo_dir.to_path_buf(), router_config_key(remote, settings));
     let entries = {
-        let registry = geo_registry().lock().expect("geo registry poisoned");
+        let registry = geo_registry().lock().unwrap_or_else(|e| e.into_inner());
         match registry.get(&key) {
             Some(entries) => entries.clone(),
             None => return true,
@@ -203,12 +224,25 @@ pub async fn geo_refresh_due(
         if current != state.fingerprint {
             return true;
         }
+        if let Some(expected) = &state.content_hash {
+            match crate::file_read::read_capped(path, crate::file_read::MAX_CONFIG_BYTES).await {
+                Ok(bytes) => {
+                    use sha2::{Digest, Sha256};
+                    if format!("{:x}", Sha256::digest(&bytes)) != *expected {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
         if state.stale_triggers {
             match current {
                 Some((_, modified)) => {
                     let stale = SystemTime::now()
                         .duration_since(modified)
-                        .map_or(true, |age| age > GEO_STALE_AFTER);
+                        .map_or(true, |age| {
+                            age > state.stale_after.unwrap_or(GEO_STALE_AFTER)
+                        });
                     if stale {
                         return true;
                     }
@@ -311,10 +345,12 @@ fn rule_set_spec(tag: &str) -> anyhow::Result<GeoSpec> {
         "rule_set {tag} is a mihomo .mrs set, which this build does not support"
     );
     let stem = tag.strip_suffix(".srs").unwrap_or(tag);
-    if let Some(category) = stem.strip_prefix("geosite-") {
+    // audit28 L06: tag prefixes are case-insensitive.
+    let lower = stem.to_ascii_lowercase();
+    if let Some(category) = lower.strip_prefix("geosite-") {
         return geosite_spec(category);
     }
-    if let Some(category) = stem.strip_prefix("geoip-") {
+    if let Some(category) = lower.strip_prefix("geoip-") {
         return geoip_spec(category);
     }
     for spec in ads_specs() {
@@ -378,6 +414,8 @@ impl GeoStore {
                 fingerprint: file_fingerprint(&path).await,
                 failed: result.is_err(),
                 stale_triggers: true,
+                stale_after: None,
+                content_hash: None,
             },
         ));
         match result {
@@ -493,81 +531,310 @@ fn parse_geo(bytes: &[u8], spec: &GeoSpec) -> anyhow::Result<Arc<Vec<HeadlessRul
     Ok(Arc::new(rules))
 }
 
-async fn download_geo(spec: &GeoSpec) -> anyhow::Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("rsnode-geo/1")
-        .build()
-        .context("build geo download client")?;
-    let mut response = client
-        .get(&spec.url)
-        .send()
-        .await
-        .with_context(|| format!("download {}", spec.url))?;
-    ensure!(
-        response.url().scheme() == "https",
-        "geo download {} redirected to a non-https URL",
-        spec.url
-    );
-    ensure!(
-        response.status().is_success(),
-        "geo download {} returned {}",
-        spec.url,
-        response.status()
-    );
-    if let Some(length) = response.content_length() {
-        ensure!(
-            length <= MAX_GEO_BYTES as u64,
-            "geo data {} is too large ({length} bytes)",
-            spec.file_name
-        );
+/// A geo fetch failure. Both variants are fatal to the refresh
+/// (previous data is kept); the distinction is diagnostic only.
+/// The sole downgrade is a sidecar 404 (no sidecar published),
+/// handled by the caller — retained semantics, see audit7
+/// merged.md.
+#[derive(Debug)]
+enum GeoFetchError {
+    Fatal(anyhow::Error),
+    Transient(anyhow::Error),
+}
+
+impl GeoFetchError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Fatal(error) | Self::Transient(error) => error,
+        }
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .with_context(|| format!("read geo download {}", spec.url))?
-    {
-        ensure!(
-            bytes.len() + chunk.len() <= MAX_GEO_BYTES,
-            "geo data {} exceeds size limit",
-            spec.file_name
-        );
-        bytes.extend_from_slice(&chunk);
+}
+
+struct GeoFetch {
+    status: reqwest::StatusCode,
+    body: Vec<u8>,
+    read_complete: bool,
+}
+
+/// Whether a hop's resolved addresses may include blocked
+/// (private/loopback/reserved) IPs, and the resulting
+/// operator-allowance state.
+///
+/// Semantics: the initial URL is operator-configured, so a
+/// private initial target (intranet mirror) is allowed but
+/// logged by the caller. A redirect is upstream-controlled:
+/// landing on a different host or port must resolve entirely to
+/// public addresses, and even a same-authority redirect must
+/// not rebind a public initial host to a private address. Only
+/// a same host+port redirect from an initially-private target
+/// inherits the operator's allowance.
+fn geo_hop_private_allowed(
+    is_initial: bool,
+    same_authority_as_initial: bool,
+    initial_private_allowed: bool,
+    any_blocked: bool,
+) -> Result<bool, &'static str> {
+    if is_initial {
+        return Ok(any_blocked);
     }
-    // Verify the published sha256 sidecar when the upstream provides
-    // one; absence is not fatal (xbnode behaviour), mismatch is.
-    // The sidecar body is streamed under a 4 KiB cap instead of
-    // `text()`: a hostile or broken upstream answering the sidecar
-    // URL with an unbounded body must not be allocated whole.
-    // Oversize is fatal to the download (the caller keeps the
-    // previous geo data), not treated as "no sidecar" — otherwise
-    // padding the sidecar would silently downgrade away checksum
-    // verification of the payload.
-    if let Ok(mut sidecar) = client.get(format!("{}.sha256", spec.url)).send().await
-        && sidecar.status().is_success()
-    {
-        ensure!(
-            sidecar.url().scheme() == "https",
-            "geo sidecar {}.sha256 redirected to a non-https URL",
-            spec.url
-        );
-        if let Some(length) = sidecar.content_length() {
-            ensure!(
-                length <= MAX_SIDECAR_BYTES as u64,
-                "geo data {} sha256 sidecar is too large ({length} bytes)",
-                spec.file_name
+    if any_blocked && !(same_authority_as_initial && initial_private_allowed) {
+        return Err("redirected to a blocked private/loopback address");
+    }
+    Ok(initial_private_allowed)
+}
+
+fn geo_host_is_localhost(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
+}
+
+/// Resolve one hop's host, validate it, and return the addresses
+/// to pin the connection to. Pinning the validated addresses
+/// (instead of letting reqwest re-resolve) closes the DNS
+/// rebinding TOCTOU between check and connect. IP literals need
+/// no pin (`None`): reqwest dials the literal itself.
+async fn resolve_geo_hop(
+    url: &reqwest::Url,
+    is_initial: bool,
+    initial_authority: &(String, u16),
+    initial_private_allowed: bool,
+) -> Result<(Option<Vec<SocketAddr>>, bool), GeoFetchError> {
+    let host = url.host_str().ok_or_else(|| {
+        GeoFetchError::Fatal(anyhow::anyhow!("geo download URL {url} has no host"))
+    })?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let literal = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let (addrs, pin) = match literal {
+        Some(ip) => (vec![SocketAddr::new(ip, port)], None),
+        None => {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|error| {
+                    GeoFetchError::Transient(
+                        anyhow::Error::from(error)
+                            .context(format!("resolve geo download host {host}")),
+                    )
+                })?
+                .collect();
+            if resolved.is_empty() {
+                return Err(GeoFetchError::Transient(anyhow::anyhow!(
+                    "geo download host {host} resolved to no addresses"
+                )));
+            }
+            (resolved.clone(), Some(resolved))
+        }
+    };
+    let any_blocked = geo_host_is_localhost(host)
+        || addrs
+            .iter()
+            .any(|addr| crate::dns_override::ip_blocked_pub(addr.ip()));
+    // audit15 L-10: initial hop with MIXED public+private
+    // answers must pin only the public ones; private allowance
+    // is for an all-private operator intranet mirror, not a
+    // rebinding answer smuggled alongside a public one.
+    let (pin, any_blocked) = if is_initial && any_blocked && pin.is_some() {
+        let public: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|addr| !crate::dns_override::ip_blocked_pub(addr.ip()))
+            .collect();
+        if public.is_empty() || geo_host_is_localhost(host) {
+            (pin, any_blocked)
+        } else {
+            warn!(
+                host,
+                "geo download initial URL resolves to mixed public/private addresses; pinning public only"
             );
+            (Some(public), false)
+        }
+    } else {
+        (pin, any_blocked)
+    };
+    let same_authority =
+        host.eq_ignore_ascii_case(&initial_authority.0) && port == initial_authority.1;
+    let private_allowed = geo_hop_private_allowed(
+        is_initial,
+        same_authority,
+        initial_private_allowed,
+        any_blocked,
+    )
+    .map_err(|reason| {
+        GeoFetchError::Fatal(anyhow::anyhow!("geo download {url} {reason} (host {host})"))
+    })?;
+    if is_initial && any_blocked {
+        // Operator-chosen initial URL: allowed, but never silent.
+        warn!(
+            host,
+            "geo download initial URL resolves to a private/loopback address; \
+             allowing it as operator-configured (redirects away from it are still blocked)"
+        );
+    }
+    Ok((pin, private_allowed))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ALLOW_LOOPBACK_HTTP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_allow_loopback_http() -> bool {
+    TEST_ALLOW_LOOPBACK_HTTP.with(|flag| flag.get())
+}
+
+#[cfg(not(test))]
+fn test_allow_loopback_http() -> bool {
+    false
+}
+
+/// Fetch `initial_url` with manual redirect handling: every hop
+/// is scheme/host/address validated *before* connecting (the
+/// old code let reqwest follow redirects and only inspected the
+/// final URL, after the request had already hit a possibly
+/// private target, and never checked what the hostname
+/// resolved to). At most 5 redirects, https only, body capped
+/// at `cap` bytes, one 120s deadline across all hops.
+async fn fetch_geo_url(
+    initial_url: &str,
+    cap: usize,
+    label: &str,
+) -> Result<GeoFetch, GeoFetchError> {
+    let mut url = reqwest::Url::parse(initial_url).map_err(|error| {
+        GeoFetchError::Fatal(
+            anyhow::Error::from(error).context(format!("parse geo download URL {initial_url}")),
+        )
+    })?;
+    let initial_host = url.host_str().unwrap_or_default().to_string();
+    let initial_authority = (
+        initial_host.clone(),
+        url.port_or_known_default().unwrap_or(443),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut initial_private_allowed = false;
+    for hop in 0..=5usize {
+        // Test-only escape hatch, opt-in per test thread: the
+        // fetch tests serve a real >4KiB body from a loopback
+        // mock, which cannot present a publicly trusted TLS
+        // certificate. Compiled out of every non-test build and
+        // off unless a test explicitly enables it, so the
+        // non-https rejection test still sees production rules.
+        let test_loopback_http = test_allow_loopback_http()
+            && url.scheme() == "http"
+            && url
+                .host_str()
+                .is_some_and(|host| matches!(host, "127.0.0.1" | "::1" | "[::1]"));
+        if url.scheme() != "https" && !test_loopback_http {
+            return Err(GeoFetchError::Fatal(anyhow::anyhow!(
+                "geo download {initial_url} {} to a non-https URL {url}",
+                if hop == 0 { "uses" } else { "redirected" }
+            )));
+        }
+        // Fixed geo specs stay on their original host (a
+        // compromised/misconfigured upstream must not bounce the
+        // node elsewhere); operator rule_set URLs may redirect
+        // to another public host (CDNs do this legitimately).
+        if initial_host.eq_ignore_ascii_case("raw.githubusercontent.com")
+            && !url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("raw.githubusercontent.com"))
+        {
+            return Err(GeoFetchError::Fatal(anyhow::anyhow!(
+                "geo download {initial_url} redirected to unexpected host {}",
+                url.host_str().unwrap_or("<none>")
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(GeoFetchError::Transient(anyhow::anyhow!(
+                "download {initial_url} timed out"
+            )));
+        }
+        // DNS resolution shares the fetch deadline (reqwest's
+        // timeout used to cover it when it resolved itself).
+        let (pin, private_allowed) = tokio::time::timeout(
+            remaining,
+            resolve_geo_hop(&url, hop == 0, &initial_authority, initial_private_allowed),
+        )
+        .await
+        .map_err(|_| {
+            GeoFetchError::Transient(anyhow::anyhow!(
+                "resolve geo download host for {initial_url} timed out"
+            ))
+        })??;
+        if hop == 0 {
+            initial_private_allowed = private_allowed;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(GeoFetchError::Transient(anyhow::anyhow!(
+                "download {initial_url} timed out"
+            )));
+        }
+        let mut builder = reqwest::Client::builder()
+            .timeout(remaining)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("rsnode-geo/1");
+        if let Some(addrs) = &pin {
+            // Connect only to the validated addresses; TLS SNI
+            // and certificate checks still use the hostname.
+            builder = builder.resolve_to_addrs(url.host_str().unwrap_or_default(), addrs);
+        }
+        let client = builder.build().map_err(|error| {
+            GeoFetchError::Transient(
+                anyhow::Error::from(error).context("build geo download client"),
+            )
+        })?;
+        let mut response = client.get(url.clone()).send().await.map_err(|error| {
+            GeoFetchError::Transient(
+                anyhow::Error::from(error).context(format!("download {initial_url}")),
+            )
+        })?;
+        let status = response.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+        {
+            if hop == 5 {
+                return Err(GeoFetchError::Fatal(anyhow::anyhow!(
+                    "geo download {initial_url} exceeded 5 redirects"
+                )));
+            }
+            url = url.join(location).map_err(|error| {
+                GeoFetchError::Fatal(anyhow::Error::from(error).context(format!(
+                    "geo download {initial_url} bad redirect {location:?}"
+                )))
+            })?;
+            continue;
+        }
+        if !status.is_success() {
+            return Ok(GeoFetch {
+                status,
+                body: Vec::new(),
+                read_complete: true,
+            });
+        }
+        if let Some(length) = response.content_length()
+            && length > cap as u64
+        {
+            return Err(GeoFetchError::Fatal(anyhow::anyhow!(
+                "geo data {label} is too large ({length} bytes)"
+            )));
         }
         let mut body = Vec::new();
-        // A mid-body read error keeps the old `text()` behaviour
-        // (sidecar unusable, verification skipped); only oversize
-        // and non-https are fatal, per above.
         let mut read_complete = true;
         loop {
-            match sidecar.chunk().await {
-                Ok(Some(chunk)) => push_sidecar_chunk(&mut body, &chunk, &spec.file_name)?,
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    push_capped_chunk(&mut body, &chunk, cap, label)
+                        .map_err(GeoFetchError::Fatal)?;
+                }
                 Ok(None) => break,
                 Err(_) => {
                     read_complete = false;
@@ -575,7 +842,67 @@ async fn download_geo(spec: &GeoSpec) -> anyhow::Result<Vec<u8>> {
                 }
             }
         }
-        if read_complete && let Some(expected) = sidecar_expected_hash(&body) {
+        return Ok(GeoFetch {
+            status,
+            body,
+            read_complete,
+        });
+    }
+    unreachable!("redirect loop returns within 6 hops")
+}
+
+async fn download_geo(spec: &GeoSpec) -> anyhow::Result<Vec<u8>> {
+    let fetch = fetch_geo_url(&spec.url, MAX_GEO_BYTES, &spec.file_name)
+        .await
+        .map_err(GeoFetchError::into_anyhow)?;
+    ensure!(
+        fetch.status.is_success(),
+        "geo download {} returned {}",
+        spec.url,
+        fetch.status
+    );
+    ensure!(
+        fetch.read_complete,
+        "read geo download {} failed mid-body",
+        spec.url
+    );
+    let bytes = fetch.body;
+    // Verify the published sha256 sidecar when the upstream provides
+    // one. Absence (404 — verified live: the SagerNet geosite
+    // sidecar 404s) is not fatal, but a sidecar that answers
+    // yet is unusable — success with no valid hash, incomplete
+    // read, non-404 error status, transient fetch failure — is
+    // fatal to the download and the caller keeps the previous
+    // geo data: treating those as "no sidecar" let a hostile or
+    // broken upstream downgrade away checksum verification by
+    // corrupting only the sidecar response.
+    // The sidecar body is streamed under a 4 KiB cap instead of
+    // `text()`: a hostile or broken upstream answering the sidecar
+    // URL with an unbounded body must not be allocated whole.
+    // Oversize is fatal to the download (the caller keeps the
+    // previous geo data), not treated as "no sidecar" — otherwise
+    // padding the sidecar would silently downgrade away checksum
+    // verification of the payload. A blocked/non-https sidecar
+    // redirect is fatal for the same reason; only transient
+    // fetch failures keep the sidecar-optional behaviour.
+    let sidecar_label = format!("{} sha256 sidecar", spec.file_name);
+    match fetch_geo_url(
+        &format!("{}.sha256", spec.url),
+        MAX_SIDECAR_BYTES,
+        &sidecar_label,
+    )
+    .await
+    {
+        Ok(sidecar) if sidecar.status == reqwest::StatusCode::NOT_FOUND => {
+            // No sidecar published for this file.
+        }
+        Ok(sidecar) if sidecar.status.is_success() && sidecar.read_complete => {
+            let expected = sidecar_expected_hash(&sidecar.body).with_context(|| {
+                format!(
+                    "geo data {} sha256 sidecar is present but contains no valid hash; keeping previous data",
+                    spec.file_name
+                )
+            })?;
             use sha2::Digest;
             let actual = hex::encode(sha2::Sha256::digest(&bytes));
             ensure!(
@@ -584,26 +911,51 @@ async fn download_geo(spec: &GeoSpec) -> anyhow::Result<Vec<u8>> {
                 spec.file_name
             );
         }
+        Ok(sidecar) => {
+            bail!(
+                "geo data {} sha256 sidecar fetch returned {} (complete={}); keeping previous data",
+                spec.file_name,
+                sidecar.status,
+                sidecar.read_complete
+            );
+        }
+        Err(error) => return Err(error.into_anyhow()),
     }
     Ok(bytes)
 }
 
-/// Append one streamed sidecar chunk, rejecting (without
-/// appending) any chunk that would cross the cap, so a chunked
-/// or lying-Content-Length body is bounded exactly like a
-/// declared-oversize one.
-fn push_sidecar_chunk(body: &mut Vec<u8>, chunk: &[u8], file_name: &str) -> anyhow::Result<()> {
+/// Append one streamed chunk, rejecting (without appending) any
+/// chunk that would cross `cap`, so a chunked or
+/// lying-Content-Length body is bounded exactly like a
+/// declared-oversize one. The cap is the caller's: the geo
+/// payload streams under `MAX_GEO_BYTES`, its sha256 sidecar
+/// under `MAX_SIDECAR_BYTES`. (This once hardcoded the sidecar
+/// cap for both, which killed every real geo download >4KiB.)
+fn push_capped_chunk(
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+    cap: usize,
+    label: &str,
+) -> anyhow::Result<()> {
     ensure!(
-        body.len() + chunk.len() <= MAX_SIDECAR_BYTES,
-        "geo data {file_name} sha256 sidecar exceeds size limit"
+        body.len()
+            .checked_add(chunk.len())
+            .is_some_and(|total| total <= cap),
+        "geo data {label} exceeds size limit ({cap} bytes)"
     );
     body.extend_from_slice(chunk);
     Ok(())
 }
 
+/// Sidecar-cap specialization kept for the chunk-cap unit test.
+#[cfg(test)]
+fn push_sidecar_chunk(body: &mut Vec<u8>, chunk: &[u8], file_name: &str) -> anyhow::Result<()> {
+    push_capped_chunk(body, chunk, MAX_SIDECAR_BYTES, file_name)
+}
+
 /// First whitespace-separated token of a sidecar body, when it is
 /// exactly a 64-char hex sha256. Anything else (HTML error page,
-/// empty body) means "no usable sidecar", as before.
+/// empty body) is an invalid sidecar and fails the download.
 fn sidecar_expected_hash(body: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(body).ok()?;
     let expected = text.split_whitespace().next()?;
@@ -613,14 +965,48 @@ fn sidecar_expected_hash(body: &[u8]) -> Option<&str> {
 async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("srs.tmp-{}-{unique}", std::process::id()));
-    tokio::fs::write(&tmp, bytes)
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("srs.tmp-{}-{unique}-{nonce}", std::process::id()));
+    // create_new: never follow a pre-planted symlink at the tmp
+    // path.
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .await
         .with_context(|| format!("write {}", tmp.display()))?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
-    Ok(())
+    use tokio::io::AsyncWriteExt;
+    // On any failure after the tmp file exists, remove it:
+    // repeated failed geo writes must not accumulate tmp
+    // residue in the geo directory. (A create_new failure
+    // above returns before this point and never deletes a
+    // file this call did not create.)
+    let result = async {
+        file.write_all(bytes).await?;
+        // Geo data is public and read by the service user, who
+        // may differ from the writer: explicit 0644 instead of
+        // whatever the process umask left.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .await?;
+        }
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, path)
+            .await
+            .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 // ---------------------------------------------------------------------
@@ -683,6 +1069,8 @@ fn extract_chain(
     }
     match object.get("proxySettings") {
         None | Some(Value::Null) => {}
+        Some(Value::String(text)) if text.trim().is_empty() => {}
+        Some(Value::Array(items)) if items.iter().all(|v| !value_has_data(v)) => {}
         Some(Value::Object(settings)) => {
             for key in settings.keys() {
                 ensure!(
@@ -765,6 +1153,350 @@ fn validate_chains(outbounds: &[CompiledOutbound]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Placeholder test matching Aerion common::value_has_data:
+/// null / empty string / recursively empty containers carry no
+/// setting; explicit false/0 do.
+pub(crate) fn value_has_data_pub(value: &Value) -> bool {
+    value_has_data(value)
+}
+
+/// audit22 L06: panel alias double-write coalescing (Flux /
+/// Sudoku settings). Placeholder twins drop, equal values
+/// merge, conflicting values fail loud -- instead of serde
+/// duplicate-field rejecting the whole node.
+pub(crate) fn coalesce_json_aliases(
+    object: &mut Map<String, Value>,
+    groups: &[(&str, &[&str])],
+) -> anyhow::Result<()> {
+    fn agree(canonical: &str, a: &Value, b: &Value) -> bool {
+        if a == b {
+            return true;
+        }
+        // audit24 L04: single-element array vs scalar agrees
+        // even for strict fields (inner value still exact).
+        match (a, b) {
+            (Value::Array(items), other) | (other, Value::Array(items)) if items.len() == 1 => {
+                return agree(canonical, &items[0], other);
+            }
+            _ => {}
+        }
+        // audit23 L06: credential/path/host canonicals compare
+        // exactly -- trim/yes-equivalence must not swallow
+        // whitespace in a private key or path.
+        const STRICT: &[&str] = &[
+            "private_key",
+            "http_path",
+            "path",
+            "custom_table",
+            "connect_host",
+            "sni",
+            "cert_path",
+            "key_path",
+            "listen_ip",
+            "http_host",
+            "server",
+            "host",
+            "key",
+            "password",
+            "uuid",
+            "token",
+            "secret",
+            // audit24 L04: Sudoku path/host/table fields exact.
+            "path_root",
+            "http_mask_host",
+            "custom_tables",
+        ];
+        if STRICT.contains(&canonical) {
+            return false;
+        }
+        // Single-element array vs scalar (connect_ports: [443]
+        // vs port: 443) agrees like the mihomo surface.
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                if canonical == "http_headers" {
+                    // audit25 L02: header names agree across
+                    // case/-/_ spellings.
+                    fn norm(m: &Map<String, Value>) -> std::collections::BTreeMap<String, &Value> {
+                        m.iter()
+                            .map(|(k, v)| (k.to_ascii_lowercase().replace('_', "-"), v))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    }
+                    // audit26 L02: same-map header name collision
+                    // ("X-A"/"x_a") must not silently drop a value.
+                    if norm(x).len() != x.len() || norm(y).len() != y.len() {
+                        return false;
+                    }
+                    let (x, y) = (norm(x), norm(y));
+                    return x.len() == y.len()
+                        && x.iter()
+                            .all(|(k, v)| y.get(k).is_some_and(|w| agree(canonical, v, w)));
+                }
+                return x.len() == y.len()
+                    && x.iter()
+                        .all(|(k, v)| y.get(k).is_some_and(|w| agree(canonical, v, w)));
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                return x.len() == y.len() && x.iter().zip(y).all(|(v, w)| agree(canonical, v, w));
+            }
+            _ => {}
+        }
+        const BOOL_CANONICALS: &[&str] = &[
+            "enabled",
+            "insecure",
+            "skip_cert_verify",
+            "tls_binding",
+            "udp",
+            "allow_insecure_panel",
+            // audit24 L04: Sudoku bool canonicals.
+            "enable_pure_downlink",
+            "http_mask",
+            "http_mask_tls",
+            "multiplex",
+        ];
+        match (a, b) {
+            // audit24 L04: non-strict string spellings agree
+            // modulo surrounding whitespace (single-write
+            // parsers trim them: transport/ip_version).
+            (Value::String(x), Value::String(y)) => {
+                let (x, y) = (x.trim(), y.trim());
+                if x == y {
+                    return true;
+                }
+                const ENUM_CANONICALS: &[&str] = &[
+                    "transport",
+                    "network",
+                    "ip_version",
+                    "ip_strategy",
+                    "http_mode",
+                    "cert_mode",
+                    "aead",
+                    "table_type",
+                    "http_mask_mode",
+                    "mode",
+                    "type",
+                ];
+                if ENUM_CANONICALS.contains(&canonical) && x.eq_ignore_ascii_case(y) {
+                    return true;
+                }
+                if BOOL_CANONICALS.contains(&canonical) {
+                    let polarity = |s: &str| match s.to_ascii_lowercase().as_str() {
+                        "true" | "yes" | "on" | "1" => Some(true),
+                        "false" | "no" | "off" | "0" => Some(false),
+                        _ => None,
+                    };
+                    if let (Some(px), Some(py)) = (polarity(x), polarity(y)) {
+                        return px == py;
+                    }
+                }
+                // Float spellings: "1e2" vs "100.0" -- numeric
+                // canonicals only (audit26 L02: transport/network
+                // string fields must not float-agree).
+                const NUMERIC_CANONICALS: &[&str] = &[
+                    "weight",
+                    "port",
+                    "connect_port",
+                    "connect_ports",
+                    "mtu",
+                    "interval",
+                    "timeout",
+                    "speed_limit",
+                    "device_limit",
+                ];
+                NUMERIC_CANONICALS.contains(&canonical)
+                    && (x.contains(['.', 'e', 'E']) || y.contains(['.', 'e', 'E']))
+                    && x.parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && y.parse::<f64>().is_ok_and(|w| v == w))
+            }
+            // String vs number: canonical numeric spelling only
+            // (surrounding whitespace trimmed like single-write).
+            (Value::String(t), Value::Number(n)) | (Value::Number(n), Value::String(t)) => {
+                let t = t.trim();
+                t.parse::<i64>().is_ok_and(|v| v.to_string() == t)
+                    && n.as_i64() == t.parse::<i64>().ok()
+                    || (matches!(
+                        canonical,
+                        "weight"
+                            | "port"
+                            | "connect_port"
+                            | "connect_ports"
+                            | "mtu"
+                            | "interval"
+                            | "timeout"
+                    ) && t.contains(['.', 'e', 'E'])
+                        && t.parse::<f64>()
+                            .is_ok_and(|v| v.is_finite() && n.as_f64().is_some_and(|m| v == m)))
+            }
+            (Value::String(t), Value::Bool(flag)) | (Value::Bool(flag), Value::String(t)) => {
+                // audit24 L04: http_headers values stringify
+                // bool/number on single-write, so agree likewise.
+                (canonical == "http_headers" && t.trim() == flag.to_string())
+                    || BOOL_CANONICALS.contains(&canonical)
+                        && matches!(
+                            (t.trim().to_ascii_lowercase().as_str(), flag),
+                            ("true" | "yes" | "on" | "1", true)
+                                | ("false" | "no" | "off" | "0", false)
+                        )
+            }
+            (Value::Number(n), Value::Bool(flag)) | (Value::Bool(flag), Value::Number(n)) => {
+                BOOL_CANONICALS.contains(&canonical) && n.as_i64() == Some(i64::from(*flag))
+            }
+            _ => false,
+        }
+    }
+    for (canonical, keys) in groups {
+        let mut chosen: Option<Value> = None;
+        for key in *keys {
+            if let Some(value) = object.remove(*key)
+                && value_has_data(&value)
+            {
+                if let Some(existing) = &chosen {
+                    ensure!(
+                        agree(canonical, existing, &value),
+                        "conflicting values for {canonical} aliases {keys:?}; keep one"
+                    );
+                    if matches!(existing, Value::Array(items) if items.len() == 1)
+                        && !matches!(value, Value::Array(_))
+                    {
+                        chosen = Some(value);
+                    }
+                } else {
+                    chosen = Some(value);
+                }
+            }
+        }
+        if let Some(value) = chosen {
+            object.insert((*canonical).to_string(), value);
+        }
+    }
+    Ok(())
+}
+
+fn value_has_data(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => items.iter().any(value_has_data),
+        Value::Object(object) => object.values().any(value_has_data),
+    }
+}
+
+/// Reject keys outside `allowed` that carry data (audit15
+/// M-D); placeholders are exempt like everywhere else.
+fn ensure_only_keys(
+    index: usize,
+    owner: &str,
+    object: &Map<String, Value>,
+    allowed: &[&str],
+) -> anyhow::Result<()> {
+    for (key, value) in object {
+        if !allowed.contains(&key.as_str()) {
+            // audit26 M8: explicit empty `users` container is not
+            // a placeholder twin; it must not vanish beside a
+            // credential (trojan/ss).
+            ensure!(
+                !(key == "users" && !value.is_null()),
+                "custom_outbounds[{index}] {owner}.users is not supported for this protocol; remove it"
+            );
+            ensure!(
+                !value_has_data(value),
+                "custom_outbounds[{index}] {owner}.{key} is not supported"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// audit26 M6: written placeholder condition beside real ones
+/// must fail loud (null/absent only counts as absent).
+fn reject_placeholder_conditions(
+    owner: &str,
+    object: &Map<String, Value>,
+    keys: &[&str],
+) -> anyhow::Result<()> {
+    for key in keys {
+        if let Some(value) = object.get(*key).filter(|v| !v.is_null()) {
+            // audit27: regex/keyword values legitimately
+            // contain ",," -- the comma-placeholder shape
+            // only applies to comma-list fields/entries.
+            let comma_placeholder = |text: &str| {
+                !matches!(*key, "domain_regex" | "domain_keyword")
+                    && !text.starts_with("regexp:")
+                    && !text.starts_with("keyword:")
+                    && text.contains(',')
+                    && text.split(',').any(|s| s.trim().is_empty())
+            };
+            let placeholder = !value_has_data(value)
+                || matches!(value, Value::Array(items) if items.iter().any(|i| !value_has_data(i)))
+                || matches!(value, Value::String(text) if comma_placeholder(text))
+                || matches!(value, Value::Array(items) if items.iter().any(|i| matches!(i, Value::String(text) if comma_placeholder(text))));
+            ensure!(
+                !placeholder,
+                "{owner} {key} is written as a placeholder; remove it or give it a value"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// audit26 M6: bool field written as placeholder (""/[]/{})
+/// is loud, not false. Null/absent = None.
+fn strict_bool_field_loud_placeholder(
+    owner: &str,
+    object: &Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<Option<bool>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => bail!("{owner}.{key} must be a boolean"),
+    }
+}
+
+/// audit16 M3/M4: a known field present with data must have
+/// the right type; placeholders (null/empty) stay exempt.
+/// Previously string_field/as_bool silently read wrong types
+/// as absent/default, so e.g. invert:"true" read as false and
+/// wsSettings:"/path" read as an empty block.
+fn strict_string_field(
+    owner: &str,
+    object: &Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(value) if !value_has_data(value) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim().to_string())),
+        Some(_) => bail!("{owner}.{key} must be a string"),
+    }
+}
+
+fn strict_bool_field(
+    owner: &str,
+    object: &Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<Option<bool>> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(value) if !value_has_data(value) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => bail!("{owner}.{key} must be a boolean"),
+    }
+}
+
+fn strict_object_block(
+    owner: &str,
+    object: &Map<String, Value>,
+    key: &str,
+) -> anyhow::Result<Map<String, Value>> {
+    match object.get(key) {
+        None => Ok(Map::new()),
+        Some(value) if !value_has_data(value) => Ok(Map::new()),
+        Some(Value::Object(block)) => Ok(block.clone()),
+        Some(_) => bail!("{owner}.{key} must be an object"),
+    }
+}
+
 fn compile_outbounds(values: &[Value]) -> anyhow::Result<Vec<CompiledOutbound>> {
     ensure!(
         values.len() <= 256,
@@ -787,11 +1519,20 @@ fn compile_outbounds(values: &[Value]) -> anyhow::Result<Vec<CompiledOutbound>> 
 }
 
 fn compile_outbound(index: usize, value: &Value) -> anyhow::Result<CompiledOutbound> {
+    // audit21 L06: panel custom_outbounds get the same
+    // placeholder cleaning as a sing-box file outbound.
+    let mut cleaned = value.clone();
+    ::aerion::config::clean_json_placeholders(&mut cleaned);
+    let value = &cleaned;
     let object = value
         .as_object()
         .with_context(|| format!("custom_outbounds[{index}] must be an object"))?;
-    let tag = string_field(object, "tag")
+    let owner = format!("custom_outbounds[{index}]");
+    let tag = strict_string_field(&owner, object, "tag")?
         .with_context(|| format!("custom_outbounds[{index}].tag is required"))?;
+    // Wrong-typed type/protocol must not silently pick a shape.
+    let _ = strict_string_field(&owner, object, "type")?;
+    let _ = strict_string_field(&owner, object, "protocol")?;
     ensure!(!tag.is_empty(), "custom_outbounds[{index}].tag is empty");
     let chain = extract_chain(index, &tag, object)?;
     let kind_hint = string_field(object, "type")
@@ -799,17 +1540,26 @@ fn compile_outbound(index: usize, value: &Value) -> anyhow::Result<CompiledOutbo
         .unwrap_or_default()
         .to_ascii_lowercase();
     if kind_hint == "wireguard" {
+        // Chain fields are consumed above (chain relay rewrites
+        // the endpoint at spawn); strip them so Aerion does not
+        // see an unsupported detour it would have to refuse.
+        let mut object = object.clone();
+        object.remove("proxy_tag");
+        object.remove("proxyTag");
+        object.remove("detour");
+        object.remove("proxySettings");
+        let value = Value::Object(object);
         // Validate now so a bad outbound fails apply, not the
         // first connection. The real listen address is assigned
         // at spawn.
         ::aerion::WireGuardClientConfig::from_json(
-            value,
+            &value,
             "127.0.0.1:9".parse().expect("static addr"),
         )
         .with_context(|| format!("custom_outbounds[{index}] ({tag})"))?;
         return Ok(CompiledOutbound {
             tag,
-            client: Some(CompiledClient::WireGuard(value.clone())),
+            client: Some(CompiledClient::WireGuard(value)),
             builtin: None,
             chain,
         });
@@ -834,6 +1584,24 @@ fn compile_outbound(index: usize, value: &Value) -> anyhow::Result<CompiledOutbo
         .unwrap_or_default()
         .to_ascii_lowercase();
     if kind == "direct" || kind == "block" {
+        // audit15 M-C: raw direct/block/freedom/blackhole used
+        // to bypass all field validation; dial fields
+        // (domain_resolver/interface_name/routing_mark/
+        // domainStrategy/settings/...) were silently dropped
+        // and traffic went out the default interface/resolver.
+        // Placeholder values (null/empty) are exempt, matching
+        // Aerion's ensure_no_extra_fields.
+        if let Some(object) = singbox.as_object() {
+            for (key, value) in object {
+                if matches!(key.as_str(), "type" | "tag") {
+                    continue;
+                }
+                ensure!(
+                    !value_has_data(value),
+                    "custom_outbounds[{index}] ({tag}) {kind} outbound has unsupported field {key}"
+                );
+            }
+        }
         return Ok(CompiledOutbound {
             tag,
             client: None,
@@ -877,11 +1645,30 @@ fn normalize_singbox_outbound(
         }
         _ => {}
     }
-    if let Some(port) = object.remove("port") {
-        object.entry("server_port").or_insert(port);
+    // audit16 M3: port/serverPort/server_port double-writes
+    // with differing data bail instead of silently dropping
+    // one; a placeholder server_port no longer shields a real
+    // port from the direct/block extra-field check.
+    let mut ports: Vec<Value> = Vec::new();
+    for key in ["port", "serverPort", "server_port"] {
+        if let Some(value) = object.remove(key)
+            && value_has_data(&value)
+        {
+            ensure!(
+                value.is_number(),
+                "custom_outbounds[{index}].{key} must be a number"
+            );
+            if !ports.contains(&value) {
+                ports.push(value);
+            }
+        }
     }
-    if let Some(port) = object.remove("serverPort") {
-        object.entry("server_port").or_insert(port);
+    ensure!(
+        ports.len() <= 1,
+        "custom_outbounds[{index}] has conflicting port/server_port values"
+    );
+    if let Some(port) = ports.pop() {
+        object.insert("server_port".into(), port);
     }
     Ok(())
 }
@@ -908,11 +1695,9 @@ fn structured_to_singbox(
         );
     }
     let protocol = protocol.trim().to_ascii_lowercase();
-    let settings = object
-        .get("settings")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    // audit16 M3: settings:"..." must not read as empty and
+    // bypass the freedom/blackhole no-settings check.
+    let settings = strict_object_block(&format!("custom_outbounds[{index}]"), object, "settings")?;
     for reserved in [
         "tag",
         "protocol",
@@ -923,19 +1708,24 @@ fn structured_to_singbox(
         "proxySettings",
     ] {
         ensure!(
-            !settings.contains_key(reserved),
+            settings.get(reserved).is_none_or(|v| !value_has_data(v)),
             "custom_outbounds[{index}].settings.{reserved} is reserved"
         );
     }
+    let settings_has_data = settings.values().any(value_has_data);
     match protocol.as_str() {
         "freedom" | "direct" => {
             ensure!(
-                settings.is_empty(),
+                !settings_has_data,
                 "custom_outbounds[{index}] freedom outbound takes no settings"
             );
             return Ok(json!({"type": "direct", "tag": tag}));
         }
         "blackhole" | "block" => {
+            ensure!(
+                !settings_has_data,
+                "custom_outbounds[{index}] blackhole outbound takes no settings"
+            );
             return Ok(json!({"type": "block", "tag": tag}));
         }
         "wireguard" => {
@@ -983,11 +1773,42 @@ fn xray_settings_to_singbox(
             "custom_outbounds[{index}].settings.{key} is not supported"
         );
     }
-    let xray_mux = settings
-        .get("mux")
-        .and_then(|mux| mux.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    if let Some(mux_value) = settings.get("mux")
+        && value_has_data(mux_value)
+    {
+        let mux = mux_value
+            .as_object()
+            .with_context(|| format!("custom_outbounds[{index}].mux must be an object"))?;
+        for key in mux.keys() {
+            ensure!(
+                matches!(key.as_str(), "enabled" | "concurrency"),
+                "custom_outbounds[{index}].mux.{key} is not supported"
+            );
+        }
+        // Xray mux.concurrency caps substreams per mux connection;
+        // Aerion's VLESS mux client uses one substream per
+        // connection, within any positive cap. Non-positive values
+        // carry xray-specific meanings and fail loudly.
+        if let Some(concurrency) = mux.get("concurrency")
+            && value_has_data(concurrency)
+        {
+            let concurrency = concurrency.as_i64().with_context(|| {
+                format!("custom_outbounds[{index}].mux.concurrency must be an integer")
+            })?;
+            ensure!(
+                concurrency >= 1,
+                "custom_outbounds[{index}].mux.concurrency {concurrency} is not supported; use a positive cap or omit it"
+            );
+        }
+    }
+    let xray_mux = match settings.get("mux").and_then(|mux| mux.get("enabled")) {
+        None => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(other) if !value_has_data(other) => false,
+        Some(_) => {
+            bail!("custom_outbounds[{index}].mux.enabled must be a boolean")
+        }
+    };
     if xray_mux {
         ensure!(
             protocol == "vless",
@@ -1004,71 +1825,148 @@ fn xray_settings_to_singbox(
         "vmess" | "vless" => first_entry(settings, "vnext", index)?,
         _ => first_entry(settings, "servers", index)?,
     };
-    let address = string_field(server, "address")
-        .with_context(|| format!("custom_outbounds[{index}] server address is required"))?;
+    // audit15 M-D: server/user unknown keys (level/email/ota)
+    // were silently dropped.
+    ensure_only_keys(
+        index,
+        "server",
+        server,
+        match protocol {
+            "vmess" | "vless" | "socks" | "http" => &["address", "port", "users"][..],
+            "trojan" => &["address", "port", "password"][..],
+            _ => &["address", "port", "method", "password"][..],
+        },
+    )?;
+    let address = strict_string_field(
+        &format!("custom_outbounds[{index}].server"),
+        server,
+        "address",
+    )?
+    .with_context(|| format!("custom_outbounds[{index}] server address is required"))?;
     object.insert("server".into(), json!(address));
     let port = server
         .get("port")
         .cloned()
         .with_context(|| format!("custom_outbounds[{index}] server port is required"))?;
+    ensure!(
+        port.is_number(),
+        "custom_outbounds[{index}] server port must be a number"
+    );
     object.insert("server_port".into(), port);
     match protocol {
         "vmess" | "vless" => {
+            ensure!(
+                server.get("users").is_none_or(|users| {
+                    !value_has_data(users) || users.as_array().is_some_and(|users| users.len() == 1)
+                }),
+                "custom_outbounds[{index}] users must be a list with exactly one user"
+            );
             let user = server
                 .get("users")
                 .and_then(Value::as_array)
                 .and_then(|users| users.first())
                 .and_then(Value::as_object)
                 .with_context(|| format!("custom_outbounds[{index}] user is required"))?;
-            let id = string_field(user, "id")
+            ensure_only_keys(
+                index,
+                "user",
+                user,
+                &["id", "flow", "encryption", "security", "alterId"],
+            )?;
+            let user_owner = format!("custom_outbounds[{index}].user");
+            let id = strict_string_field(&user_owner, user, "id")?
                 .with_context(|| format!("custom_outbounds[{index}] user id is required"))?;
             object.insert("uuid".into(), json!(id));
-            if let Some(flow) = string_field(user, "flow").filter(|f| !f.is_empty()) {
+            if let Some(flow) =
+                strict_string_field(&user_owner, user, "flow")?.filter(|f| !f.is_empty())
+            {
                 object.insert("flow".into(), json!(flow));
             }
-            if let Some(encryption) = string_field(user, "encryption")
+            if let Some(encryption) = strict_string_field(&user_owner, user, "encryption")?
                 && !encryption.eq_ignore_ascii_case("none")
             {
                 object.insert("encryption".into(), json!(encryption));
             }
-            if let Some(security) = string_field(user, "security") {
+            if let Some(security) = strict_string_field(&user_owner, user, "security")? {
                 object.insert("security".into(), json!(security));
             }
-            if let Some(alter_id) = user.get("alterId") {
+            if let Some(alter_id) = user.get("alterId")
+                && value_has_data(alter_id)
+            {
+                ensure!(
+                    alter_id.is_number(),
+                    "custom_outbounds[{index}].user.alterId must be a number"
+                );
                 object.insert("alter_id".into(), alter_id.clone());
             }
         }
         "trojan" => {
-            let password = string_field(server, "password")
-                .with_context(|| format!("custom_outbounds[{index}] password is required"))?;
+            let password = strict_string_field(
+                &format!("custom_outbounds[{index}].server"),
+                server,
+                "password",
+            )?
+            .with_context(|| format!("custom_outbounds[{index}] password is required"))?;
             object.insert("password".into(), json!(password));
         }
         "shadowsocks" => {
-            let method = string_field(server, "method")
+            let server_owner = format!("custom_outbounds[{index}].server");
+            let method = strict_string_field(&server_owner, server, "method")?
                 .with_context(|| format!("custom_outbounds[{index}] method is required"))?;
-            let password = string_field(server, "password")
+            let password = strict_string_field(&server_owner, server, "password")?
                 .with_context(|| format!("custom_outbounds[{index}] password is required"))?;
             object.insert("method".into(), json!(method));
             object.insert("password".into(), json!(password));
         }
         "socks" | "http" => {
-            if let Some(user) = server
+            // audit16 M3 + audit26 M8: explicit empty users
+            // ([]/[null]/[{}]/empty user+pass) must not become
+            // a silent unauthenticated outbound; null/absent is
+            // the only no-auth spelling.
+            if let Some(users) = server.get("users").filter(|v| !v.is_null()) {
+                let list = users.as_array().with_context(|| {
+                    format!("custom_outbounds[{index}] users must be a list with exactly one user")
+                })?;
+                ensure!(
+                    list.len() == 1 && value_has_data(&list[0]),
+                    "custom_outbounds[{index}] users is an explicit empty placeholder; remove it for no-auth or give one user"
+                );
+                if let Some(user) = list[0].as_object() {
+                    let has_cred = ["user", "pass"]
+                        .iter()
+                        .any(|k| user.get(*k).is_some_and(value_has_data));
+                    ensure!(
+                        has_cred,
+                        "custom_outbounds[{index}] users[0] has empty user/pass; remove users for no-auth"
+                    );
+                }
+            }
+            if let Some(user_value) = server
                 .get("users")
                 .and_then(Value::as_array)
                 .and_then(|users| users.first())
-                .and_then(Value::as_object)
             {
-                if let Some(name) = string_field(user, "user") {
+                let user = user_value
+                    .as_object()
+                    .with_context(|| format!("custom_outbounds[{index}] user must be an object"))?;
+                ensure_only_keys(index, "user", user, &["user", "pass"])?;
+                let user_owner = format!("custom_outbounds[{index}].user");
+                if let Some(name) = strict_string_field(&user_owner, user, "user")? {
                     object.insert("username".into(), json!(name));
                 }
-                if let Some(password) = string_field(user, "pass") {
+                if let Some(password) = strict_string_field(&user_owner, user, "pass")? {
                     object.insert("password".into(), json!(password));
                 }
             }
         }
         _ => unreachable!("native xray shapes only for listed protocols"),
     }
-    if let Some(stream) = settings.get("streamSettings").and_then(Value::as_object) {
+    if let Some(stream_value) = settings.get("streamSettings")
+        && value_has_data(stream_value)
+    {
+        let stream = stream_value.as_object().with_context(|| {
+            format!("custom_outbounds[{index}].streamSettings must be an object")
+        })?;
         apply_xray_stream_settings(index, stream, &mut object)?;
     }
     Ok(Value::Object(object))
@@ -1097,54 +1995,116 @@ fn apply_xray_stream_settings(
     stream: &Map<String, Value>,
     object: &mut Map<String, Value>,
 ) -> anyhow::Result<()> {
+    for key in stream.keys() {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "network"
+                    | "security"
+                    | "tlsSettings"
+                    | "realitySettings"
+                    | "wsSettings"
+                    | "grpcSettings"
+                    | "xhttpSettings"
+                    | "splithttpSettings"
+            ),
+            "custom_outbounds[{index}] streamSettings.{key} is not supported"
+        );
+    }
+    let stream_owner = format!("custom_outbounds[{index}].streamSettings");
+    let _ = strict_string_field(&stream_owner, stream, "network")?;
+    let _ = strict_string_field(&stream_owner, stream, "security")?;
     let network = string_field(stream, "network")
         .unwrap_or_else(|| "tcp".into())
         .to_ascii_lowercase();
     let security = string_field(stream, "security")
         .unwrap_or_else(|| "none".into())
         .to_ascii_lowercase();
+    // audit15 M-D: option blocks attached to the wrong
+    // network/security were silently ignored.
+    let block_has_data = |key: &str| stream.get(key).is_some_and(value_has_data);
     match security.as_str() {
-        "none" => {}
+        "none" => {
+            ensure!(
+                !block_has_data("tlsSettings") && !block_has_data("realitySettings"),
+                "custom_outbounds[{index}] streamSettings tls/reality settings with security none are not supported"
+            );
+        }
         "tls" => {
-            let tls = stream
-                .get("tlsSettings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            ensure!(
+                !block_has_data("realitySettings"),
+                "custom_outbounds[{index}] streamSettings.realitySettings with security tls is not supported"
+            );
+            let tls = strict_object_block(&stream_owner, stream, "tlsSettings")?;
+            for key in tls.keys() {
+                ensure!(
+                    matches!(key.as_str(), "serverName" | "allowInsecure" | "alpn"),
+                    "custom_outbounds[{index}] tlsSettings.{key} is not supported (certificates/fingerprint pinning cannot be honored)"
+                );
+            }
             let mut tls_object = Map::new();
             tls_object.insert("enabled".into(), json!(true));
-            if let Some(server_name) = string_field(&tls, "serverName") {
+            let tls_owner = format!("custom_outbounds[{index}].tlsSettings");
+            if let Some(server_name) = strict_string_field(&tls_owner, &tls, "serverName")? {
                 tls_object.insert("server_name".into(), json!(server_name));
             }
-            if let Some(insecure) = tls.get("allowInsecure") {
-                tls_object.insert("insecure".into(), insecure.clone());
+            if let Some(insecure) = strict_bool_field(&tls_owner, &tls, "allowInsecure")? {
+                tls_object.insert("insecure".into(), json!(insecure));
             }
-            if let Some(alpn) = tls.get("alpn") {
+            if let Some(alpn) = tls.get("alpn").filter(|v| !v.is_null()) {
+                ensure!(
+                    value_has_data(alpn),
+                    "custom_outbounds[{index}].tlsSettings.alpn is an explicit empty placeholder"
+                );
+                ensure!(
+                    alpn.is_string()
+                        || alpn
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(Value::is_string)),
+                    "custom_outbounds[{index}].tlsSettings.alpn must be a string or list of strings"
+                );
+                // audit26 L09: mixed empty alpn element loud.
+                ensure!(
+                    !matches!(alpn, Value::Array(items) if items.iter().any(|i| !value_has_data(i))),
+                    "custom_outbounds[{index}].tlsSettings.alpn has an empty placeholder element"
+                );
                 tls_object.insert("alpn".into(), alpn.clone());
             }
             object.insert("tls".into(), Value::Object(tls_object));
         }
         "reality" => {
-            let reality = stream
-                .get("realitySettings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            ensure!(
+                !block_has_data("tlsSettings"),
+                "custom_outbounds[{index}] streamSettings.tlsSettings with security reality is not supported"
+            );
+            let reality = strict_object_block(&stream_owner, stream, "realitySettings")?;
+            for key in reality.keys() {
+                ensure!(
+                    matches!(
+                        key.as_str(),
+                        "serverName" | "publicKey" | "shortId" | "fingerprint"
+                    ),
+                    "custom_outbounds[{index}] realitySettings.{key} is not supported"
+                );
+            }
             let mut tls_object = Map::new();
             tls_object.insert("enabled".into(), json!(true));
-            if let Some(server_name) = string_field(&reality, "serverName") {
+            let reality_owner = format!("custom_outbounds[{index}].realitySettings");
+            if let Some(server_name) = strict_string_field(&reality_owner, &reality, "serverName")?
+            {
                 tls_object.insert("server_name".into(), json!(server_name));
             }
             let mut reality_object = Map::new();
             reality_object.insert("enabled".into(), json!(true));
-            if let Some(public_key) = string_field(&reality, "publicKey") {
+            if let Some(public_key) = strict_string_field(&reality_owner, &reality, "publicKey")? {
                 reality_object.insert("public_key".into(), json!(public_key));
             }
-            if let Some(short_id) = string_field(&reality, "shortId") {
+            if let Some(short_id) = strict_string_field(&reality_owner, &reality, "shortId")? {
                 reality_object.insert("short_id".into(), json!(short_id));
             }
             tls_object.insert("reality".into(), Value::Object(reality_object));
-            if let Some(fingerprint) = string_field(&reality, "fingerprint") {
+            if let Some(fingerprint) = strict_string_field(&reality_owner, &reality, "fingerprint")?
+            {
                 tls_object.insert(
                     "utls".into(),
                     json!({"enabled": true, "fingerprint": fingerprint}),
@@ -1157,54 +2117,102 @@ fn apply_xray_stream_settings(
         }
     }
     match network.as_str() {
-        "tcp" | "raw" => {}
+        "tcp" | "raw" => {
+            ensure!(
+                !block_has_data("wsSettings")
+                    && !block_has_data("grpcSettings")
+                    && !block_has_data("xhttpSettings")
+                    && !block_has_data("splithttpSettings"),
+                "custom_outbounds[{index}] streamSettings transport settings with network {network} are not supported"
+            );
+        }
         "ws" | "websocket" => {
-            let ws = stream
-                .get("wsSettings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            ensure!(
+                !block_has_data("grpcSettings")
+                    && !block_has_data("xhttpSettings")
+                    && !block_has_data("splithttpSettings"),
+                "custom_outbounds[{index}] streamSettings grpc/xhttp settings with network ws are not supported"
+            );
+            let ws = strict_object_block(&stream_owner, stream, "wsSettings")?;
+            ensure_only_keys(index, "wsSettings", &ws, &["path", "headers"])?;
             let mut transport = Map::new();
             transport.insert("type".into(), json!("ws"));
-            if let Some(path) = string_field(&ws, "path") {
+            if let Some(path) = strict_string_field(
+                &format!("custom_outbounds[{index}].wsSettings"),
+                &ws,
+                "path",
+            )? {
                 transport.insert("path".into(), json!(path));
             }
-            if let Some(headers) = ws.get("headers") {
+            if let Some(headers) = ws.get("headers")
+                && value_has_data(headers)
+            {
+                ensure!(
+                    headers.is_object(),
+                    "custom_outbounds[{index}].wsSettings.headers must be an object"
+                );
                 transport.insert("headers".into(), headers.clone());
             }
             object.insert("transport".into(), Value::Object(transport));
         }
         "grpc" => {
-            let grpc = stream
-                .get("grpcSettings")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            ensure!(
+                !block_has_data("wsSettings")
+                    && !block_has_data("xhttpSettings")
+                    && !block_has_data("splithttpSettings"),
+                "custom_outbounds[{index}] streamSettings ws/xhttp settings with network grpc are not supported"
+            );
+            let grpc = strict_object_block(&stream_owner, stream, "grpcSettings")?;
+            ensure_only_keys(index, "grpcSettings", &grpc, &["serviceName"])?;
             let mut transport = Map::new();
             transport.insert("type".into(), json!("grpc"));
-            if let Some(service_name) = string_field(&grpc, "serviceName") {
+            if let Some(service_name) = strict_string_field(
+                &format!("custom_outbounds[{index}].grpcSettings"),
+                &grpc,
+                "serviceName",
+            )? {
                 transport.insert("service_name".into(), json!(service_name));
             }
             object.insert("transport".into(), Value::Object(transport));
         }
         "xhttp" | "splithttp" => {
-            let xhttp = stream
-                .get("xhttpSettings")
-                .or_else(|| stream.get("splithttpSettings"))
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            ensure!(
+                !block_has_data("wsSettings") && !block_has_data("grpcSettings"),
+                "custom_outbounds[{index}] streamSettings ws/grpc settings with network xhttp are not supported"
+            );
+            ensure!(
+                !(block_has_data("xhttpSettings") && block_has_data("splithttpSettings")),
+                "custom_outbounds[{index}] streamSettings has both xhttpSettings and splithttpSettings"
+            );
+            let xhttp = if block_has_data("xhttpSettings") {
+                strict_object_block(&stream_owner, stream, "xhttpSettings")?
+            } else {
+                strict_object_block(&stream_owner, stream, "splithttpSettings")?
+            };
+            let xhttp_owner = format!("custom_outbounds[{index}].xhttpSettings");
             let mut transport = Map::new();
             transport.insert("type".into(), json!("xhttp"));
             for (from, to) in [("path", "path"), ("host", "host"), ("mode", "mode")] {
-                if let Some(value) = string_field(&xhttp, from) {
+                if let Some(value) = strict_string_field(&xhttp_owner, &xhttp, from)? {
                     transport.insert(to.into(), json!(value));
                 }
             }
-            if let Some(headers) = xhttp.get("headers") {
+            if let Some(headers) = xhttp.get("headers")
+                && value_has_data(headers)
+            {
+                ensure!(
+                    headers.is_object(),
+                    "custom_outbounds[{index}].xhttpSettings.headers must be an object"
+                );
                 transport.insert("headers".into(), headers.clone());
             }
-            if let Some(extra) = xhttp.get("extra") {
+            if let Some(extra) = xhttp.get("extra")
+                && value_has_data(extra)
+            {
+                ensure!(
+                    extra.is_object(),
+                    "custom_outbounds[{index}].xhttpSettings.extra must be an object"
+                );
                 transport.insert("extra".into(), extra.clone());
             }
             for key in xhttp.keys() {
@@ -1216,18 +2224,23 @@ fn apply_xray_stream_settings(
                     "custom_outbounds[{index}] xhttpSettings.{key} is not supported"
                 );
             }
-            if let Some(no_grpc) = xhttp.get("noGRPCHeader").and_then(Value::as_bool)
-                && no_grpc
-            {
-                // Fold into extra so the Aerion client honors it.
+            if let Some(no_grpc) = strict_bool_field(&xhttp_owner, &xhttp, "noGRPCHeader")? {
+                // Fold into extra so the Aerion client honors
+                // it; a conflicting extra value bails instead
+                // of silently winning (audit16 M3).
                 let mut extra = transport
                     .get("extra")
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                extra
-                    .entry("noGRPCHeader".to_string())
-                    .or_insert(json!(true));
+                if let Some(existing) = extra.get("noGRPCHeader") {
+                    ensure!(
+                        existing.as_bool() == Some(no_grpc),
+                        "custom_outbounds[{index}].xhttpSettings.noGRPCHeader conflicts with extra.noGRPCHeader"
+                    );
+                } else {
+                    extra.insert("noGRPCHeader".to_string(), json!(no_grpc));
+                }
                 transport.insert("extra".into(), Value::Object(extra));
             }
             object.insert("transport".into(), Value::Object(transport));
@@ -1280,6 +2293,11 @@ async fn compile_panel_routes(
     outbound_tags: &BTreeSet<String>,
     geo: &mut GeoStore,
 ) -> anyhow::Result<Vec<RouteRule>> {
+    ensure!(
+        remote.routes.len() <= MAX_RULES,
+        "too many panel routes ({})",
+        remote.routes.len()
+    );
     let mut rules = Vec::new();
     for route in &remote.routes {
         let matches: Vec<String> = match &route.match_value {
@@ -1319,41 +2337,104 @@ async fn compile_panel_routes(
         let mut domains = Vec::new();
         let mut cidrs = Vec::new();
         let mut geo_sets: Vec<Arc<Vec<HeadlessRule>>> = Vec::new();
+        // audit24 L12: geoip:private pushes its rule directly;
+        // count it so the route is not misreported as ignored.
+        let mut private_rules = 0usize;
         for item in &matches {
             let item = item.trim();
             if item.is_empty() {
+                warn!(
+                    route_id = route.id,
+                    "panel route match entry is empty; entry ignored"
+                );
                 continue;
             }
-            if let Some(category) = item.strip_prefix("geoip:") {
-                if category.eq_ignore_ascii_case("private") {
+            // audit25 L14: prefixes are case-insensitive and
+            // full:/domain:/keyword:/regexp: are real matchers,
+            // not dead suffix literals.
+            let lower = item.to_ascii_lowercase();
+            if let Some(category) = lower.strip_prefix("geoip:") {
+                if category == "private" {
                     let mut rule = RouteRule::new(decision.clone());
                     rule.ip_is_private = true;
                     rules.push(rule);
+                    private_rules += 1;
                     continue;
                 }
-                let spec = geoip_spec(category)?;
-                if let Some(set) = geo.load(&spec, true).await? {
-                    geo_sets.push(set);
+                let spec = geoip_spec(&item[6..])?;
+                match geo.load(&spec, true).await? {
+                    Some(set) => geo_sets.push(set),
+                    None => warn!(
+                        route_id = route.id,
+                        "panel route geoip set unavailable; entry ignored"
+                    ),
                 }
                 continue;
             }
-            if let Some(category) = item.strip_prefix("geosite:") {
-                let spec = geosite_spec(category)?;
-                if let Some(set) = geo.load(&spec, true).await? {
-                    geo_sets.push(set);
+            if lower.starts_with("geosite:") {
+                let spec = geosite_spec(&item[8..])?;
+                match geo.load(&spec, true).await? {
+                    Some(set) => geo_sets.push(set),
+                    None => warn!(
+                        route_id = route.id,
+                        "panel route geosite set unavailable; entry ignored"
+                    ),
                 }
                 continue;
             }
-            let item = item.strip_prefix("*.").unwrap_or(item);
+            if lower.starts_with("full:")
+                || lower.starts_with("domain:")
+                || lower.starts_with("suffix:")
+                || lower.starts_with("keyword:")
+                || lower.starts_with("dotless:")
+                || lower.starts_with("regexp:")
+                || lower.starts_with("regex:")
+                || item.starts_with("*.")
+                || item.starts_with("+.")
+            {
+                if let Some(domain) = item.strip_prefix("+.") {
+                    // audit27 M3: +.* / +.. are dead suffixes.
+                    let matcher = DomainMatcher::suffix(domain);
+                    if matcher.is_dead() {
+                        warn!(
+                            route_id = route.id,
+                            "panel route match entry is an empty domain matcher; entry ignored"
+                        );
+                    } else {
+                        domains.push(matcher);
+                    }
+                    continue;
+                }
+                match DomainMatcher::from_prefixed(item)? {
+                    Some(matcher) => domains.push(matcher),
+                    None => warn!(
+                        route_id = route.id,
+                        "panel route match entry is an empty domain matcher; entry ignored"
+                    ),
+                }
+                continue;
+            }
             if item.contains('/') || item.parse::<std::net::IpAddr>().is_ok() {
                 cidrs.push(
                     IpCidr::parse(item)
                         .with_context(|| format!("panel route {} match {item:?}", route.id))?,
                 );
             } else {
-                domains.push(DomainMatcher::suffix(item));
+                // audit26 M3/L10: "."/".example.com"/"+.." dead
+                // suffix must warn and not count as generated;
+                // leading-dot spelling normalizes in suffix().
+                let matcher = DomainMatcher::suffix(item);
+                if matcher.is_dead() {
+                    warn!(
+                        route_id = route.id,
+                        "panel route match entry is an empty domain matcher; entry ignored"
+                    );
+                } else {
+                    domains.push(matcher);
+                }
             }
         }
+        let generated = domains.len() + cidrs.len() + geo_sets.len() + private_rules;
         if !domains.is_empty() {
             let mut rule = RouteRule::new(decision.clone());
             rule.domains = domains;
@@ -1368,6 +2449,17 @@ async fn compile_panel_routes(
             let mut rule = RouteRule::new(decision.clone());
             rule.rule_sets = vec![set];
             rules.push(rule);
+        }
+        if generated == 0 {
+            // audit23 L06: a panel route whose match is empty/
+            // all-blank (or whose geo set failed to load) must
+            // not vanish silently -- a block rule disappearing
+            // is fail-open.
+            warn!(
+                route_id = route.id,
+                action = %route.action,
+                "panel route has no effective match entries; route ignored"
+            );
         }
     }
     Ok(rules)
@@ -1385,10 +2477,20 @@ async fn compile_custom_routes(
     );
     let mut rules = Vec::new();
     for (index, value) in values.iter().enumerate() {
-        rules.extend(
-            compile_custom_route(index, value, outbound_tags, geo, None, 0)
-                .await
-                .with_context(|| format!("custom_routes[{index}]"))?,
+        let compiled = compile_custom_route(index, value, outbound_tags, geo, None, 0)
+            .await
+            .with_context(|| format!("custom_routes[{index}]"))?;
+        // audit29 L05: flat domain+IP AND warn on the custom
+        // (xray/sing-box style) entrance too, rule_set
+        // mediated shapes included.
+        for rule in &compiled {
+            rule.warn_if_domain_and_ip("custom route");
+        }
+        rules.extend(compiled);
+        ensure!(
+            rules.len() <= MAX_RULES,
+            "custom_routes expand to too many compiled rules ({})",
+            rules.len()
         );
     }
     Ok(rules)
@@ -1453,8 +2555,32 @@ async fn compile_xray_route(
         !object.contains_key("balancerTag"),
         "xray custom route balancerTag is not supported"
     );
-    let tag =
-        string_field(object, "outboundTag").context("xray custom route is missing outboundTag")?;
+    // audit16 M4: domainMatcher was allowed but never checked.
+    if let Some(matcher) = strict_string_field("xray custom route", object, "domainMatcher")? {
+        ensure!(
+            matcher.eq_ignore_ascii_case("linear")
+                || matcher.eq_ignore_ascii_case("hybrid")
+                || matcher.eq_ignore_ascii_case("mph"),
+            "xray custom route domainMatcher {matcher:?} is not supported"
+        );
+    }
+    let _ = strict_string_field("xray custom route", object, "type")?;
+    let _ = strict_string_field("xray custom route", object, "balancerTag")?;
+    reject_placeholder_conditions(
+        "xray custom route",
+        object,
+        &[
+            "domain",
+            "ip",
+            "port",
+            "sourcePort",
+            "network",
+            "source",
+            "protocol",
+        ],
+    )?;
+    let tag = strict_string_field("xray custom route", object, "outboundTag")?
+        .context("xray custom route is missing outboundTag")?;
     let decision = decision_for_tag(&tag, outbound_tags)?;
     let mut base = RouteRule::new(decision.clone());
     apply_networks(&mut base, object.get("network"))?;
@@ -1462,7 +2588,7 @@ async fn compile_xray_route(
     apply_ports(&mut base, object.get("sourcePort"), true)?;
     apply_protocols(&mut base, object.get("protocol"))?;
     for source in value_strings(object.get("source"))? {
-        base.source_cidrs.push(IpCidr::parse(&source)?);
+        base.source_cidrs.push(IpCidr::parse_source(&source)?);
     }
     let domains = value_strings(object.get("domain"))?;
     let ips = value_strings(object.get("ip"))?;
@@ -1478,35 +2604,82 @@ async fn compile_xray_route(
     );
     let mut rule = base;
     let mut has_domain_matchers = false;
-    let mut has_domain_sets = false;
+    // audit27 M7: geosite entries form one OR group and geoip
+    // entries another; the two groups AND with each other
+    // (domain list AND ip list), never one shared OR vector.
+    let mut geosite_group = Vec::new();
     for domain in &domains {
-        if let Some(category) = domain.strip_prefix("geosite:") {
-            has_domain_sets = true;
+        if let Some(category) = domain
+            .get(..8)
+            .filter(|head| head.eq_ignore_ascii_case("geosite:"))
+            .map(|_| &domain[8..])
+        {
             let spec = geosite_spec(category)?;
-            if let Some(set) = geo.load(&spec, true).await? {
-                rule.rule_sets.push(set);
-            }
+            // audit25 M6: a written geosite condition whose set
+            // cannot load must not silently widen the rule.
+            let set = geo
+                .load(&spec, true)
+                .await?
+                .context("xray custom route geosite set is unavailable")?;
+            geosite_group.push(set);
         } else if let Some(matcher) = DomainMatcher::xray(domain)? {
             has_domain_matchers = true;
             rule.domains.push(matcher);
+        } else {
+            bail!("xray custom route domain {domain:?} is an empty placeholder");
         }
     }
     ensure!(
-        !(has_domain_matchers && has_domain_sets),
+        !(has_domain_matchers && !geosite_group.is_empty()),
         "xray custom route mixing geosite: with plain domain entries is not supported"
     );
+    if !geosite_group.is_empty() {
+        rule.rule_set_groups.push(geosite_group);
+    }
+    let mut geoip_group = Vec::new();
+    let mut has_plain_ip = false;
+    let mut has_private_ip = false;
     for ip in &ips {
         if ip.eq_ignore_ascii_case("geoip:private") {
+            has_private_ip = true;
             rule.ip_is_private = true;
-        } else if let Some(category) = ip.strip_prefix("geoip:") {
+        } else if let Some(category) = ip
+            .get(..6)
+            .filter(|head| head.eq_ignore_ascii_case("geoip:"))
+            .map(|_| &ip[6..])
+        {
             let spec = geoip_spec(category)?;
-            if let Some(set) = geo.load(&spec, true).await? {
-                rule.rule_sets.push(set);
-            }
+            let set = geo
+                .load(&spec, true)
+                .await?
+                .context("xray custom route geoip set is unavailable")?;
+            geoip_group.push(set);
         } else {
+            has_plain_ip = true;
             rule.ip_cidrs.push(IpCidr::parse(ip)?);
         }
     }
+    // Entries within the ip list OR together; a flat rule
+    // cannot OR a CIDR/private flag with a geoip set, and
+    // silently ANDing them would narrow the rule.
+    ensure!(
+        geoip_group.is_empty() || (!has_plain_ip && !has_private_ip),
+        "xray custom route mixing geoip: with plain ip entries is not supported"
+    );
+    ensure!(
+        !has_private_ip || !has_plain_ip,
+        "xray custom route mixing geoip:private with plain ip entries is not supported"
+    );
+    if !geoip_group.is_empty() {
+        rule.rule_set_groups.push(geoip_group);
+    }
+    // audit24 M1: guard on compiled conditions, not the raw
+    // string lists -- domain:[""] / ["keyword:"] produce no
+    // matcher and must not compile to a catch-all.
+    ensure!(
+        rule.has_conditions(),
+        "xray custom route has no match conditions; refusing to compile a catch-all rule"
+    );
     Ok(vec![rule])
 }
 
@@ -1550,22 +2723,85 @@ async fn compile_singbox_route(
             "sing-box custom route field {key} is not supported"
         );
     }
+    // audit16 M4: wrong-typed bools/strings bail by name
+    // instead of reading as false/default (invert:"true" used
+    // to compile as a non-inverted rule).
     ensure!(
-        object
-            .get("rule_set_ip_cidr_match_source")
-            .and_then(Value::as_bool)
-            != Some(true),
+        strict_bool_field_loud_placeholder(
+            "custom route",
+            object,
+            "rule_set_ip_cidr_match_source"
+        )? != Some(true),
         "rule_set_ip_cidr_match_source is not supported"
     );
-    let kind = string_field(object, "type")
+    let kind = strict_string_field("custom route", object, "type")?
         .unwrap_or_else(|| "default".into())
         .to_ascii_lowercase();
-    let invert = object
-        .get("invert")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // audit26 M6: placeholder condition/bool beside real ones loud.
+    reject_placeholder_conditions(
+        "custom route",
+        object,
+        &[
+            "network",
+            "domain",
+            "domain_suffix",
+            "domain_keyword",
+            "domain_regex",
+            "geosite",
+            "geoip",
+            "ip_cidr",
+            "source_ip_cidr",
+            "source_geoip",
+            "port",
+            "port_range",
+            "source_port",
+            "source_port_range",
+            "protocol",
+            "rule_set",
+        ],
+    )?;
+    let invert =
+        strict_bool_field_loud_placeholder("custom route", object, "invert")?.unwrap_or(false);
+    let _ = strict_bool_field_loud_placeholder("custom route", object, "ip_is_private")?;
     if kind == "logical" {
-        let mode = string_field(object, "mode")
+        // audit17 M3: parent-level match conditions were in the
+        // ALLOWED list but never consumed by the logical branch,
+        // silently widening the rule to just its children.
+        // Reject data-bearing condition fields (placeholders
+        // exempt; ip_is_private:false is a no-op) like Aerion's
+        // sing-box compat layer does.
+        for key in [
+            "network",
+            "domain",
+            "domain_suffix",
+            "domain_keyword",
+            "domain_regex",
+            "geosite",
+            "geoip",
+            "ip_cidr",
+            "source_ip_cidr",
+            "source_geoip",
+            "port",
+            "port_range",
+            "source_port",
+            "source_port_range",
+            "protocol",
+            "rule_set",
+        ] {
+            if let Some(value) = object.get(key) {
+                // audit24 M1: written placeholder parent
+                // conditions count too (null stays absent).
+                ensure!(
+                    value.is_null(),
+                    "logical custom route parent condition {key} is not supported; move it into a child rule"
+                );
+            }
+        }
+        ensure!(
+            object.get("ip_is_private").is_none_or(Value::is_null),
+            "logical custom route parent condition ip_is_private is not supported; move it into a child rule"
+        );
+        let mode = strict_string_field("custom route", object, "mode")?
             .context("logical custom route is missing mode")?
             .to_ascii_lowercase();
         let children = object
@@ -1573,10 +2809,16 @@ async fn compile_singbox_route(
             .and_then(Value::as_array)
             .context("logical custom route is missing rules")?;
         ensure!(!children.is_empty(), "logical custom route has no rules");
+        ensure!(
+            children.len() <= 1000,
+            "logical custom route has too many children ({})",
+            children.len()
+        );
         let decision = match inherited {
             Some(decision) => {
                 ensure!(
-                    !object.contains_key("outbound") && !object.contains_key("action"),
+                    object.get("outbound").is_none_or(Value::is_null)
+                        && object.get("action").is_none_or(Value::is_null),
                     "logical child sets its own action"
                 );
                 decision.clone()
@@ -1625,6 +2867,13 @@ async fn compile_singbox_route(
                     }
                 }
                 let mut rule = merged.expect("children non-empty");
+                // merge_and_rule rejects inverted children from
+                // the second on; the FIRST child's invert landed
+                // in `merged` and was silently overwritten by the
+                // parent invert here. A flat merged rule cannot
+                // represent an inverted child: reject it like the
+                // others instead of dropping it.
+                ensure!(!rule.invert, "logical and combines an inverted child");
                 rule.invert = invert;
                 Ok(vec![rule])
             }
@@ -1636,13 +2885,15 @@ async fn compile_singbox_route(
             "unsupported sing-box custom route type {kind}"
         );
         ensure!(
-            !object.contains_key("mode") && !object.contains_key("rules"),
+            object.get("mode").is_none_or(Value::is_null)
+                && object.get("rules").is_none_or(Value::is_null),
             "default custom route sets logical fields"
         );
         let decision = match inherited {
             Some(decision) => {
                 ensure!(
-                    !object.contains_key("outbound") && !object.contains_key("action"),
+                    object.get("outbound").is_none_or(Value::is_null)
+                        && object.get("action").is_none_or(Value::is_null),
                     "logical child sets its own action"
                 );
                 decision.clone()
@@ -1653,45 +2904,95 @@ async fn compile_singbox_route(
         rule.invert = invert;
         apply_networks(&mut rule, object.get("network"))?;
         for domain in value_strings(object.get("domain"))? {
-            rule.domains.push(DomainMatcher::exact(&domain));
+            ensure!(
+                !domain.trim().is_empty(),
+                "custom route domain must not be empty"
+            );
+            let matcher = DomainMatcher::exact(&domain);
+            ensure!(
+                !matcher.is_dead(),
+                "custom route domain {domain:?} is an empty placeholder"
+            );
+            rule.domains.push(matcher);
         }
         for domain in value_strings(object.get("domain_suffix"))? {
-            rule.domains.push(DomainMatcher::suffix(&domain));
+            ensure!(
+                !domain.trim().is_empty(),
+                "custom route domain_suffix must not be empty"
+            );
+            let matcher = DomainMatcher::suffix(&domain);
+            ensure!(
+                !matcher.is_dead(),
+                "custom route domain_suffix {domain:?} is an empty placeholder"
+            );
+            rule.domains.push(matcher);
         }
         for domain in value_strings(object.get("domain_keyword"))? {
-            rule.domains.push(DomainMatcher::keyword(&domain));
+            // An empty keyword substring-matches every domain:
+            // refuse it instead of compiling a catch-all.
+            ensure!(
+                !domain.trim().is_empty(),
+                "custom route domain_keyword must not be empty"
+            );
+            let matcher = DomainMatcher::keyword(&domain);
+            ensure!(
+                !matcher.is_dead(),
+                "custom route domain_keyword {domain:?} is an empty placeholder"
+            );
+            rule.domains.push(matcher);
         }
         for domain in value_strings(object.get("domain_regex"))? {
             rule.domains.push(DomainMatcher::regex(&domain)?);
         }
+        // audit27 M7: geosite / geoip / rule_set are separate
+        // fields and AND together; each field's entries OR
+        // within their own group.
+        let mut geosite_group = Vec::new();
         for category in value_strings(object.get("geosite"))? {
             let spec = geosite_spec(&category)?;
-            if let Some(set) = geo.load(&spec, true).await? {
-                rule.rule_sets.push(set);
-            }
+            let set = geo
+                .load(&spec, true)
+                .await?
+                .context("custom route geosite set is unavailable")?;
+            geosite_group.push(set);
         }
+        if !geosite_group.is_empty() {
+            rule.rule_set_groups.push(geosite_group);
+        }
+        let mut geoip_group = Vec::new();
+        let mut geoip_private = false;
         for category in value_strings(object.get("geoip"))? {
             if category.eq_ignore_ascii_case("private") {
+                geoip_private = true;
                 rule.ip_is_private = true;
                 continue;
             }
             let spec = geoip_spec(&category)?;
-            if let Some(set) = geo.load(&spec, true).await? {
-                rule.rule_sets.push(set);
-            }
+            let set = geo
+                .load(&spec, true)
+                .await?
+                .context("custom route geoip set is unavailable")?;
+            geoip_group.push(set);
+        }
+        // Entries within geoip OR together; private as a flag
+        // would AND with the group and narrow the rule.
+        ensure!(
+            !geoip_private || geoip_group.is_empty(),
+            "custom route mixing geoip private with other geoip entries is not supported"
+        );
+        if !geoip_group.is_empty() {
+            rule.rule_set_groups.push(geoip_group);
         }
         for cidr in value_strings(object.get("ip_cidr"))? {
             rule.ip_cidrs.push(IpCidr::parse(&cidr)?);
         }
-        if object
-            .get("ip_is_private")
-            .and_then(Value::as_bool)
+        if strict_bool_field_loud_placeholder("custom route", object, "ip_is_private")?
             .unwrap_or(false)
         {
             rule.ip_is_private = true;
         }
         for cidr in value_strings(object.get("source_ip_cidr"))? {
-            rule.source_cidrs.push(IpCidr::parse(&cidr)?);
+            rule.source_cidrs.push(IpCidr::parse_source(&cidr)?);
         }
         if let Some(category) = value_strings(object.get("source_geoip"))?.first() {
             bail!("source_geoip {category} is not supported");
@@ -1701,15 +3002,20 @@ async fn compile_singbox_route(
         apply_ports(&mut rule, object.get("source_port"), true)?;
         apply_ports(&mut rule, object.get("source_port_range"), true)?;
         apply_protocols(&mut rule, object.get("protocol"))?;
-        // rule_set tags are ORed: one branch per tag, each carrying
-        // the rule's own conditions.
+        // audit28 M16: rule_set tags are one OR group on a
+        // single rule, so invert negates base AND (a OR b).
         let tags = value_strings(object.get("rule_set"))?;
-        if tags.is_empty() {
-            return Ok(vec![rule]);
-        }
-        let mut rules = Vec::new();
+        ensure!(
+            !tags.is_empty() || rule.has_conditions(),
+            "custom route has no match conditions; refusing to compile a catch-all rule (use route.final for the default)"
+        );
         for tag in &tags {
-            let set = match geo.local_sets.get(tag) {
+            let set = match geo.local_sets.get(tag).or_else(|| {
+                geo.local_sets
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(tag))
+                    .map(|(_, set)| set)
+            }) {
                 Some(set) => set.clone(),
                 None => {
                     let spec = rule_set_spec(tag)?;
@@ -1718,11 +3024,9 @@ async fn compile_singbox_route(
                         .context("required geo set missing")?
                 }
             };
-            let mut branch = rule.clone();
-            branch.rule_sets.push(set);
-            rules.push(branch);
+            rule.rule_sets.push(set);
         }
-        Ok(rules)
+        Ok(vec![rule])
     }
 }
 
@@ -1730,8 +3034,9 @@ fn singbox_decision(
     object: &Map<String, Value>,
     outbound_tags: &BTreeSet<String>,
 ) -> anyhow::Result<RouteDecision> {
-    let outbound = string_field(object, "outbound");
-    let action = string_field(object, "action").map(|action| action.to_ascii_lowercase());
+    let outbound = strict_string_field("custom route", object, "outbound")?;
+    let action =
+        strict_string_field("custom route", object, "action")?.map(|a| a.to_ascii_lowercase());
     match action.as_deref() {
         None | Some("route") => {
             let tag = outbound.context("custom route is missing outbound")?;
@@ -1779,6 +3084,31 @@ fn merge_and_rule(target: &mut RouteRule, rule: RouteRule) -> anyhow::Result<()>
         target.source_ports.is_empty() || rule.source_ports.is_empty(),
         "logical and combines multiple source port matchers"
     );
+    // audit27 M7: rule-set groups AND across children.
+    ensure!(
+        target.geoip_sets.is_empty() || rule.geoip_sets.is_empty(),
+        "logical and combines multiple geoip matchers"
+    );
+    ensure!(
+        target.geosite_sets.is_empty() || rule.geosite_sets.is_empty(),
+        "logical and combines multiple geosite matchers"
+    );
+    ensure!(
+        !target.ip_is_private || rule.ip_cidrs.is_empty() && rule.geoip_sets.is_empty(),
+        "logical and combines ip_is_private with IP matchers"
+    );
+    ensure!(
+        !rule.ip_is_private || target.ip_cidrs.is_empty() && target.geoip_sets.is_empty(),
+        "logical and combines ip_is_private with IP matchers"
+    );
+    // audit32 L32-2-1: no domain+IP warn at merge time.
+    // The flat any() check here duplicated the final
+    // rule's structural `warn_if_domain_and_ip` in
+    // compile_custom_routes (two warns per logical AND,
+    // more for AND inside OR), missed rule_set-mediated
+    // shapes, and fired even for merges later rejected
+    // (inverted first child). The final compiled rule
+    // warns exactly once, same as the Aerion side.
     target.networks.extend(rule.networks);
     target.domains.extend(rule.domains);
     target.ip_cidrs.extend(rule.ip_cidrs);
@@ -1789,7 +3119,7 @@ fn merge_and_rule(target: &mut RouteRule, rule: RouteRule) -> anyhow::Result<()>
     target.protocols.extend(rule.protocols);
     target.source_cidrs.extend(rule.source_cidrs);
     target.source_ports.extend(rule.source_ports);
-    target.rule_sets.extend(rule.rule_sets);
+    target.merge_rule_set_groups(rule.rule_sets, rule.rule_set_groups);
     Ok(())
 }
 
@@ -1797,9 +3127,11 @@ fn apply_networks(rule: &mut RouteRule, value: Option<&Value>) -> anyhow::Result
     for network in value_strings(value)? {
         for part in network.split(',') {
             let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
+            // audit26 M6: empty segment is a placeholder, not skip.
+            ensure!(
+                !part.is_empty(),
+                "custom route network has an empty placeholder segment"
+            );
             ensure!(
                 !part.eq_ignore_ascii_case("icmp"),
                 "network icmp is not supported"
@@ -1814,9 +3146,10 @@ fn apply_ports(rule: &mut RouteRule, value: Option<&Value>, source: bool) -> any
     for port in value_strings(value)? {
         for part in port.split(',') {
             let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
+            ensure!(
+                !part.is_empty(),
+                "custom route port has an empty placeholder segment"
+            );
             let range = PortRange::parse(part)?;
             if source {
                 rule.source_ports.push(range);
@@ -1896,7 +3229,143 @@ struct CustomSections {
     /// hourly rebuild gate exactly like editing custom_config
     /// itself; previously only the custom_config file was tracked,
     /// so a changed local rule-set silently never hot-swapped.
-    tracked_files: Vec<(PathBuf, Option<FileFingerprint>)>,
+    tracked_files: Vec<(PathBuf, Option<FileFingerprint>, Option<Duration>)>,
+}
+
+/// audit21 L06: YAML scalar shapes on the custom_config
+/// surface (numeric password, yes/on bools) read like the
+/// mihomo file surface. JSON values already typed are untouched
+/// except string-key numeric/bool conversion, mirroring
+/// clean_yaml_placeholders' key lists.
+fn clean_custom_config_scalars(value: &mut Value) {
+    clean_custom_config_scalars_inner(value, false);
+}
+
+fn clean_custom_config_scalars_inner(value: &mut Value, free_form: bool) {
+    fn norm_key(k: &str) -> String {
+        k.chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    }
+    const STRING_KEYS: &[&str] = &[
+        "name",
+        "password",
+        "username",
+        "type",
+        "server",
+        "uuid",
+        "id",
+        "cipher",
+        "sni",
+        "servername",
+        "host",
+        "path",
+        "key",
+        "token",
+        "secret",
+        "shortid",
+        "publickey",
+        "obfspassword",
+        // audit22 L06: aligned with Aerion clean_yaml list.
+        "flow",
+        "transport",
+        "mode",
+        "filter",
+        "grpcservicename",
+        "fingerprint",
+        "clientfingerprint",
+        "security",
+        "network",
+        "congestioncontrol",
+        "udprelaymode",
+        "role",
+        "httpmode",
+        "certmode",
+        "paddingmin",
+        "paddingmax",
+    ];
+    const BOOL_KEYS: &[&str] = &[
+        "allowlan",
+        "ipv6",
+        "udp",
+        "skipcertverify",
+        "insecure",
+        "disableudp",
+        "includeall",
+        "includeallproxies",
+        "includeallproviders",
+        "enable",
+        "enabled",
+        "autoroute",
+        "fastopen",
+        "reducertt",
+        "disablesni",
+        "quic",
+        "blockads",
+        "allowinsecurepanel",
+    ];
+    const FREE_FORM_KEYS: &[&str] = &[
+        "headers",
+        "extraheaders",
+        "httpheaders",
+        "pluginopts",
+        "metadata",
+        // audit26 L11: align with Aerion free-form list.
+        "masquerade",
+        "httpheader",
+        "header",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let norm = norm_key(k);
+                // audit22 L06: free-form header values keep
+                // literal strings; number/bool become strings.
+                if FREE_FORM_KEYS.contains(&norm.as_str()) {
+                    // audit23 L06: recurse into array values and
+                    // nested maps, not just direct scalars.
+                    fn stringify_free_form(v: &mut Value) {
+                        match v {
+                            Value::Number(n) => *v = Value::String(n.to_string()),
+                            Value::Bool(b) => *v = Value::String(b.to_string()),
+                            Value::Array(items) => items.iter_mut().for_each(stringify_free_form),
+                            Value::Object(inner) => {
+                                inner.values_mut().for_each(stringify_free_form)
+                            }
+                            _ => {}
+                        }
+                    }
+                    stringify_free_form(v);
+                }
+                if !free_form && STRING_KEYS.contains(&norm.as_str()) {
+                    match v {
+                        Value::Number(n) => *v = Value::String(n.to_string()),
+                        Value::Bool(b) => *v = Value::String(b.to_string()),
+                        _ => {}
+                    }
+                }
+                if !free_form
+                    && BOOL_KEYS.contains(&norm.as_str())
+                    && let Value::String(text) = v
+                {
+                    match text.trim().to_ascii_lowercase().as_str() {
+                        "yes" | "on" | "true" | "1" => *v = Value::Bool(true),
+                        "no" | "off" | "false" | "0" => *v = Value::Bool(false),
+                        _ => {}
+                    }
+                }
+                let child_free = free_form || FREE_FORM_KEYS.contains(&norm.as_str());
+                clean_custom_config_scalars_inner(v, child_free);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                clean_custom_config_scalars_inner(item, free_form);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Load an operator custom config file (JSON or YAML). Missing or
@@ -1908,7 +3377,7 @@ pub(crate) async fn load_custom_config(path: &Path) -> anyhow::Result<Option<Val
     let raw = match crate::file_read::read_capped(path, crate::file_read::MAX_CONFIG_BYTES).await {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            warn!(path = %path.display(), "custom config file not found, skipping");
+            error!(path = %path.display(), "custom config file not found, skipping (routing/DNS overrides absent)");
             return Ok(None);
         }
         Err(error) => {
@@ -1917,25 +3386,374 @@ pub(crate) async fn load_custom_config(path: &Path) -> anyhow::Result<Option<Val
     };
     let text = String::from_utf8(raw)
         .with_context(|| format!("custom config {} is not valid UTF-8", path.display()))?;
+    // audit18 L26: BOM tolerated like Aerion's loader.
+    let text = text.trim_start_matches('\u{feff}').to_string();
     if text.trim().is_empty() {
+        warn!(path = %path.display(), "custom config file is empty, skipping");
         return Ok(None);
     }
-    let value: Value = if text.trim_start().starts_with('{') {
-        serde_json::from_str(&text)
-            .with_context(|| format!("parse custom config {} as JSON", path.display()))?
+    // audit19 L09: sniff after stripping JSONC comments, so a
+    // comment-first file (`// route\n{...}`) is not misread as
+    // YAML.
+    let uncommented = strip_json_comments(&text);
+    let value: Value = if uncommented.trim_start().starts_with('{') {
+        // audit18 L26: JSONC comments/trailing commas like
+        // Aerion; audit18 L22: duplicate keys fail loudly
+        // instead of last-wins shadowing.
+        let stripped = strip_json_trailing_commas(&uncommented);
+        // audit20 L13 + audit21 L12: YAML flow mapping also
+        // starts with `{`. Parse JSON first; the duplicate-key
+        // scanner only judges text that IS JSON (a flow mapping
+        // with duplicate keys gets the YAML parser's verdict,
+        // and single-quoted braces are not JSON structure).
+        match serde_json::from_str(&stripped) {
+            Ok(value) => {
+                if let Some(key) = find_duplicate_json_key(&stripped) {
+                    anyhow::bail!(
+                        "custom config {} has duplicate JSON key {key:?}",
+                        path.display()
+                    );
+                }
+                value
+            }
+            Err(json_error) => crate::yaml_config::parse_yaml_to_json_budgeted(&text)
+                .with_context(|| {
+                    format!(
+                        "parse custom config {} as JSON ({json_error}) or YAML",
+                        path.display()
+                    )
+                })?,
+        }
     } else {
-        let yaml: serde_yaml::Value = serde_yaml::from_str(&text)
-            .with_context(|| format!("parse custom config {} as YAML", path.display()))?;
-        crate::yaml_config::yaml_to_json(yaml)
-            .with_context(|| format!("convert custom config {} YAML", path.display()))?
+        crate::yaml_config::parse_yaml_to_json_budgeted(&text)
+            .with_context(|| format!("parse custom config {} as YAML", path.display()))?
     };
     ensure!(
         value.is_object(),
         "custom config {} must be a JSON/YAML object",
         path.display()
     );
+    // audit21 L06: same placeholder/scalar cleaning as the
+    // Aerion file surface (custom_outbounds included).
+    let mut value = value;
+    clean_custom_config_scalars(&mut value);
+    // Unsupported top-level sections must still fail by name
+    // even when empty ("inbounds": []), so cleaning must not
+    // erase them; supported placeholder sections may vanish.
+    let unsupported: Vec<(String, Value)> = value
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "dns" | "outbounds" | "route" | "routing" | "endpoints" | "experimental"
+                    )
+                })
+                .map(|(key, section)| (key.clone(), section.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    ::aerion::config::clean_json_placeholders(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        for (key, section) in unsupported {
+            object.entry(key).or_insert(section);
+        }
+    }
     info!(path = %path.display(), "loaded custom config");
     Ok(Some(value))
+}
+
+/// audit18 L22: first duplicate object key in a JSON text, if
+/// any. serde_json Value keeps only the last duplicate, so a
+/// double-written key silently shadows the earlier value.
+/// String escapes are decoded so "a" and "\u0061" collide.
+pub(crate) fn find_duplicate_json_key(text: &str) -> Option<String> {
+    // audit19 M1: depth-capped (serde_json's own 128 limit) and
+    // byte-based: a hostile/broken panel response of `[[[[...`
+    // must not grow an unbounded frame stack or a Vec<char> copy
+    // before serde gets to reject it. Past the cap we stop
+    // scanning; serde rejects such input anyway.
+    const MAX_DEPTH: usize = 128;
+    enum Frame {
+        Object {
+            keys: std::collections::HashSet<String>,
+            expecting_key: bool,
+        },
+        Array,
+    }
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                // audit20 L01: only object keys are decoded;
+                // value strings are skipped byte-wise so a huge
+                // string value costs no allocation here.
+                let is_key = matches!(
+                    stack.last(),
+                    Some(Frame::Object {
+                        expecting_key: true,
+                        ..
+                    })
+                );
+                if !is_key {
+                    i += 1;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' => i += 2,
+                            b'"' => {
+                                i += 1;
+                                break;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    continue;
+                }
+                // audit22 L07: bounded key decoding -- keep a
+                // 256-byte prefix + full length + rolling hash,
+                // never materialise a panel-sized key. Lone
+                // surrogates hash their code unit so they do
+                // not collide with a literal replacement char.
+                struct KeyAcc {
+                    prefix: String,
+                    len: usize,
+                    hasher: std::collections::hash_map::DefaultHasher,
+                }
+                impl KeyAcc {
+                    fn push(&mut self, ch: char) {
+                        use std::hash::Hash;
+                        // audit23 L07: same hash for literal and
+                        // \u-escaped forms of a long key.
+                        0u8.hash(&mut self.hasher);
+                        (ch as u32).hash(&mut self.hasher);
+                        self.len += ch.len_utf8();
+                        if self.prefix.len() < 256 {
+                            self.prefix.push(ch);
+                        }
+                    }
+                    fn push_code(&mut self, code: u32) {
+                        use std::hash::Hash;
+                        if let Some(ch) = char::from_u32(code) {
+                            self.push(ch);
+                            return;
+                        }
+                        1u8.hash(&mut self.hasher);
+                        code.hash(&mut self.hasher);
+                        let ch = '\u{fffd}';
+                        self.len += ch.len_utf8();
+                        if self.prefix.len() < 256 {
+                            self.prefix.push(ch);
+                        }
+                    }
+                }
+                let mut decoded = KeyAcc {
+                    prefix: String::new(),
+                    len: 0,
+                    hasher: std::collections::hash_map::DefaultHasher::new(),
+                };
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            match bytes.get(i) {
+                                Some(b'n') => decoded.push('\n'),
+                                Some(b't') => decoded.push('\t'),
+                                Some(b'r') => decoded.push('\r'),
+                                Some(b'b') => decoded.push('\u{8}'),
+                                Some(b'f') => decoded.push('\u{c}'),
+                                Some(b'u') => {
+                                    let hex = |from: usize| -> Option<u32> {
+                                        let slice = bytes.get(from..from + 4)?;
+                                        std::str::from_utf8(slice)
+                                            .ok()
+                                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                    };
+                                    let mut code = hex(i + 1).unwrap_or(0xfffd);
+                                    i += 4;
+                                    if (0xd800..0xdc00).contains(&code)
+                                        && bytes.get(i + 1) == Some(&b'\\')
+                                        && bytes.get(i + 2) == Some(&b'u')
+                                        && let Some(low) = hex(i + 3)
+                                        && (0xdc00..0xe000).contains(&low)
+                                    {
+                                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                        i += 6;
+                                    }
+                                    decoded.push_code(code);
+                                }
+                                Some(other) => decoded.push(*other as char),
+                                None => {}
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {
+                            // Copy one UTF-8 sequence verbatim so a
+                            // literal key collides with its \u form.
+                            let rest = &text[i..];
+                            let ch = rest.chars().next().unwrap_or('\u{fffd}');
+                            decoded.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                if let Some(Frame::Object {
+                    keys,
+                    expecting_key,
+                }) = stack.last_mut()
+                    && *expecting_key
+                {
+                    // audit20 L01: store a bounded identity
+                    // (prefix + length + hash) for long keys so
+                    // the set cannot pin panel-sized strings;
+                    // the returned name is likewise bounded.
+                    let identity = if decoded.len > 256 {
+                        use std::hash::Hasher;
+                        format!(
+                            "{}…(len {}, hash {:016x})",
+                            decoded.prefix.chars().take(64).collect::<String>(),
+                            decoded.len,
+                            decoded.hasher.finish()
+                        )
+                    } else {
+                        decoded.prefix.clone()
+                    };
+                    if !keys.insert(identity.clone()) {
+                        return Some(identity);
+                    }
+                    *expecting_key = false;
+                }
+            }
+            b'{' => {
+                if stack.len() >= MAX_DEPTH {
+                    return None;
+                }
+                stack.push(Frame::Object {
+                    keys: std::collections::HashSet::new(),
+                    expecting_key: true,
+                });
+                i += 1;
+            }
+            b'[' => {
+                if stack.len() >= MAX_DEPTH {
+                    return None;
+                }
+                stack.push(Frame::Array);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(Frame::Object { expecting_key, .. }) = stack.last_mut() {
+                    *expecting_key = true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn strip_json_trailing_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in chars.iter().enumerate() {
+        if in_string {
+            output.push(*ch);
+            if escaped {
+                escaped = false;
+            } else if *ch == '\\' {
+                escaped = true;
+            } else if *ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if *ch == '"' {
+            in_string = true;
+            output.push(*ch);
+            continue;
+        }
+        if *ch == ','
+            && chars[index + 1..]
+                .iter()
+                .find(|next| !next.is_whitespace())
+                .is_some_and(|next| *next == '}' || *next == ']')
+        {
+            continue;
+        }
+        output.push(*ch);
+    }
+    output
+}
+
+fn strip_json_comments(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            output.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            output.push(ch);
+            continue;
+        }
+        if ch == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            output.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    output.push(' ');
+                    let mut prev = '\0';
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            output.push('\n');
+                        }
+                        if prev == '*' && next == '/' {
+                            break;
+                        }
+                        prev = next;
+                    }
+                }
+                _ => output.push(ch),
+            }
+        } else {
+            output.push(ch);
+        }
+    }
+    output
 }
 
 /// Split a custom config document into the sections RsNode merges.
@@ -1949,6 +3767,19 @@ async fn parse_custom_sections(
     let object = value.as_object().expect("checked object");
     let mut sections = CustomSections::default();
     for (key, section) in object {
+        // audit19 L10: a placeholder section (`"dns": null`,
+        // `"outbounds": []`) is absent, like the inner fields.
+        // Unsupported sections still fail by name even when
+        // empty: silently skipping `"inbounds": []` would hide
+        // a section this build cannot honor.
+        if !value_has_data(section)
+            && matches!(
+                key.as_str(),
+                "dns" | "outbounds" | "route" | "routing" | "endpoints" | "experimental"
+            )
+        {
+            continue;
+        }
         match key.as_str() {
             "dns" => {
                 sections
@@ -1989,7 +3820,10 @@ async fn parse_custom_sections(
             }
             "experimental" => {
                 ensure!(
-                    section.as_object().is_some_and(|items| items.is_empty()),
+                    section.is_null()
+                        || section
+                            .as_object()
+                            .is_some_and(|items| { items.values().all(|v| !value_has_data(v)) }),
                     "custom_config experimental section is not supported by this build"
                 );
             }
@@ -2018,6 +3852,9 @@ async fn parse_custom_route_section(
         .as_object()
         .context("custom_config route must be an object")?;
     for (key, field) in object {
+        if !value_has_data(field) {
+            continue;
+        }
         match key.as_str() {
             "rules" => {
                 sections.rules.extend(
@@ -2074,6 +3911,9 @@ fn parse_custom_routing_section(
         .as_object()
         .context("custom_config routing must be an object")?;
     for (key, field) in object {
+        if !value_has_data(field) {
+            continue;
+        }
         match key.as_str() {
             "rules" => {
                 sections.rules.extend(
@@ -2085,6 +3925,9 @@ fn parse_custom_routing_section(
                 );
             }
             "domainStrategy" => {
+                if !value_has_data(field) {
+                    continue;
+                }
                 let strategy = field.as_str().unwrap_or_default();
                 ensure!(
                     strategy.eq_ignore_ascii_case("AsIs"),
@@ -2093,7 +3936,10 @@ fn parse_custom_routing_section(
             }
             "balancers" => {
                 ensure!(
-                    field.as_array().is_some_and(|items| items.is_empty()),
+                    field.is_null()
+                        || field
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(|v| !value_has_data(v))),
                     "custom_config routing.balancers are not supported by this build"
                 );
             }
@@ -2114,16 +3960,17 @@ async fn load_rule_set_definition(
 ) -> anyhow::Result<(
     String,
     Arc<Vec<HeadlessRule>>,
-    Option<(PathBuf, Option<FileFingerprint>)>,
+    Option<(PathBuf, Option<FileFingerprint>, Option<Duration>)>,
 )> {
     let object = definition
         .as_object()
         .context("custom_config route.rule_set entries must be objects")?;
-    let tag = string_field(object, "tag").context("custom_config rule_set entry is missing tag")?;
-    let kind = string_field(object, "type")
+    let tag = strict_string_field("custom_config rule_set", object, "tag")?
+        .context("custom_config rule_set entry is missing tag")?;
+    let kind = strict_string_field("custom_config rule_set", object, "type")?
         .unwrap_or_else(|| "local".into())
         .to_ascii_lowercase();
-    let format = string_field(object, "format")
+    let format = strict_string_field("custom_config rule_set", object, "format")?
         .unwrap_or_else(|| "binary".into())
         .to_ascii_lowercase();
     ensure!(
@@ -2134,9 +3981,17 @@ async fn load_rule_set_definition(
         file_name: format!("custom-{}.srs", validate_category(&tag)?),
         url: String::new(),
     };
-    let bytes = match kind.as_str() {
+    match kind.as_str() {
         "local" => {
-            let path = string_field(object, "path")
+            // audit16 L19: local shape gets the same unknown-key
+            // whitelist the remote branch always had.
+            for key in object.keys() {
+                ensure!(
+                    matches!(key.as_str(), "tag" | "type" | "format" | "path"),
+                    "custom_config rule_set {tag:?} field {key:?} is not supported"
+                );
+            }
+            let path = strict_string_field("custom_config rule_set", object, "path")?
                 .with_context(|| format!("custom_config rule_set {tag:?} is missing path"))?;
             let path = if Path::new(&path).is_relative() {
                 base_dir.join(&path)
@@ -2153,7 +4008,7 @@ async fn load_rule_set_definition(
             if let Some(fingerprint) = fingerprint
                 && let Some(rules) = cached_geo(&path, fingerprint)
             {
-                return Ok((tag, rules, Some((path, Some(fingerprint)))));
+                return Ok((tag, rules, Some((path, Some(fingerprint), None))));
             }
             let bytes = crate::file_read::read_capped(&path, MAX_GEO_BYTES)
                 .await
@@ -2164,45 +4019,153 @@ async fn load_rule_set_definition(
             if let Some(fingerprint) = fingerprint {
                 store_geo_cache(&path, fingerprint, &rules);
             }
-            return Ok((tag, rules, Some((path, fingerprint))));
+            Ok((tag, rules, Some((path, fingerprint, None))))
         }
         "remote" => {
-            let url = string_field(object, "url")
+            let url = strict_string_field("custom_config rule_set", object, "url")?
                 .with_context(|| format!("custom_config rule_set {tag:?} is missing url"))?;
             ensure!(
                 url.starts_with("https://"),
                 "custom_config rule_set {tag:?} url must use https://"
             );
-            // Cache in the geo dir like downloaded sets; a failed
-            // download keeps the previous copy.
-            let cache_path = geo_dir.join(&spec.file_name);
+            for key in object.keys() {
+                ensure!(
+                    matches!(
+                        key.as_str(),
+                        "tag" | "type" | "format" | "url" | "update_interval" | "download_detour"
+                    ),
+                    "custom_config rule_set {tag:?} field {key:?} is not supported"
+                );
+            }
+            ensure!(
+                object
+                    .get("download_detour")
+                    .is_none_or(|v| !value_has_data(v)),
+                "custom_config rule_set {tag:?} download_detour is not supported"
+            );
+            let update_interval =
+                parse_rule_set_update_interval(object.get("update_interval"), &tag)?;
+            // Cache in the geo dir; refresh only when the cache
+            // is older than update_interval, tracked by the geo
+            // registry so the hourly gate rebuilds when due.
+            // Parse BEFORE writing the cache: bad bytes must not
+            // poison the last good copy.
+            // Cache key includes the URL: changing the URL for
+            // the same tag must not serve the old source until
+            // update_interval, and tags differing only by case
+            // must not share one file.
+            let cache_path = geo_dir.join(format!("custom-{}-{}.srs", validate_category(&tag)?, {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(format!("{tag}\0{url}").as_bytes());
+                hex::encode(&digest[..8])
+            }));
+            let cache_fresh = tokio::fs::metadata(&cache_path)
+                .await
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .is_some_and(|age| age < update_interval);
+            if cache_fresh
+                && let Ok(bytes) = crate::file_read::read_capped(&cache_path, MAX_GEO_BYTES).await
+                && let Ok(rules) = parse_geo(&bytes, &spec)
+            {
+                return Ok((
+                    tag,
+                    rules,
+                    Some((
+                        cache_path.clone(),
+                        file_fingerprint(&cache_path).await,
+                        Some(update_interval),
+                    )),
+                ));
+            }
             let download_spec = GeoSpec {
                 file_name: spec.file_name.clone(),
                 url,
             };
             match download_geo(&download_spec).await {
                 Ok(bytes) => {
+                    let rules = parse_geo(&bytes, &spec)?;
                     let _ = tokio::fs::create_dir_all(geo_dir).await;
-                    let _ = write_atomic(&cache_path, &bytes).await;
-                    bytes
+                    if let Err(error) = write_atomic(&cache_path, &bytes).await {
+                        warn!(tag = %tag, %error, "rule_set cache write failed");
+                    }
+                    return Ok((
+                        tag,
+                        rules,
+                        Some((
+                            cache_path.clone(),
+                            file_fingerprint(&cache_path).await,
+                            Some(update_interval),
+                        )),
+                    ));
                 }
                 Err(error) => match crate::file_read::read_capped(&cache_path, MAX_GEO_BYTES).await
                 {
                     Ok(bytes) => {
                         warn!(tag = %tag, %error, "rule_set download failed; keeping cached copy");
-                        bytes
+                        let rules = parse_geo(&bytes, &spec)?;
+                        return Ok((
+                            tag,
+                            rules,
+                            Some((
+                                cache_path.clone(),
+                                file_fingerprint(&cache_path).await,
+                                Some(update_interval),
+                            )),
+                        ));
                     }
-                    Err(_) => return Err(error),
+                    Err(_) => Err(error),
                 },
             }
         }
         other => bail!("custom_config rule_set {tag:?} type {other:?} is not supported"),
+    }
+}
+
+/// Parse a remote rule_set `update_interval`: seconds number or
+/// "24h"/"1d" style; default daily (sing-box default). The unit
+/// multiplication is checked — an amount like
+/// `999999999999999999d` must error explicitly instead of
+/// wrapping (release) or panicking (debug) into a bogus
+/// interval.
+fn parse_rule_set_update_interval(value: Option<&Value>, tag: &str) -> anyhow::Result<Duration> {
+    let secs = match value {
+        None | Some(Value::Null) => 24 * 3600,
+        Some(Value::String(text)) if text.trim().is_empty() => 24 * 3600,
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|secs| *secs > 0)
+            .with_context(|| format!("custom_config rule_set {tag:?} update_interval invalid"))?,
+        Some(Value::String(text)) => {
+            let text = text.trim().to_ascii_lowercase();
+            let (amount, unit) = text.split_at(
+                text.find(|c: char| c.is_ascii_alphabetic())
+                    .unwrap_or(text.len()),
+            );
+            let amount: u64 = amount.parse().with_context(|| {
+                format!("custom_config rule_set {tag:?} update_interval invalid")
+            })?;
+            let multiplier: u64 = match unit {
+                "" | "s" => 1,
+                "m" => 60,
+                "h" => 3600,
+                "d" => 86400,
+                _ => bail!(
+                    "custom_config rule_set {tag:?} update_interval unit {unit:?} unsupported"
+                ),
+            };
+            amount.checked_mul(multiplier).with_context(|| {
+                format!("custom_config rule_set {tag:?} update_interval {text:?} overflows")
+            })?
+        }
+        Some(_) => bail!("custom_config rule_set {tag:?} update_interval invalid"),
     };
-    let rules = parse_geo(&bytes, &spec)?;
-    // Remote sets are re-downloaded on every build; the refresh
-    // gate tracks the custom_config file that names them, not the
-    // cache copy.
-    Ok((tag, rules, None))
+    ensure!(
+        secs > 0,
+        "custom_config rule_set {tag:?} update_interval must be positive"
+    );
+    Ok(Duration::from_secs(secs))
 }
 
 /// Compile the full router for one node and spawn its proxy
@@ -2213,15 +4176,36 @@ pub async fn build_router(
     geo_dir: &Path,
     force_geo_refresh: bool,
 ) -> anyhow::Result<BuiltRouter> {
-    // Reject .mrs references anywhere in panel routing input.
+    // Reject .mrs rule-set references (only in rule_set/path/url
+    // positions — a password or domain containing ".mrs" is not
+    // a rule-set and must not reject the whole table).
     fn contains_mrs(value: &Value) -> bool {
         match value {
-            Value::String(text) => text.to_ascii_lowercase().contains(".mrs"),
             Value::Array(items) => items.iter().any(contains_mrs),
-            Value::Object(object) => object.values().any(contains_mrs),
+            Value::Object(object) => object.iter().any(|(key, value)| {
+                (matches!(key.as_str(), "rule_set" | "path" | "url")
+                    && match value {
+                        Value::String(text) => text.trim().to_ascii_lowercase().ends_with(".mrs"),
+                        Value::Array(items) => items.iter().any(|item| {
+                            item.as_str()
+                                .is_some_and(|t| t.trim().to_ascii_lowercase().ends_with(".mrs"))
+                        }),
+                        _ => false,
+                    })
+                    || contains_mrs(value)
+            }),
             _ => false,
         }
     }
+    // Resource caps BEFORE any geo download/compilation.
+    ensure!(
+        remote.routes.len() <= MAX_RULES
+            && remote.custom_routes.len() <= MAX_RULES
+            && remote.custom_outbounds.len() <= 256
+            && settings.custom_routes.len() <= MAX_RULES
+            && settings.custom_outbounds.len() <= 256,
+        "routing input exceeds size limits (routes/custom_routes <= {MAX_RULES}, outbounds <= 256)"
+    );
     ensure!(
         !remote.custom_routes.iter().any(contains_mrs)
             && !remote.custom_outbounds.iter().any(contains_mrs)
@@ -2247,6 +4231,18 @@ pub async fn build_router(
         Some(path) => load_custom_config(Path::new(path)).await?,
         None => None,
     };
+    let custom_content_hash = match &settings.custom_config {
+        Some(path) => {
+            crate::file_read::read_capped(Path::new(path), crate::file_read::MAX_CONFIG_BYTES)
+                .await
+                .ok()
+                .map(|bytes| {
+                    use sha2::{Digest, Sha256};
+                    format!("{:x}", Sha256::digest(&bytes))
+                })
+        }
+        None => None,
+    };
     let custom_sections = match (&custom, &settings.custom_config) {
         (Some(value), Some(path)) => {
             let base_dir = Path::new(path)
@@ -2269,7 +4265,11 @@ pub async fn build_router(
 
     let mut geo = GeoStore::new(geo_dir.to_path_buf(), force_geo_refresh);
     for (tag, set) in &custom_sections.rule_sets {
-        geo.local_sets.insert(tag.clone(), set.clone());
+        // audit17 L14: duplicate tag must not silently overwrite.
+        ensure!(
+            geo.local_sets.insert(tag.clone(), set.clone()).is_none(),
+            "custom_config rule-set tag {tag:?} is defined more than once"
+        );
     }
     let toggles = settings.toggles();
     let mut sets = BlockRuleSets::default();
@@ -2402,6 +4402,9 @@ pub async fn build_router(
                 ::aerion::SingBoxClientConfig::Route(::aerion::router::RouteClientConfig {
                     listen: addr,
                     default: decision,
+                    // audit14 M-B: shadow direct listener is the
+                    // egress; it must enforce block_private itself.
+                    private_block: settings.block_private,
                 }),
                 &tasks,
             );
@@ -2443,10 +4446,18 @@ pub async fn build_router(
                         }
                     }
                     let tag = outbound.tag.clone();
-                    tasks.spawn(async move {
-                        if let Err(error) =
+                    let spawner = tasks.client_spawner();
+                    tasks.spawn_listener(async move {
+                        // Scoped: peer loops, outbound forwarding
+                        // and per-connection tasks register in
+                        // the router tree, so drain/abort reaches
+                        // them instead of leaving the old
+                        // WireGuard outbound running detached.
+                        let result = ::aerion::client_tasks::scoped(spawner, async move {
                             ::aerion::run_wireguard_client_listener(listener, config).await
-                        {
+                        })
+                        .await;
+                        if let Err(error) = result {
                             warn!(outbound = %tag, %error, "wireguard outbound client exited");
                         }
                     });
@@ -2488,6 +4499,7 @@ pub async fn build_router(
                             ::aerion::router::RouteClientConfig {
                                 listen: addr,
                                 default: decision,
+                                private_block: settings.block_private,
                             },
                         );
                         spawn_outbound_client(outbound.tag.clone(), listener, config, &tasks);
@@ -2504,12 +4516,18 @@ pub async fn build_router(
     }
 
     if let Some(dns) = dns_override {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .context("bind dns-direct outbound listener")?;
+        let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                // Already-spawned outbound/chain tasks must not
+                // leak serving the old config.
+                tasks.abort_all();
+                return Err(error).context("bind dns-direct outbound listener");
+            }
+        };
         let addr = listener.local_addr()?;
         upstream_addrs.insert(DNS_DIRECT_TAG.to_string(), addr);
-        tasks.spawn(crate::dns_override::serve_dns_direct(
+        tasks.spawn_listener(crate::dns_override::serve_dns_direct(
             listener,
             dns,
             settings.block_private,
@@ -2532,18 +4550,24 @@ pub async fn build_router(
                 PathBuf::from(path),
                 GeoFileState {
                     fingerprint: custom_fingerprint,
-                    failed: false,
+                    // Missing custom_config: keep gate due so a
+                    // file created later is picked up hourly.
+                    failed: custom_fingerprint.is_none(),
                     stale_triggers: false,
+                    stale_after: None,
+                    content_hash: custom_content_hash.clone(),
                 },
             ));
         }
-        for (path, fingerprint) in &custom_sections.tracked_files {
+        for (path, fingerprint, stale_after) in &custom_sections.tracked_files {
             entries.push((
                 path.clone(),
                 GeoFileState {
                     fingerprint: *fingerprint,
                     failed: false,
-                    stale_triggers: false,
+                    stale_triggers: stale_after.is_some(),
+                    stale_after: *stale_after,
+                    content_hash: None,
                 },
             ));
         }
@@ -2570,6 +4594,7 @@ pub async fn build_router(
         ),
         tasks,
         geo_changed: geo.changed,
+        armed: true,
     })
 }
 
@@ -2658,7 +4683,7 @@ async fn spawn_chain_relays(
         let target = target.clone();
         let conn_limit = Arc::new(tokio::sync::Semaphore::new(1024));
         let child_tasks = tasks.clone();
-        tasks.spawn(async move {
+        tasks.spawn_listener(async move {
             loop {
                 let (mut local, _peer) = match tcp_listener.accept().await {
                     Ok(pair) => pair,
@@ -2724,7 +4749,7 @@ fn spawn_chain_udp_relay_task(
     tasks: &Arc<crate::task_registry::TaskRegistry>,
 ) {
     let child_tasks = tasks.clone();
-    tasks.spawn(async move {
+    tasks.spawn_listener(async move {
         let udp_socket = Arc::new(udp_socket);
         // One SOCKS UDP association per local peer (the chained
         // client), created lazily and dropped on idle/close so a
@@ -2793,6 +4818,14 @@ fn spawn_chain_udp_relay_task(
     });
 }
 
+/// Whether a chain UDP reply source is the association relay
+/// endpoint packets were sent to. Canonicalized so an
+/// IPv4-mapped IPv6 form of the same endpoint still matches.
+fn chain_udp_reply_source_allowed(from: SocketAddr, bind: SocketAddr) -> bool {
+    ::aerion::protocol::canonicalize_socket_addr(from)
+        == ::aerion::protocol::canonicalize_socket_addr(bind)
+}
+
 async fn chain_udp_peer_task(
     chain_addr: SocketAddr,
     target: ::aerion::protocol::ProxyTarget,
@@ -2832,7 +4865,16 @@ async fn chain_udp_peer_task(
                 }
             }
             received = association.udp.recv_from(&mut buffer) => {
-                let Ok((read, _from)) = received else { break 'outer };
+                let Ok((read, from)) = received else { break 'outer };
+                // Replies come from the UDP association's relay
+                // endpoint (`association.bind`, where packets are
+                // sent), NOT from the SOCKS TCP listener
+                // (`chain_addr`): the relay port is normally a
+                // different ephemeral port, so validating against
+                // `chain_addr` dropped every legitimate reply.
+                if !chain_udp_reply_source_allowed(from, association.bind) {
+                    continue;
+                }
                 if let Ok((_source, payload)) =
                     ::aerion::uot::parse_socks_udp_packet(&buffer[..read])
                 {
@@ -2864,34 +4906,52 @@ fn spawn_outbound_client(
     config: ::aerion::SingBoxClientConfig,
     tasks: &Arc<crate::task_registry::TaskRegistry>,
 ) {
-    tasks.spawn(async move {
+    let spawner = tasks.client_spawner();
+    tasks.spawn_listener(async move {
         use ::aerion::SingBoxClientConfig as Config;
-        let result = match config {
-            Config::Route(config) => ::aerion::run_route_client_listener(listener, config).await,
-            Config::Shadowsocks(config) => {
-                ::aerion::run_shadowsocks_client_listener(listener, config).await
+        // Scoped: per-connection and session background tasks
+        // register in the router tree (drain grace, then abort)
+        // instead of detaching from the listener and serving
+        // the replaced outbound configuration indefinitely.
+        let result = ::aerion::client_tasks::scoped(spawner, async move {
+            match config {
+                Config::Route(config) => {
+                    ::aerion::run_route_client_listener(listener, config).await
+                }
+                Config::Shadowsocks(config) => {
+                    ::aerion::run_shadowsocks_client_listener(listener, config).await
+                }
+                Config::SocksProxy(config) => {
+                    ::aerion::run_socks_proxy_client_listener(listener, config).await
+                }
+                Config::HttpProxy(config) => {
+                    ::aerion::run_http_proxy_client_listener(listener, config).await
+                }
+                Config::Vless(config) => {
+                    ::aerion::run_vless_client_listener(listener, config, None).await
+                }
+                Config::Vmess(config) => {
+                    ::aerion::run_vmess_client_listener(listener, config).await
+                }
+                Config::Trojan(config) => {
+                    ::aerion::run_trojan_client_listener(listener, config, None).await
+                }
+                Config::Hysteria2(config) => {
+                    ::aerion::run_hysteria2_client_listener(listener, config).await
+                }
+                Config::Mieru(config) => {
+                    ::aerion::run_mieru_client_listener(listener, config).await
+                }
+                Config::AnyTls(config) => {
+                    ::aerion::run_client_listener(listener, config, None).await
+                }
+                Config::Naive(config) => {
+                    ::aerion::run_naive_client_listener(listener, config).await
+                }
+                Config::Tuic(config) => ::aerion::run_tuic_client_listener(listener, config).await,
             }
-            Config::SocksProxy(config) => {
-                ::aerion::run_socks_proxy_client_listener(listener, config).await
-            }
-            Config::HttpProxy(config) => {
-                ::aerion::run_http_proxy_client_listener(listener, config).await
-            }
-            Config::Vless(config) => {
-                ::aerion::run_vless_client_listener(listener, config, None).await
-            }
-            Config::Vmess(config) => ::aerion::run_vmess_client_listener(listener, config).await,
-            Config::Trojan(config) => {
-                ::aerion::run_trojan_client_listener(listener, config, None).await
-            }
-            Config::Hysteria2(config) => {
-                ::aerion::run_hysteria2_client_listener(listener, config).await
-            }
-            Config::Mieru(config) => ::aerion::run_mieru_client_listener(listener, config).await,
-            Config::AnyTls(config) => ::aerion::run_client_listener(listener, config, None).await,
-            Config::Naive(config) => ::aerion::run_naive_client_listener(listener, config).await,
-            Config::Tuic(config) => ::aerion::run_tuic_client_listener(listener, config).await,
-        };
+        })
+        .await;
         if let Err(error) = result {
             warn!(outbound = %tag, %error, "proxy outbound client exited");
         }
@@ -2907,6 +4967,141 @@ pub fn default_geo_dir(config_path: &Path) -> PathBuf {
         .and_then(|stem| stem.to_str())
         .unwrap_or("rsnode");
     parent.join(format!("{stem}.geo"))
+}
+
+#[cfg(test)]
+mod geo_fetch_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Loopback mock HTTP server: `/big.srs` serves a 1MiB body
+    /// (real geo magnitude, chunked so the streaming cap path —
+    /// not the Content-Length pre-check — is what bounds it),
+    /// `/geosite-cn.srs` serves the on-disk .srs fixture, its
+    /// `.sha256` sidecar 404s (sidecar-optional path).
+    async fn spawn_geo_mock() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body: Option<Vec<u8>> = match path.as_str() {
+                        "/big.srs" => Some((0..1024 * 1024u32).map(|i| (i % 251) as u8).collect()),
+                        "/geosite-cn.srs" => std::fs::read(
+                            Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("tests/fixtures/geosite-category-ads-all.srs"),
+                        )
+                        .ok(),
+                        _ => None,
+                    };
+                    match body {
+                        Some(body) => {
+                            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if socket.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            for chunk in body.chunks(32 * 1024) {
+                                let frame = format!("{:x}\r\n", chunk.len());
+                                if socket.write_all(frame.as_bytes()).await.is_err()
+                                    || socket.write_all(chunk).await.is_err()
+                                    || socket.write_all(b"\r\n").await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            let _ = socket.write_all(b"0\r\n\r\n").await;
+                        }
+                        None => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn geo_fetch_streams_body_far_above_sidecar_cap() {
+        TEST_ALLOW_LOOPBACK_HTTP.with(|flag| flag.set(true));
+        let base = spawn_geo_mock().await;
+        // Payload cap: a 1MiB body must stream through whole.
+        // Regression: the chunk sink hardcoded the 4KiB sidecar
+        // cap, so every real geo/rule_set download died here.
+        let fetch = fetch_geo_url(&format!("{base}/big.srs"), MAX_GEO_BYTES, "big.srs")
+            .await
+            .expect("fetch 1MiB geo body");
+        assert!(fetch.status.is_success());
+        assert!(fetch.read_complete);
+        assert_eq!(fetch.body.len(), 1024 * 1024);
+        assert_eq!(fetch.body[123_457], (123_457u32 % 251) as u8);
+        // The same body under the sidecar cap is still rejected
+        // mid-stream (chunked: no Content-Length to pre-check).
+        let capped = fetch_geo_url(
+            &format!("{base}/big.srs"),
+            MAX_SIDECAR_BYTES,
+            "big.srs sha256 sidecar",
+        )
+        .await;
+        assert!(
+            matches!(capped, Err(GeoFetchError::Fatal(_))),
+            "sidecar cap must still bound the streamed body"
+        );
+    }
+
+    #[tokio::test]
+    async fn geo_load_without_cache_downloads_and_persists() {
+        // New-node path: empty geo dir, required set. Before the
+        // cap fix this failed for any payload over 4KiB (the
+        // fixture is ~8KiB) and config apply died with it; an
+        // old cache used to mask the failure.
+        TEST_ALLOW_LOOPBACK_HTTP.with(|flag| flag.set(true));
+        let base = spawn_geo_mock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "rsnode-geo-nocache-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let spec = GeoSpec {
+            file_name: "geosite-cn.srs".into(),
+            url: format!("{base}/geosite-cn.srs"),
+        };
+        let mut store = GeoStore::new(dir.clone(), false);
+        let rules = store
+            .load(&spec, true)
+            .await
+            .expect("no-cache required geo load")
+            .expect("rules present");
+        assert!(!rules.is_empty());
+        let persisted = std::fs::metadata(dir.join("geosite-cn.srs"))
+            .expect("downloaded geo file persisted")
+            .len();
+        assert!(
+            persisted > MAX_SIDECAR_BYTES as u64,
+            "persisted payload {persisted} must exceed the old 4KiB kill line"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

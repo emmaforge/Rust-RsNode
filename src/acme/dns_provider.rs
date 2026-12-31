@@ -34,8 +34,17 @@ const ALIDNS_QUERY_ESCAPE_SET: AsciiSet = NON_ALPHANUMERIC
 static NEXT_ALIDNS_NONCE: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(super) enum DnsRecordHandle {
-    Cloudflare { zone_id: String, record_id: String },
-    AliDns { record_id: String },
+    Cloudflare {
+        zone_id: String,
+        record_id: String,
+        /// True when the record already existed with our value
+        /// (duplicate-create adoption): cleanup must not delete
+        /// a record we did not create.
+        adopted: bool,
+    },
+    AliDns {
+        record_id: String,
+    },
     Registry(TxtHandle),
 }
 
@@ -43,6 +52,27 @@ pub(super) enum DnsProvider {
     Cloudflare(CloudflareDnsProvider),
     AliDns(AliDnsProvider),
     Registry(RegistryProvider),
+}
+
+fn clean_credential(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Cloudflare TTL: 1 means "automatic", otherwise 60..=86400.
+fn cloudflare_ttl(ttl: Option<u64>) -> u64 {
+    match ttl {
+        Some(1) => 1,
+        Some(ttl) => ttl.clamp(60, 86_400),
+        None => 60,
+    }
+}
+
+/// AliDNS TTL floor is 600 on standard plans; clamp into the
+/// documented range instead of letting the API reject creation.
+fn alidns_ttl(ttl: Option<u64>) -> u64 {
+    ttl.unwrap_or(600).clamp(600, 86_400)
 }
 
 impl DnsProvider {
@@ -57,11 +87,14 @@ impl DnsProvider {
                 ttl,
             } => Self::Cloudflare(CloudflareDnsProvider {
                 client,
-                api_token,
-                api_key,
-                api_email,
-                zone_id,
-                zone_name,
+                // Trim and drop empties: Some("") must not block
+                // the key+email fallback or become an empty zone
+                // lookup.
+                api_token: clean_credential(api_token),
+                api_key: clean_credential(api_key),
+                api_email: clean_credential(api_email),
+                zone_id: clean_credential(zone_id),
+                zone_name: clean_credential(zone_name),
                 ttl,
             }),
             DnsProviderConfig::AliDns {
@@ -69,13 +102,20 @@ impl DnsProvider {
                 access_key_secret,
                 zone_name,
                 ttl,
-            } => Self::AliDns(AliDnsProvider {
-                client,
-                access_key_id,
-                access_key_secret,
-                zone_name,
-                ttl,
-            }),
+            } => {
+                let access_key_id = access_key_id.trim().to_string();
+                let access_key_secret = access_key_secret.trim().to_string();
+                if access_key_id.is_empty() || access_key_secret.is_empty() {
+                    bail!("AliDNS dns-01 requires non-empty access_key_id and access_key_secret");
+                }
+                Self::AliDns(AliDnsProvider {
+                    client,
+                    access_key_id,
+                    access_key_secret,
+                    zone_name: clean_credential(zone_name),
+                    ttl,
+                })
+            }
             DnsProviderConfig::Registry {
                 name,
                 env,
@@ -111,8 +151,20 @@ impl DnsProvider {
 
     pub(super) async fn delete_record(&self, handle: DnsRecordHandle) -> anyhow::Result<()> {
         match (self, handle) {
-            (Self::Cloudflare(provider), DnsRecordHandle::Cloudflare { zone_id, record_id }) => {
-                provider.delete_record(&zone_id, &record_id).await
+            (
+                Self::Cloudflare(provider),
+                DnsRecordHandle::Cloudflare {
+                    zone_id,
+                    record_id,
+                    adopted,
+                },
+            ) => {
+                if adopted {
+                    tracing::debug!("leaving adopted pre-existing Cloudflare TXT record in place");
+                    Ok(())
+                } else {
+                    provider.delete_record(&zone_id, &record_id).await
+                }
             }
             (Self::AliDns(provider), DnsRecordHandle::AliDns { record_id }) => {
                 provider.delete_record(&record_id).await
@@ -125,7 +177,7 @@ impl DnsProvider {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct CloudflareDnsProvider {
     client: Client,
     api_token: Option<String>,
@@ -134,6 +186,15 @@ pub(super) struct CloudflareDnsProvider {
     zone_id: Option<String>,
     zone_name: Option<String>,
     ttl: Option<u64>,
+}
+
+impl std::fmt::Debug for CloudflareDnsProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudflareDnsProvider")
+            .field("credentials", &"<redacted>")
+            .field("zone_name", &self.zone_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CloudflareDnsProvider {
@@ -153,7 +214,7 @@ impl CloudflareDnsProvider {
                         "type": "TXT",
                         "name": record.fqdn.trim_end_matches('.'),
                         "content": record.value,
-                        "ttl": self.ttl.unwrap_or(60).max(1),
+                        "ttl": cloudflare_ttl(self.ttl),
                     })),
                 "create DNS record",
             )
@@ -166,13 +227,18 @@ impl CloudflareDnsProvider {
                     .find_existing_txt_record_id(&zone_id, record)
                     .await?
                     .ok_or(error)?;
-                return Ok(DnsRecordHandle::Cloudflare { zone_id, record_id });
+                return Ok(DnsRecordHandle::Cloudflare {
+                    zone_id,
+                    record_id,
+                    adopted: true,
+                });
             }
             Err(error) => return Err(error),
         };
         Ok(DnsRecordHandle::Cloudflare {
             zone_id,
             record_id: response.id,
+            adopted: false,
         })
     }
 
@@ -181,26 +247,38 @@ impl CloudflareDnsProvider {
         zone_id: &str,
         record: &DnsChallengeRecord,
     ) -> anyhow::Result<Option<String>> {
-        let records: Vec<CloudflareDnsRecordDetail> = self
-            .cloudflare_json(
-                self.client
-                    .get(format!(
-                        "{CLOUDFLARE_API_BASE}/zones/{}/dns_records",
-                        encode_path_segment(zone_id)
-                    ))
-                    .query(&[
-                        ("type", "TXT"),
-                        ("name", record.fqdn.trim_end_matches('.')),
-                        ("page", "1"),
-                        ("per_page", "100"),
-                    ]),
-                "lookup DNS record",
-            )
-            .await?;
-        Ok(records
-            .into_iter()
-            .find(|item| item.content == record.value)
-            .map(|item| item.id))
+        // Paginate: >100 same-name TXT records must not hide
+        // the existing record from duplicate adoption.
+        for page in 1..=100u32 {
+            let page_text = page.to_string();
+            let records: Vec<CloudflareDnsRecordDetail> = self
+                .cloudflare_json(
+                    self.client
+                        .get(format!(
+                            "{CLOUDFLARE_API_BASE}/zones/{}/dns_records",
+                            encode_path_segment(zone_id)
+                        ))
+                        .query(&[
+                            ("type", "TXT"),
+                            ("name", record.fqdn.trim_end_matches('.')),
+                            ("page", page_text.as_str()),
+                            ("per_page", "100"),
+                        ]),
+                    "lookup DNS record",
+                )
+                .await?;
+            let count = records.len();
+            if let Some(item) = records
+                .into_iter()
+                .find(|item| item.content == record.value)
+            {
+                return Ok(Some(item.id));
+            }
+            if count < 100 {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     async fn delete_record(&self, zone_id: &str, record_id: &str) -> anyhow::Result<()> {
@@ -224,7 +302,7 @@ impl CloudflareDnsProvider {
 
         let mut candidates = Vec::new();
         if let Some(zone_name) = &self.zone_name {
-            candidates.push(zone_name.clone());
+            candidates.push(zone_name.trim().trim_end_matches('.').to_ascii_lowercase());
         }
         for candidate in zone_candidates_from_name(fqdn) {
             if !candidates
@@ -325,13 +403,22 @@ fn is_cloudflare_duplicate_record_error(error: &anyhow::Error) -> bool {
     message.contains("81058") || message.contains("An identical record already exists")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct AliDnsProvider {
     client: Client,
     access_key_id: String,
     access_key_secret: String,
     zone_name: Option<String>,
     ttl: Option<u64>,
+}
+
+impl std::fmt::Debug for AliDnsProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AliDnsProvider")
+            .field("credentials", &"<redacted>")
+            .field("zone_name", &self.zone_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AliDnsProvider {
@@ -349,7 +436,7 @@ impl AliDnsProvider {
                     ("RR", rr),
                     ("Type", "TXT".to_string()),
                     ("Value", record.value.clone()),
-                    ("TTL", self.ttl.unwrap_or(600).to_string()),
+                    ("TTL", alidns_ttl(self.ttl).to_string()),
                 ],
             )
             .await?;
@@ -548,9 +635,45 @@ fn alidns_signature(secret: &str, string_to_sign: &str) -> anyhow::Result<String
 }
 
 fn next_alidns_nonce() -> String {
+    // Random suffix so a restart in the same second cannot
+    // replay a previous nonce (counter alone restarts at 1).
+    // RandomState keys are per-process random: hashing the
+    // counter/time/pid under them gives an unpredictable
+    // suffix without a new dependency.
+    let random = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(unix_now());
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(NEXT_ALIDNS_NONCE.load(Ordering::Relaxed));
+        hasher.finish()
+    };
     format!(
-        "rsnode-{}-{}",
+        "rsnode-{}-{}-{}",
         unix_now(),
-        NEXT_ALIDNS_NONCE.fetch_add(1, Ordering::Relaxed)
+        NEXT_ALIDNS_NONCE.fetch_add(1, Ordering::Relaxed),
+        random
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttl_clamps_and_credential_cleaning() {
+        assert_eq!(cloudflare_ttl(None), 60);
+        assert_eq!(cloudflare_ttl(Some(1)), 1);
+        assert_eq!(cloudflare_ttl(Some(30)), 60);
+        assert_eq!(cloudflare_ttl(Some(999_999)), 86_400);
+        assert_eq!(alidns_ttl(None), 600);
+        assert_eq!(alidns_ttl(Some(60)), 600);
+        assert_eq!(alidns_ttl(Some(999_999)), 86_400);
+        assert_eq!(clean_credential(Some("  ".into())), None);
+        assert_eq!(
+            clean_credential(Some(" token ".into())).as_deref(),
+            Some("token")
+        );
+    }
 }

@@ -30,8 +30,8 @@ dependencies = [
 
 [[package]]
 name = "aerion"
-version = "0.2.6"
-source = "git+https://github.com/emmaforge/Rust-Aerion?rev=072b907f7052e9383802c6f19e62dc7c62cf5b11#072b907f7052e9383802c6f19e62dc7c62cf5b11"
+version = "0.2.5"
+source = "git+https://github.com/emmaforge/Rust-Aerion?rev=7f966d4d041c9dd410e4feac367cce9c25b3d795#7f966d4d041c9dd410e4feac367cce9c25b3d795"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -64,6 +64,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "regex",
+ "regex-syntax",
  "ring",
  "rustls",
  "rustls-pemfile",
@@ -3001,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "rsnode"
-version = "0.2.17"
+version = "0.2.16"
 dependencies = [
  "aerion",
  "anyhow",

@@ -11,7 +11,7 @@ RsNode 不在本地 toml 里写证书，全部证书行为由面板节点配置�
 | `file` / `path` | 使用面板给出的证书和私钥文件路径（节点机本机路径） |
 | `inline` / `pem` / `content` | 使用面板直接下发的 PEM 证书与私钥 |
 | `http` / `acme` / `letsencrypt` | Let's Encrypt HTTP-01 自动签发 |
-| `dns` | Let's Encrypt DNS-01 自动签发（Cloudflare、AliDNS） |
+| `dns` | Let's Encrypt DNS-01 自动签发（21 家 DNS 服务商，含 Cloudflare、AliDNS） |
 | `none` / `self_signed` | 本机生成自签证书（留空时同样按 `none` 处理） |
 
 ## HTTP-01
@@ -27,7 +27,7 @@ ACME 目录地址默认为 Let's Encrypt 生产环境（`https://acme-v02.api.le
 
 ## DNS-01
 
-面板把 `cert_mode` 配为 `dns`，并给出 DNS 提供商与凭据。适合 80 端口不可用、或需要泛域名证书（`*.example.com`）的场景。目前支持两个提供商：
+面板把 `cert_mode` 配为 `dns`，并给出 DNS 提供商与凭据。适合 80 端口不可用、或需要泛域名证书（`*.example.com`）的场景。共支持 21 家（xbnode 注册表）：`cloudflare`、`alidns`、`tencentcloud`、`route53`、`godaddy`、`namecheap`、`namesilo`、`digitalocean`、`linode`、`hetzner`、`gandi`、`porkbun`、`netlify`、`azure`、`googleclouddns`、`huaweicloud`、`bunny`、`duckdns`、`ovh`、`vultr`、`desec`。凭据通过面板的 `dns_env` 按各家惯用变量名传入（例如 `TENCENTCLOUD_SECRET_ID`/`TENCENTCLOUD_SECRET_KEY`、`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`、`DO_AUTH_TOKEN`、`HETZNER_API_TOKEN`、`PORKBUN_API_KEY`/`PORKBUN_API_SECRET_KEY`、`DUCKDNS_TOKEN`）；只读显式传入的密钥，不走云厂商的环境凭据链。Cloudflare 与阿里云另外支持下面的专用字段。
 
 ### Cloudflare
 

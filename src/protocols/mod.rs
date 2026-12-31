@@ -34,6 +34,15 @@ pub enum ProtocolKind {
 impl ProtocolKind {
     pub fn parse(name: &str) -> Option<Self> {
         let name = name.trim();
+        // Only letters/digits/-/_ are legitimate spellings:
+        // "v.l.e.s.s" must not silently become vless.
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        {
+            return None;
+        }
         let normalized = name
             .chars()
             .filter(|ch| ch.is_ascii_alphanumeric())
@@ -96,39 +105,6 @@ impl ProtocolKind {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ProtocolKind;
-
-    #[test]
-    fn parses_common_protocol_aliases() {
-        assert_eq!(ProtocolKind::parse("flux"), Some(ProtocolKind::Flux));
-        assert_eq!(ProtocolKind::parse(" Flux "), Some(ProtocolKind::Flux));
-        assert_eq!(ProtocolKind::parse("mieru"), Some(ProtocolKind::Mieru));
-        assert_eq!(ProtocolKind::parse(" Sudoku "), Some(ProtocolKind::Sudoku));
-        assert_eq!(ProtocolKind::parse("naive"), Some(ProtocolKind::Naive));
-        assert_eq!(ProtocolKind::parse("hy2"), Some(ProtocolKind::Hysteria));
-        assert_eq!(
-            ProtocolKind::parse("hysteria"),
-            Some(ProtocolKind::Hysteria)
-        );
-        assert_eq!(ProtocolKind::parse("hy1"), Some(ProtocolKind::Hysteria));
-        assert_eq!(ProtocolKind::parse("socks"), Some(ProtocolKind::Socks));
-        assert_eq!(ProtocolKind::parse("socks5"), Some(ProtocolKind::Socks));
-        assert_eq!(ProtocolKind::parse("http"), Some(ProtocolKind::Http));
-        assert_eq!(ProtocolKind::parse("ss"), Some(ProtocolKind::Shadowsocks));
-        assert_eq!(ProtocolKind::parse("tuic"), Some(ProtocolKind::Tuic));
-        assert_eq!(
-            ProtocolKind::parse("shadowsocks-2022"),
-            Some(ProtocolKind::Shadowsocks)
-        );
-        assert_eq!(
-            ProtocolKind::parse("ss2022"),
-            Some(ProtocolKind::Shadowsocks)
-        );
-    }
-}
-
 pub enum ProtocolController {
     Aerion(Arc<aerion::ServerController>),
 }
@@ -166,6 +142,15 @@ impl ProtocolController {
     pub async fn replace_users(&self, users: &[PanelUser]) -> anyhow::Result<()> {
         match self {
             Self::Aerion(server) => server.replace_users(users).await,
+        }
+    }
+
+    /// Prompt quota cutoff ahead of `replace_users` (see
+    /// `ServerController::revoke_cutoff`): does not wait behind
+    /// a config apply's geo/ACME work.
+    pub async fn revoke_cutoff(&self, previous_users: &[PanelUser], users: &[PanelUser]) {
+        match self {
+            Self::Aerion(server) => server.revoke_cutoff(previous_users, users).await,
         }
     }
 
@@ -227,5 +212,38 @@ impl ProtocolController {
         match self {
             Self::Aerion(server) => server.listener_running().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProtocolKind;
+
+    #[test]
+    fn parses_common_protocol_aliases() {
+        assert_eq!(ProtocolKind::parse("flux"), Some(ProtocolKind::Flux));
+        assert_eq!(ProtocolKind::parse(" Flux "), Some(ProtocolKind::Flux));
+        assert_eq!(ProtocolKind::parse("mieru"), Some(ProtocolKind::Mieru));
+        assert_eq!(ProtocolKind::parse(" Sudoku "), Some(ProtocolKind::Sudoku));
+        assert_eq!(ProtocolKind::parse("naive"), Some(ProtocolKind::Naive));
+        assert_eq!(ProtocolKind::parse("hy2"), Some(ProtocolKind::Hysteria));
+        assert_eq!(
+            ProtocolKind::parse("hysteria"),
+            Some(ProtocolKind::Hysteria)
+        );
+        assert_eq!(ProtocolKind::parse("hy1"), Some(ProtocolKind::Hysteria));
+        assert_eq!(ProtocolKind::parse("socks"), Some(ProtocolKind::Socks));
+        assert_eq!(ProtocolKind::parse("socks5"), Some(ProtocolKind::Socks));
+        assert_eq!(ProtocolKind::parse("http"), Some(ProtocolKind::Http));
+        assert_eq!(ProtocolKind::parse("ss"), Some(ProtocolKind::Shadowsocks));
+        assert_eq!(ProtocolKind::parse("tuic"), Some(ProtocolKind::Tuic));
+        assert_eq!(
+            ProtocolKind::parse("shadowsocks-2022"),
+            Some(ProtocolKind::Shadowsocks)
+        );
+        assert_eq!(
+            ProtocolKind::parse("ss2022"),
+            Some(ProtocolKind::Shadowsocks)
+        );
     }
 }

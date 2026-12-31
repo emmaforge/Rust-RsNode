@@ -7,7 +7,7 @@ use tracing::warn;
 
 use crate::acme;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TlsMaterialSource {
     Files {
         cert_path: PathBuf,
@@ -32,10 +32,56 @@ pub enum TlsMaterialSource {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum EchConfigSource {
     Files { key_path: PathBuf },
     Inline { key: Vec<u8> },
+}
+
+impl std::fmt::Debug for TlsMaterialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Files {
+                cert_path,
+                key_path,
+            } => f
+                .debug_struct("Files")
+                .field("cert_path", cert_path)
+                .field("key_path", key_path)
+                .finish(),
+            Self::Inline { .. } => {
+                f.write_str("Inline { cert_pem: <redacted>, key_pem: <redacted> }")
+            }
+            Self::SelfSigned {
+                subject_alt_names,
+                persist_dir,
+            } => f
+                .debug_struct("SelfSigned")
+                .field("subject_alt_names", subject_alt_names)
+                .field("persist_dir", persist_dir)
+                .finish(),
+            Self::Acme {
+                cert_path,
+                key_path,
+                ..
+            } => f
+                .debug_struct("Acme")
+                .field("cert_path", cert_path)
+                .field("key_path", key_path)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl std::fmt::Debug for EchConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Files { key_path } => {
+                f.debug_struct("Files").field("key_path", key_path).finish()
+            }
+            Self::Inline { .. } => f.write_str("Inline { key: <redacted> }"),
+        }
+    }
 }
 
 pub(crate) async fn load_source_materials(
@@ -58,7 +104,17 @@ pub(crate) async fn load_source_materials(
                 .with_context(|| format!("read private key PEM {}", key_path.display()))?;
             Ok((cert_pem, key_pem))
         }
-        TlsMaterialSource::Inline { cert_pem, key_pem } => Ok((cert_pem.clone(), key_pem.clone())),
+        TlsMaterialSource::Inline { cert_pem, key_pem } => {
+            ensure!(
+                cert_pem.len() <= crate::file_read::MAX_CERT_BYTES,
+                "inline certificate PEM is too large"
+            );
+            ensure!(
+                key_pem.len() <= crate::file_read::MAX_KEY_BYTES,
+                "inline private key PEM is too large"
+            );
+            Ok((cert_pem.clone(), key_pem.clone()))
+        }
         TlsMaterialSource::SelfSigned {
             subject_alt_names,
             persist_dir,
@@ -104,6 +160,17 @@ async fn load_or_generate_self_signed(
     subject_alt_names: &[String],
     persist_dir: &PathBuf,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    // Serialize generation per process: concurrent builds for
+    // the same names must not interleave cert/key writes into a
+    // mismatched pair.
+    static GENERATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _generate_guard = GENERATE_LOCK.lock().await;
+    let subject_alt_names: Vec<String> = if subject_alt_names.is_empty() {
+        vec!["localhost".to_string()]
+    } else {
+        subject_alt_names.to_vec()
+    };
+    let subject_alt_names = &subject_alt_names;
     let cert_path = persist_dir.join("cert.pem");
     let key_path = persist_dir.join("key.pem");
     if let (Ok(cert_pem), Ok(key_pem)) = (
@@ -176,11 +243,17 @@ async fn persist_self_signed(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ =
-            tokio::fs::set_permissions(persist_dir, std::fs::Permissions::from_mode(0o700)).await;
+        // Do not chmod through a symlink onto some other dir.
+        if std::fs::symlink_metadata(persist_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+            let _ = tokio::fs::set_permissions(persist_dir, std::fs::Permissions::from_mode(0o700))
+                .await;
+        }
     }
-    acme::write_atomic(&persist_dir.join("cert.pem"), cert_pem).await?;
+    // Key first, then cert: a crash between leaves a stale cert
+    // that fails validation and regenerates, never a new cert
+    // paired with an old key silently accepted.
     acme::write_atomic(&persist_dir.join("key.pem"), key_pem).await?;
+    acme::write_atomic(&persist_dir.join("cert.pem"), cert_pem).await?;
     Ok(())
 }
 

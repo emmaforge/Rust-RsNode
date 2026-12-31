@@ -4,9 +4,15 @@
 //! APIs directly. Deliberate deviations (improvements) are noted
 //! per provider: no ambient credential chains (explicit keys only,
 //! so a compromised panel config cannot silently ride instance
-//! metadata), secrets never appear in error messages or URLs we
-//! control, and existing TXT values at the challenge name are
-//! always preserved (apex + wildcard orders share one name).
+//! metadata), secrets never appear in error messages, and
+//! existing TXT values at the challenge name are always preserved
+//! (apex + wildcard orders share one name). A few provider APIs
+//! (NameSilo, DuckDNS, AliDNS) only accept credentials in the
+//! query string; those URLs are never logged here, but provider
+//! or intermediary logs may still see them. Hetzner uses the
+//! Hetzner Cloud API (the standalone DNS Console API was shut
+//! down 2026-05-27): HETZNER_API_TOKEN must be a Cloud project
+//! API token, an old DNS Console token will not work.
 
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
@@ -126,7 +132,11 @@ pub(crate) const PROVIDERS: &[ProviderSpec] = &[
     ProviderSpec {
         canonical: "hetzner",
         aliases: &[],
-        env_keys: &["HETZNER_API_TOKEN", "HETZNER_DNS_API_TOKEN"],
+        env_keys: &[
+            "HETZNER_CLOUD_API_TOKEN",
+            "HETZNER_API_TOKEN",
+            "HETZNER_DNS_API_TOKEN",
+        ],
     },
     ProviderSpec {
         canonical: "gandi",
@@ -270,6 +280,9 @@ pub(super) struct TxtHandle {
     record_id: Option<String>,
     fqdn: String,
     value: String,
+    /// The value already existed before this issuance created
+    /// anything; cleanup must leave it in place.
+    adopted: bool,
 }
 
 impl TxtHandle {
@@ -279,8 +292,26 @@ impl TxtHandle {
             record_id,
             fqdn: record.fqdn.clone(),
             value: record.value.clone(),
+            adopted: false,
         }
     }
+
+    fn adopted(zone: String, record_id: Option<String>, record: &DnsChallengeRecord) -> Self {
+        Self {
+            adopted: true,
+            ..Self::new(zone, record_id, record)
+        }
+    }
+}
+
+fn normalize_zone_name(zone: &str) -> String {
+    zone.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn zone_contains(zone: &str, fqdn: &str) -> bool {
+    let zone = normalize_zone_name(zone);
+    let fqdn = normalize_zone_name(fqdn);
+    fqdn == zone || fqdn.ends_with(&format!(".{zone}"))
 }
 
 /// Zone candidates to probe, longest first. An operator-supplied
@@ -310,28 +341,26 @@ fn pick_zone<'a>(fqdn: &str, zones: impl Iterator<Item = &'a str>) -> Option<Str
         .max_by_key(|zone| zone.len())
 }
 
-/// Like `pick_zone`, but a configured zone_name hint restricts the
-/// choice to that zone (panel operators set it when the account
-/// holds several suffix-matching zones).
+/// Like `pick_zone`, but a configured zone_name hint wins when it
+/// names a listed zone containing `fqdn` (panel operators set it
+/// when the account holds several suffix-matching zones). A hint
+/// that is unlisted or does not contain the record is ignored
+/// rather than wedging issuance: hint semantics are the same for
+/// every provider.
 fn pick_zone_hinted<'a>(
     fqdn: &str,
     hint: Option<&str>,
     zones: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    match hint.map(str::trim).filter(|hint| !hint.is_empty()) {
-        Some(hint) => {
-            let hint = hint.trim_end_matches('.').to_ascii_lowercase();
-            pick_zone(
-                fqdn,
-                zones.filter(|zone| {
-                    zone.trim()
-                        .trim_end_matches('.')
-                        .eq_ignore_ascii_case(&hint)
-                }),
-            )
+    let zones: Vec<&str> = zones.collect();
+    if let Some(hint) = hint.map(str::trim).filter(|hint| !hint.is_empty()) {
+        let hint = normalize_zone_name(hint);
+        if zone_contains(&hint, fqdn) && zones.iter().any(|zone| normalize_zone_name(zone) == hint)
+        {
+            return Some(hint);
         }
-        None => pick_zone(fqdn, zones),
     }
+    pick_zone(fqdn, zones.into_iter())
 }
 
 /// Relative record name; `@` at the apex.
@@ -353,26 +382,113 @@ fn clamp_ttl(ttl: u64, min: u64, max: u64) -> u64 {
     ttl.clamp(min, max)
 }
 
+/// Quote a TXT value as one or more DNS character-strings.
+/// Values longer than a single 255-byte string are split into
+/// quoted chunks (\"part1\" \"part2\") on char boundaries; the
+/// chunk budget leaves room for backslash escapes.
 fn quote_txt(value: &str) -> String {
-    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-        value.to_string()
-    } else {
-        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for ch in value.chars() {
+        let escaped = match ch {
+            '\\' => "\\\\".to_string(),
+            '"' => "\\\"".to_string(),
+            _ => ch.to_string(),
+        };
+        if current.len() + escaped.len() > 200 && !current.is_empty() {
+            chunks.push(format!("\"{current}\""));
+            current = String::new();
+        }
+        current.push_str(&escaped);
     }
+    chunks.push(format!("\"{current}\""));
+    chunks.join(" ")
 }
 
+/// Inverse of `quote_txt`: parse every quoted character-string
+/// and concatenate the unescaped contents, so a multi-string
+/// value round-trips instead of keeping its inner quotes.
+/// Unquoted values pass through unchanged.
 fn unquote_txt(value: &str) -> String {
     let value = value.trim();
-    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        value[1..value.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else {
-        value.to_string()
+    if !value.starts_with('"') {
+        return value.to_string();
     }
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                // Inside one character-string until its close.
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '\\' => {
+                            if let Some(escaped) = chars.next() {
+                                out.push(escaped);
+                            }
+                        }
+                        '"' => break,
+                        _ => out.push(inner),
+                    }
+                }
+            }
+            ' ' | '\t' => {}
+            // Trailing garbage after the quoted strings: keep the
+            // original rather than silently dropping data.
+            _ => return value.to_string(),
+        }
+    }
+    out
+}
+
+/// Split a TXT value into <=255-byte fragments for APIs that
+/// take an array of character-strings (Azure).
+fn txt_fragments(value: &str) -> Vec<String> {
+    let mut fragments = Vec::new();
+    let mut current = String::new();
+    for ch in value.chars() {
+        if current.len() + ch.len_utf8() > 255 && !current.is_empty() {
+            fragments.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() || fragments.is_empty() {
+        fragments.push(current);
+    }
+    fragments
 }
 
 /// Merge `value` into existing TXT values (unquoted comparison).
+/// Strict whole-set TXT parse: the field must be present, an
+/// array, and every entry a string. Whole-set replace providers
+/// rewrite the full set from what this returns, so a malformed
+/// entry silently dropped here would be DELETED at the provider
+/// on the next replace — parse failure must abort instead.
+fn parse_txt_values_strict(
+    provider: &str,
+    value: &Value,
+    field: &str,
+) -> anyhow::Result<Vec<String>> {
+    let items = value
+        .get(field)
+        .and_then(Value::as_array)
+        .with_context(|| {
+            format!(
+                "{provider} TXT response is missing the {field} array; refusing whole-set replace"
+            )
+        })?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str().map(unquote_txt).with_context(|| {
+                format!(
+                    "{provider} TXT {field} contains a non-string entry; refusing whole-set replace"
+                )
+            })
+        })
+        .collect()
+}
+
 fn merge_txt_values(existing: &[String], value: &str) -> Vec<String> {
     let mut merged: Vec<String> = existing.iter().map(|item| unquote_txt(item)).collect();
     if !merged.iter().any(|item| item == value) {
@@ -741,11 +857,26 @@ fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
 }
 
 /// Attribute value from a single XML element's opening tag text.
+/// The attribute name must match exactly: it has to start the text
+/// or follow whitespace, so looking up `Name` never reads the tail
+/// of `FriendlyName`.
 fn xml_attr(element: &str, attr: &str) -> Option<String> {
     let needle = format!("{attr}=\"");
-    let start = element.find(&needle)? + needle.len();
-    let end = element[start..].find('"')? + start;
-    Some(xml_unescape(&element[start..end]))
+    let mut rest = element;
+    loop {
+        let found = rest.find(&needle)?;
+        let boundary_ok = found == 0
+            || rest[..found]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_whitespace());
+        if boundary_ok {
+            let start = found + needle.len();
+            let end = rest[start..].find('"')? + start;
+            return Some(xml_unescape(&rest[start..end]));
+        }
+        rest = &rest[found + needle.len()..];
+    }
 }
 
 // ─── Tencent Cloud DNSPod (TC3-HMAC-SHA256) ────────────────────────
@@ -814,15 +945,27 @@ impl TencentProvider {
         let mut domains = Vec::new();
         let mut offset = 0u64;
         let mut _pages = 0u32;
+        // A permission-scoped credential may be denied the domain
+        // list yet allowed record operations on its own zone; a
+        // list failure therefore falls through to probing below
+        // instead of failing the order outright.
+        let mut list_error = None;
         loop {
             _pages += 1;
             anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
-            let response = self
+            let response = match self
                 .call(
                     "DescribeDomainList",
                     json!({ "Offset": offset, "Limit": 100 }),
                 )
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    list_error = Some(error);
+                    break;
+                }
+            };
             let list = response
                 .get("DomainList")
                 .and_then(Value::as_array)
@@ -837,22 +980,43 @@ impl TencentProvider {
             let total = response
                 .get("DomainCountInfo")
                 .and_then(|info| info.get("DomainTotal"))
-                .and_then(Value::as_u64)
-                .unwrap_or(count);
+                .and_then(Value::as_u64);
             offset += count;
-            if count == 0 || offset >= total {
+            // Without a reported total, a full page means there
+            // may be more; only a short page ends the list.
+            if count < 100 || total.is_some_and(|total| offset >= total) {
                 break;
             }
         }
-        if let Some(zone) = pick_zone(fqdn, domains.iter().map(String::as_str)) {
+        if list_error.is_none()
+            && let Some(zone) = pick_zone_hinted(
+                fqdn,
+                self.zone_name.as_deref(),
+                domains.iter().map(String::as_str),
+            )
+        {
             return Ok(zone);
         }
-        // Fall back to probing candidates (domain list may be
-        // permission-scoped); CreateRecord errors name the problem.
-        zone_candidates(fqdn, self.zone_name.as_deref())
-            .into_iter()
-            .next()
-            .with_context(|| format!("unable to resolve tencentcloud zone for {fqdn}"))
+        // Fall back to probing each candidate (domain list may be
+        // permission-scoped or empty): DescribeDomain succeeds
+        // only for a zone this account actually holds, so
+        // _acme-challenge.sub.example.com with only example.com in
+        // the account resolves to example.com instead of blindly
+        // taking the first candidate. A hint that does not contain
+        // the record is skipped.
+        let mut last_error = list_error;
+        for zone in zone_candidates(fqdn, self.zone_name.as_deref()) {
+            if !zone_contains(&zone, fqdn) {
+                continue;
+            }
+            match self.call("DescribeDomain", json!({ "Domain": zone })).await {
+                Ok(_) => return Ok(zone),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| anyhow::anyhow!("no tencentcloud zone candidate contains {fqdn}")))
+        .with_context(|| format!("unable to resolve tencentcloud zone for {fqdn}"))
     }
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
@@ -979,61 +1143,106 @@ impl Route53Provider {
     }
 
     async fn resolve_zone_id(&self, fqdn: &str) -> anyhow::Result<String> {
-        if let Some(zone_id) = &self.hosted_zone_id {
-            return Ok(zone_id
+        let explicit_id = self.hosted_zone_id.as_ref().map(|zone_id| {
+            zone_id
                 .trim()
                 .trim_start_matches("/hostedzone/")
-                .to_string());
-        }
-        let mut zones: Vec<(String, String)> = Vec::new();
-        let mut marker: Option<String> = None;
-        let mut _pages = 0u32;
-        loop {
-            _pages += 1;
-            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
-            let mut params = vec![("maxitems".to_string(), "100".to_string())];
-            if let Some(marker) = &marker {
-                params.push(("marker".to_string(), marker.clone()));
-            }
-            let (status, body) = self
-                .call(
-                    "ListHostedZones",
-                    Method::GET,
-                    "/2013-04-01/hostedzone",
-                    &params,
-                    None,
-                )
-                .await?;
-            self.ensure_ok("ListHostedZones", status, &body)?;
-            for block in xml_blocks(&body, "HostedZone") {
-                if let (Some(id), Some(name)) =
-                    (xml_tag_text(block, "Id"), xml_tag_text(block, "Name"))
-                {
-                    zones.push((id.trim_start_matches("/hostedzone/").to_string(), name));
+                .to_string()
+        });
+        // (id, name, is_private). A private hosted zone with the
+        // same name must never shadow the public zone: the CA
+        // resolves publicly, so a TXT written to the private zone
+        // is invisible to it.
+        let mut zones: Vec<(String, String, bool)> = Vec::new();
+        let list_result = async {
+            let mut marker: Option<String> = None;
+            let mut _pages = 0u32;
+            loop {
+                _pages += 1;
+                anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
+                let mut params = vec![("maxitems".to_string(), "100".to_string())];
+                if let Some(marker) = &marker {
+                    params.push(("marker".to_string(), marker.clone()));
+                }
+                let (status, body) = self
+                    .call(
+                        "ListHostedZones",
+                        Method::GET,
+                        "/2013-04-01/hostedzone",
+                        &params,
+                        None,
+                    )
+                    .await?;
+                self.ensure_ok("ListHostedZones", status, &body)?;
+                for block in xml_blocks(&body, "HostedZone") {
+                    if let (Some(id), Some(name)) =
+                        (xml_tag_text(block, "Id"), xml_tag_text(block, "Name"))
+                    {
+                        let is_private = xml_tag_text(block, "PrivateZone")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                        zones.push((
+                            id.trim_start_matches("/hostedzone/").to_string(),
+                            name,
+                            is_private,
+                        ));
+                    }
+                }
+                let truncated = xml_tag_text(&body, "IsTruncated")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                marker = xml_tag_text(&body, "NextMarker");
+                if !truncated || marker.is_none() {
+                    break;
                 }
             }
-            let truncated = xml_tag_text(&body, "IsTruncated")
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-            marker = xml_tag_text(&body, "NextMarker");
-            if !truncated || marker.is_none() {
-                break;
-            }
+            anyhow::Ok(())
         }
-        // Operator zone hint wins when it matches a listed zone.
-        if let Some(hint) = &self.zone_name
-            && let Some((id, _)) = zones.iter().find(|(_, name)| {
-                name.trim_end_matches('.')
-                    .eq_ignore_ascii_case(hint.trim().trim_end_matches('.'))
-            })
-        {
+        .await;
+        if let Err(error) = list_result {
+            // An explicitly configured zone id is still respected
+            // when listing is not permitted; without one there is
+            // nothing to resolve against.
+            if let Some(id) = explicit_id {
+                return Ok(id);
+            }
+            return Err(error);
+        }
+        if let Some(id) = &explicit_id {
+            if let Some((_, name, is_private)) = zones.iter().find(|(zone_id, _, _)| zone_id == id)
+            {
+                anyhow::ensure!(
+                    !is_private,
+                    "route53 hosted zone {id} is private; the CA cannot see its records"
+                );
+                anyhow::ensure!(
+                    zone_contains(name.trim_end_matches('.'), fqdn),
+                    "route53 hosted zone {id} ({name}) does not contain {fqdn}"
+                );
+            }
             return Ok(id.clone());
         }
-        let zone_name = pick_zone(fqdn, zones.iter().map(|(_, name)| name.as_str()))
-            .with_context(|| format!("unable to resolve route53 hosted zone for {fqdn}"))?;
-        zones
+        let public: Vec<&(String, String, bool)> = zones
             .iter()
-            .find(|(_, name)| name.trim_end_matches('.').eq_ignore_ascii_case(&zone_name))
-            .map(|(id, _)| id.clone())
+            .filter(|(_, _, is_private)| !is_private)
+            .collect();
+        let Some(zone_name) = pick_zone_hinted(
+            fqdn,
+            self.zone_name.as_deref(),
+            public.iter().map(|(_, name, _)| name.as_str()),
+        ) else {
+            if zones.iter().any(|(_, name, is_private)| {
+                *is_private && zone_contains(name.trim_end_matches('.'), fqdn)
+            }) {
+                bail!(
+                    "route53 zone for {fqdn} exists only as a private hosted zone; \
+                     the CA cannot see its records"
+                );
+            }
+            bail!("unable to resolve route53 hosted zone for {fqdn}");
+        };
+        public
+            .iter()
+            .find(|(_, name, _)| name.trim_end_matches('.').eq_ignore_ascii_case(&zone_name))
+            .map(|(id, _, _)| id.clone())
             .with_context(|| format!("unable to resolve route53 hosted zone for {fqdn}"))
     }
 
@@ -1061,15 +1270,35 @@ impl Route53Provider {
             let set_name = xml_tag_text(block, "Name").unwrap_or_default();
             let set_type = xml_tag_text(block, "Type").unwrap_or_default();
             if set_name.eq_ignore_ascii_case(&name) && set_type == "TXT" {
-                let ttl = xml_tag_text(block, "TTL").and_then(|ttl| ttl.parse().ok());
-                return Ok((
-                    xml_blocks(block, "ResourceRecord")
-                        .iter()
-                        .filter_map(|record| xml_tag_text(record, "Value"))
-                        .map(|value| unquote_txt(&value))
-                        .collect(),
-                    ttl,
-                ));
+                // Whole-set replace: a record without Value, a
+                // missing/unparseable TTL, or an alias set must
+                // abort, never be dropped/reset/overwritten.
+                ensure!(
+                    !block.contains("<AliasTarget"),
+                    "route53 TXT set for {fqdn} is an alias; refusing whole-set replace"
+                );
+                let ttl = xml_tag_text(block, "TTL")
+                    .and_then(|ttl| ttl.parse::<u64>().ok())
+                    .with_context(|| {
+                        format!(
+                            "route53 TXT set for {fqdn} has no parseable TTL; refusing whole-set replace"
+                        )
+                    })?;
+                let records = xml_blocks(block, "ResourceRecord");
+                ensure!(
+                    !records.is_empty(),
+                    "route53 TXT set for {fqdn} has no records; refusing whole-set replace"
+                );
+                let mut values = Vec::with_capacity(records.len());
+                for record in &records {
+                    let value = xml_tag_text(record, "Value").with_context(|| {
+                        format!(
+                            "route53 TXT record for {fqdn} has no Value; refusing whole-set replace"
+                        )
+                    })?;
+                    values.push(unquote_txt(&value));
+                }
+                return Ok((values, Some(ttl)));
             }
         }
         Ok((Vec::new(), None))
@@ -1117,9 +1346,15 @@ impl Route53Provider {
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let zone_id = self.resolve_zone_id(&record.fqdn).await?;
-        let (existing, _) = self.existing_values(&zone_id, &record.fqdn).await?;
+        let (existing, existing_ttl) = self.existing_values(&zone_id, &record.fqdn).await?;
+        if existing.iter().any(|value| value == &record.value) {
+            return Ok(TxtHandle::adopted(zone_id, None, record));
+        }
         let values = merge_txt_values(&existing, &record.value);
-        self.change(&zone_id, "UPSERT", &record.fqdn, &values, None)
+        // UPSERT replaces the whole set: keep the existing set's
+        // TTL instead of resetting an operator-set TTL to the
+        // provider default on every renewal.
+        self.change(&zone_id, "UPSERT", &record.fqdn, &values, existing_ttl)
             .await?;
         Ok(TxtHandle::new(zone_id, None, record))
     }
@@ -1139,8 +1374,16 @@ impl Route53Provider {
                 .await?;
             }
         } else {
-            self.change(&handle.zone, "UPSERT", &handle.fqdn, &remaining, None)
-                .await?;
+            // Same TTL preservation as create: removing our value
+            // must not reset the remaining set's TTL.
+            self.change(
+                &handle.zone,
+                "UPSERT",
+                &handle.fqdn,
+                &remaining,
+                existing_ttl,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1157,11 +1400,12 @@ pub(super) struct GodaddyProvider {
 }
 
 impl GodaddyProvider {
-    async fn existing(
-        &self,
-        zone: &str,
-        relative: &str,
-    ) -> anyhow::Result<Option<Vec<(String, u64)>>> {
+    /// Existing TXT records as raw JSON objects. Replace writes
+    /// the whole rrset back, so records are carried verbatim:
+    /// an entry with a missing/non-string `data`, a missing
+    /// `ttl`, or extra fields must survive the rewrite instead
+    /// of being silently dropped or having its TTL reset.
+    async fn existing(&self, zone: &str, relative: &str) -> anyhow::Result<Option<Vec<Value>>> {
         let (status, value) = send_json(
             "godaddy",
             "list TXT records",
@@ -1176,34 +1420,55 @@ impl GodaddyProvider {
         )
         .await?;
         if status == StatusCode::NOT_FOUND {
-            return Ok(None);
+            // No TXT rrset yet is also a 404; only a missing domain
+            // means this candidate zone is wrong. Without the domain
+            // check the first-ever TXT creation could never proceed.
+            let (domain_status, domain_value) = send_json(
+                "godaddy",
+                "get domain",
+                self.client
+                    .get(format!(
+                        "{}/v1/domains/{}",
+                        self.base.trim_end_matches('/'),
+                        encode_segment(zone),
+                    ))
+                    .header("Authorization", format!("sso-key {}", self.api_token)),
+            )
+            .await?;
+            if domain_status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            ensure_success("godaddy", "get domain", domain_status, &domain_value)?;
+            return Ok(Some(Vec::new()));
         }
         ensure_success("godaddy", "list TXT records", status, &value)?;
-        let records = value
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let data = item.get("data")?.as_str()?.to_string();
-                        let ttl = item.get("ttl").and_then(Value::as_u64).unwrap_or(600);
-                        Some((data, ttl))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A non-array success body is a shape we cannot round-trip;
+        // fail instead of treating it as "no records" and letting
+        // the whole-set replace delete whatever is really there.
+        let records = value.as_array().cloned().with_context(|| {
+            format!("godaddy list TXT records for {relative}.{zone} returned an unexpected shape")
+        })?;
         Ok(Some(records))
     }
 
-    async fn replace(
-        &self,
-        zone: &str,
-        relative: &str,
-        records: &[(String, u64)],
-    ) -> anyhow::Result<()> {
+    async fn replace(&self, zone: &str, relative: &str, records: &[Value]) -> anyhow::Result<()> {
+        // Well-formed entries go back in the PUT shape ({data,
+        // ttl}; the GET response's name/type are addressed by the
+        // path). Abnormal entries (missing/non-string data,
+        // missing/non-integer ttl) go back verbatim: if the API
+        // rejects them the error surfaces instead of the record
+        // being silently deleted or its TTL rewritten.
         let body: Vec<Value> = records
             .iter()
-            .map(|(data, ttl)| json!({ "data": data, "ttl": ttl }))
+            .map(|item| {
+                match (
+                    item.get("data").and_then(Value::as_str),
+                    item.get("ttl").and_then(Value::as_u64),
+                ) {
+                    (Some(data), Some(ttl)) => json!({ "data": data, "ttl": ttl }),
+                    _ => item.clone(),
+                }
+            })
             .collect();
         let (status, value) = send_json(
             "godaddy",
@@ -1224,14 +1489,23 @@ impl GodaddyProvider {
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
-            let relative = relative_name(&record.fqdn, &zone)?;
+            let Ok(relative) = relative_name(&record.fqdn, &zone) else {
+                continue;
+            };
             let Some(existing) = self.existing(&zone, &relative).await? else {
                 continue;
             };
-            let mut records = existing;
-            if !records.iter().any(|(data, _)| data == &record.value) {
-                records.push((record.value.clone(), clamp_ttl(self.ttl, 600, 604_800)));
+            if existing
+                .iter()
+                .any(|item| item.get("data").and_then(Value::as_str) == Some(&record.value))
+            {
+                return Ok(TxtHandle::adopted(zone, None, record));
             }
+            let mut records = existing;
+            records.push(json!({
+                "data": record.value,
+                "ttl": clamp_ttl(self.ttl, 600, 604_800),
+            }));
             self.replace(&zone, &relative, &records).await?;
             return Ok(TxtHandle::new(zone, None, record));
         }
@@ -1243,9 +1517,11 @@ impl GodaddyProvider {
         let Some(existing) = self.existing(&handle.zone, &relative).await? else {
             return Ok(());
         };
+        // Only our exact value is removed; entries without a
+        // string `data` are not ours and stay in the write-back.
         let remaining: Vec<_> = existing
             .into_iter()
-            .filter(|(data, _)| data != &handle.value)
+            .filter(|item| item.get("data").and_then(Value::as_str) != Some(&handle.value))
             .collect();
         if remaining.is_empty() {
             let (status, value) = send_json(
@@ -1280,6 +1556,10 @@ struct NamecheapHost {
     address: String,
     ttl: u64,
     mx_pref: Option<String>,
+    /// Attributes beyond the modeled fields (IsActive, FriendlyName,
+    /// ...) preserved verbatim so a whole-zone rewrite does not
+    /// silently reactivate disabled records or drop metadata.
+    extra_attrs: Vec<(String, String)>,
 }
 
 pub(super) struct NamecheapProvider {
@@ -1287,15 +1567,48 @@ pub(super) struct NamecheapProvider {
     api_key: String,
     api_user: String,
     client_ip: Option<String>,
+    detected_client_ip: Mutex<Option<String>>,
     endpoint: String,
     zone_name: Option<String>,
     ttl: u64,
+}
+
+/// Per-zone lock serializing Namecheap's whole-zone read-modify-write
+/// within this process: two concurrent challenges for one zone (apex
+/// and wildcard, or two orders) must not clobber each other's TXT when
+/// setHosts replaces the entire zone. Cross-process / cross-node
+/// writers cannot be locked (the API has no compare-and-swap); the
+/// verify-after-write retry in create/delete narrows that window and
+/// propagation checks catch the rest.
+fn namecheap_zone_lock(zone: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let key = zone.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, std::sync::Arc::downgrade(&lock));
+    lock
 }
 
 impl NamecheapProvider {
     async fn client_ip(&self) -> anyhow::Result<String> {
         if let Some(ip) = &self.client_ip {
             return Ok(ip.clone());
+        }
+        if let Some(ip) = self
+            .detected_client_ip
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return Ok(ip);
         }
         // Namecheap requires the whitelisted caller IPv4 on every
         // call; auto-detect when the panel did not supply it.
@@ -1314,6 +1627,10 @@ impl NamecheapProvider {
             ip.parse::<std::net::Ipv4Addr>().is_ok(),
             "namecheap client IP detection returned a non-IPv4 address; set NAMECHEAP_CLIENT_IP in dns_env"
         );
+        *self
+            .detected_client_ip
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ip.clone());
         Ok(ip)
     }
 
@@ -1360,13 +1677,31 @@ impl NamecheapProvider {
     }
 
     fn split_zone(zone: &str) -> anyhow::Result<(String, String)> {
-        let (sld, tld) = zone
-            .split_once('.')
-            .with_context(|| format!("namecheap zone {zone} is not a registrable domain"))?;
+        // Namecheap's API addresses a zone by SLD + TLD of the
+        // registrable domain only; a delegated subdomain zone
+        // (sub.example.com) cannot be managed through it. Reject
+        // it explicitly instead of splitting it into the wrong
+        // SLD/TLD (sub + example.com) and failing obscurely at
+        // the API — the create loop then falls through to the
+        // registrable parent candidate. A three-label zone under
+        // a two-letter ccTLD is taken as a registrable domain
+        // with a multi-part suffix (example.co.uk, example.com.cn).
+        let zone = zone.trim().trim_end_matches('.');
+        let labels: Vec<&str> = zone.split('.').collect();
+        let registrable = labels.iter().all(|label| !label.is_empty())
+            && (labels.len() == 2 || (labels.len() == 3 && labels[2].len() == 2));
+        anyhow::ensure!(
+            registrable,
+            "namecheap zone {zone} is not a registrable domain; \
+             Namecheap only supports the registrable domain (SLD/TLD), \
+             not a delegated subdomain zone — configure the registrable \
+             domain as the zone name"
+        );
+        let (sld, tld) = zone.split_once('.').expect("registrable zone has a dot");
         Ok((sld.to_string(), tld.to_string()))
     }
 
-    async fn get_hosts(&self, zone: &str) -> anyhow::Result<Vec<NamecheapHost>> {
+    async fn get_hosts(&self, zone: &str) -> anyhow::Result<(Vec<NamecheapHost>, Option<String>)> {
         let (sld, tld) = Self::split_zone(zone)?;
         let body = self
             .call(
@@ -1374,16 +1709,32 @@ impl NamecheapProvider {
                 &[("SLD".to_string(), sld), ("TLD".to_string(), tld)],
             )
             .await?;
-        Ok(parse_namecheap_hosts(&body))
+        Ok((
+            parse_namecheap_hosts(&body)?,
+            parse_namecheap_email_type(&body),
+        ))
     }
 
-    async fn set_hosts(&self, zone: &str, hosts: &[NamecheapHost]) -> anyhow::Result<()> {
+    async fn set_hosts(
+        &self,
+        zone: &str,
+        hosts: &[NamecheapHost],
+        email_type: Option<&str>,
+    ) -> anyhow::Result<()> {
         let (sld, tld) = Self::split_zone(zone)?;
         let mut params = vec![("SLD".to_string(), sld), ("TLD".to_string(), tld)];
-        // Preserve mail routing: domains with MX records must keep
-        // EmailType=MX or setHosts switches them to forwarding.
-        if hosts.iter().any(|host| host.record_type == "MX") {
-            params.push(("EmailType".to_string(), "MX".to_string()));
+        // Round-trip the zone's mail mode exactly: dropping EmailType
+        // (or forcing MX) switches forwarding/MXE zones on rewrite.
+        // Fall back to MX only when MX records exist and the mode was
+        // not reported.
+        let email_type = email_type.map(str::to_string).or_else(|| {
+            hosts
+                .iter()
+                .any(|host| host.record_type == "MX")
+                .then(|| "MX".to_string())
+        });
+        if let Some(email_type) = email_type {
+            params.push(("EmailType".to_string(), email_type));
         }
         for (index, host) in hosts.iter().enumerate() {
             let n = index + 1;
@@ -1394,6 +1745,9 @@ impl NamecheapProvider {
             if let Some(mx_pref) = &host.mx_pref {
                 params.push((format!("MXPref{n}"), mx_pref.clone()));
             }
+            for (attr, value) in &host.extra_attrs {
+                params.push((format!("{attr}{n}"), value.clone()));
+            }
         }
         self.call("namecheap.domains.dns.setHosts", &params).await?;
         Ok(())
@@ -1402,26 +1756,59 @@ impl NamecheapProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut last_error = None;
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
-            let relative = relative_name(&record.fqdn, &zone)?;
-            match self.get_hosts(&zone).await {
-                Ok(mut hosts) => {
-                    if !hosts.iter().any(|host| {
-                        host.name.eq_ignore_ascii_case(&relative)
-                            && host.record_type == "TXT"
-                            && host.address == record.value
-                    }) {
+            let Ok(relative) = relative_name(&record.fqdn, &zone) else {
+                continue;
+            };
+            // Serialize the whole-zone read-modify-write per zone
+            // within this process.
+            let zone_lock = namecheap_zone_lock(&zone);
+            let _guard = zone_lock.lock().await;
+            let mut attempted_set = false;
+            // Bounded verify-after-write: if a writer outside this
+            // process replaced the zone between our get and set, the
+            // record is missing on re-read and we re-apply on top of
+            // the newest zone contents instead of silently losing it.
+            for _attempt in 0..3 {
+                match self.get_hosts(&zone).await {
+                    Ok((mut hosts, email_type)) => {
+                        if hosts.iter().any(|host| {
+                            host.name.eq_ignore_ascii_case(&relative)
+                                && host.record_type == "TXT"
+                                && host.address == record.value
+                        }) {
+                            return Ok(if attempted_set {
+                                TxtHandle::new(zone, None, record)
+                            } else {
+                                TxtHandle::adopted(zone, None, record)
+                            });
+                        }
                         hosts.push(NamecheapHost {
-                            name: relative,
+                            name: relative.clone(),
                             record_type: "TXT".to_string(),
                             address: record.value.clone(),
                             ttl: clamp_ttl(self.ttl, 60, 86_400),
                             mx_pref: None,
+                            extra_attrs: Vec::new(),
                         });
-                        self.set_hosts(&zone, &hosts).await?;
+                        match self.set_hosts(&zone, &hosts, email_type.as_deref()).await {
+                            Ok(()) => attempted_set = true,
+                            Err(error) => {
+                                last_error = Some(error);
+                                break;
+                            }
+                        }
                     }
-                    return Ok(TxtHandle::new(zone, None, record));
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
                 }
-                Err(error) => last_error = Some(error),
+            }
+            if attempted_set {
+                // Written but never confirmed (zone kept changing
+                // under us): hand back a normal handle so cleanup
+                // still runs; propagation checks / the CA decide.
+                return Ok(TxtHandle::new(zone, None, record));
             }
         }
         Err(last_error.unwrap_or_else(|| {
@@ -1431,46 +1818,134 @@ impl NamecheapProvider {
 
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
         let relative = relative_name(&handle.fqdn, &handle.zone)?;
-        let hosts = self.get_hosts(&handle.zone).await?;
-        let remaining: Vec<_> = hosts
-            .into_iter()
-            .filter(|host| {
-                !(host.name.eq_ignore_ascii_case(&relative)
+        let zone_lock = namecheap_zone_lock(&handle.zone);
+        let _guard = zone_lock.lock().await;
+        for _attempt in 0..3 {
+            let (hosts, email_type) = self.get_hosts(&handle.zone).await?;
+            if !hosts.iter().any(|host| {
+                host.name.eq_ignore_ascii_case(&relative)
                     && host.record_type == "TXT"
-                    && host.address == handle.value)
-            })
-            .collect();
-        self.set_hosts(&handle.zone, &remaining).await
+                    && host.address == handle.value
+            }) {
+                return Ok(());
+            }
+            let remaining: Vec<_> = hosts
+                .into_iter()
+                .filter(|host| {
+                    !(host.name.eq_ignore_ascii_case(&relative)
+                        && host.record_type == "TXT"
+                        && host.address == handle.value)
+                })
+                .collect();
+            self.set_hosts(&handle.zone, &remaining, email_type.as_deref())
+                .await?;
+        }
+        Ok(())
     }
 }
 
-fn parse_namecheap_hosts(xml: &str) -> Vec<NamecheapHost> {
+fn parse_namecheap_hosts(xml: &str) -> anyhow::Result<Vec<NamecheapHost>> {
     let mut hosts = Vec::new();
     let mut rest = xml;
     while let Some(start) = rest.find("<host ") {
         let element = &rest[start..];
-        let Some(end) = element.find("/>") else {
-            break;
+        // Find the self-closing `/>` outside attribute values: a
+        // value may itself contain `/>` (legal unescaped in XML),
+        // and cutting there would truncate the record and lose
+        // every host after it in the whole-zone rewrite.
+        let mut in_quotes = false;
+        let mut end = None;
+        let bytes = element.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' => in_quotes = !in_quotes,
+                b'/' if !in_quotes && bytes.get(index + 1) == Some(&b'>') => {
+                    end = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        let Some(end) = end else {
+            // Unterminated host element: the whole-zone rewrite
+            // must abort rather than drop this and every
+            // following host.
+            bail!(
+                "namecheap hosts response has an unterminated <host> element; refusing whole-zone rewrite"
+            );
         };
         let tag = &element[..end];
-        if let (Some(name), Some(record_type), Some(address)) = (
+        let (Some(name), Some(record_type), Some(address)) = (
             xml_attr(tag, "Name"),
             xml_attr(tag, "Type"),
             xml_attr(tag, "Address"),
-        ) {
+        ) else {
+            bail!(
+                "namecheap host element is missing Name/Type/Address; refusing whole-zone rewrite"
+            );
+        };
+        {
+            let extra_attrs = parse_xml_attrs(tag)
+                .into_iter()
+                .filter(|(attr, _)| {
+                    !matches!(
+                        attr.as_str(),
+                        "HostId" | "Name" | "Type" | "Address" | "TTL" | "MXPref"
+                    )
+                })
+                .collect();
+            let ttl = match xml_attr(tag, "TTL") {
+                Some(ttl) => ttl.parse().with_context(
+                    || "namecheap host TTL is not a number; refusing whole-zone rewrite",
+                )?,
+                None => 1800,
+            };
             hosts.push(NamecheapHost {
                 name,
                 record_type,
                 address,
-                ttl: xml_attr(tag, "TTL")
-                    .and_then(|ttl| ttl.parse().ok())
-                    .unwrap_or(1800),
+                ttl,
                 mx_pref: xml_attr(tag, "MXPref"),
+                extra_attrs,
             });
         }
         rest = &element[end + 2..];
     }
-    hosts
+    Ok(hosts)
+}
+
+fn parse_namecheap_email_type(xml: &str) -> Option<String> {
+    let start = xml.find("<DomainDNSGetHostsResult")?;
+    let tag = &xml[start..];
+    let end = tag.find('>')?;
+    xml_attr(&tag[..end], "EmailType")
+}
+
+/// All `key="value"` attributes in an XML opening tag.
+fn parse_xml_attrs(tag: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let mut rest = tag;
+    while let Some(eq) = rest.find("=\"") {
+        let key: String = rest[..eq]
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let after = &rest[eq + 2..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        if !key.is_empty() {
+            attrs.push((key, xml_unescape(&after[..end])));
+        }
+        rest = &after[end + 1..];
+    }
+    attrs
 }
 
 // ─── NameSilo (XML) ────────────────────────────────────────────────
@@ -1515,7 +1990,9 @@ impl NamesiloProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut last_error = None;
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
-            let relative = relative_name_empty_apex(&record.fqdn, &zone)?;
+            let Ok(relative) = relative_name_empty_apex(&record.fqdn, &zone) else {
+                continue;
+            };
             match self
                 .call("dnsListRecords", &[("domain".to_string(), zone.clone())])
                 .await
@@ -1600,13 +2077,19 @@ impl DigitalOceanProvider {
                     }
                 }
             }
-            match value
-                .pointer("/links/pages/next")
-                .and_then(Value::as_str)
-                .filter(|next| next.starts_with("https://"))
-            {
-                Some(next) => url = next.to_string(),
-                None => break,
+            match value.pointer("/links/pages/next").and_then(Value::as_str) {
+                // The bearer token rides on this request: only
+                // follow pagination links back to the configured
+                // API origin, never to an arbitrary https host.
+                Some(next) if !next.is_empty() => {
+                    let origin = self.base.trim_end_matches('/');
+                    ensure!(
+                        next == origin || next.starts_with(&format!("{origin}/")),
+                        "digitalocean pagination link left the API origin; refusing to follow it with credentials"
+                    );
+                    url = next.to_string();
+                }
+                _ => break,
             }
         }
         let zone = pick_zone_hinted(
@@ -1616,8 +2099,9 @@ impl DigitalOceanProvider {
         )
         .or_else(|| {
             self.zone_name
-                .clone()
-                .filter(|zone| relative_name(&record.fqdn, zone).is_ok())
+                .as_deref()
+                .map(normalize_zone_name)
+                .filter(|zone| zone_contains(zone, &record.fqdn))
         })
         .with_context(|| format!("unable to resolve digitalocean zone for {}", record.fqdn))?;
         let relative = relative_name(&record.fqdn, &zone)?;
@@ -1787,7 +2271,7 @@ impl LinodeProvider {
     }
 }
 
-// ─── Hetzner DNS ───────────────────────────────────────────────────
+// ─── Hetzner Cloud DNS ─────────────────────────────────────────────
 
 pub(super) struct HetznerProvider {
     client: Client,
@@ -1798,6 +2282,11 @@ pub(super) struct HetznerProvider {
 }
 
 impl HetznerProvider {
+    // Hetzner Cloud API (api.hetzner.cloud/v1). The standalone
+    // DNS Console API (dns.hetzner.com) was shut down 2026-05-27;
+    // the token must be a Cloud project API token sent as a
+    // bearer credential, TXT values are quoted character-strings,
+    // and RRSet names are relative ("@" at the apex).
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut zones: Vec<(String, String)> = Vec::new();
         let mut page = 1u64;
@@ -1810,10 +2299,10 @@ impl HetznerProvider {
                 "list zones",
                 self.client
                     .get(format!(
-                        "{}/zones?page={page}&per_page=100",
+                        "{}/zones?page={page}&per_page=50",
                         self.base.trim_end_matches('/')
                     ))
-                    .header("Auth-API-Token", &self.api_token),
+                    .bearer_auth(&self.api_token),
             )
             .await?;
             ensure_success("hetzner", "list zones", status, &value)?;
@@ -1844,52 +2333,115 @@ impl HetznerProvider {
         .with_context(|| format!("unable to resolve hetzner zone for {}", record.fqdn))?;
         let zone_id = zones
             .iter()
-            .find(|(_, name)| name.eq_ignore_ascii_case(&zone_name))
+            .find(|(_, name)| normalize_zone_name(name) == zone_name)
             .map(|(id, _)| id.clone())
             .context("hetzner zone disappeared during lookup")?;
         let relative = relative_name(&record.fqdn, &zone_name)?;
+        let handle_zone = format!("{zone_id}:{zone_name}");
+        // Existing RRSet? Adopt a pre-existing identical value;
+        // append to an existing set; create a fresh set otherwise.
         let (status, value) = send_json(
             "hetzner",
-            "create TXT record",
+            "get TXT rrset",
             self.client
-                .post(format!("{}/records", self.base.trim_end_matches('/')))
-                .header("Auth-API-Token", &self.api_token)
+                .get(format!(
+                    "{}/zones/{}/rrsets?name={}&type=TXT",
+                    self.base.trim_end_matches('/'),
+                    encode_segment(&zone_id),
+                    encode_segment(&relative),
+                ))
+                .bearer_auth(&self.api_token),
+        )
+        .await?;
+        ensure_success("hetzner", "get TXT rrset", status, &value)?;
+        let existing_rrset = value
+            .get("rrsets")
+            .and_then(Value::as_array)
+            .and_then(|sets| {
+                sets.iter().find(|set| {
+                    set.get("name").and_then(Value::as_str) == Some(relative.as_str())
+                        && set.get("type").and_then(Value::as_str) == Some("TXT")
+                })
+            });
+        if let Some(rrset) = existing_rrset {
+            let present = rrset
+                .get("records")
+                .and_then(Value::as_array)
+                .is_some_and(|records| {
+                    records.iter().any(|item| {
+                        item.get("value")
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| unquote_txt(value) == record.value)
+                    })
+                });
+            if present {
+                return Ok(TxtHandle::adopted(handle_zone, None, record));
+            }
+            let (status, value) = send_json(
+                "hetzner",
+                "add TXT record",
+                self.client
+                    .post(format!(
+                        "{}/zones/{}/rrsets/{}/TXT/actions/add_records",
+                        self.base.trim_end_matches('/'),
+                        encode_segment(&zone_id),
+                        encode_segment(&relative),
+                    ))
+                    .bearer_auth(&self.api_token)
+                    .json(&json!({
+                        "records": [{ "value": quote_txt(&record.value) }],
+                    })),
+            )
+            .await?;
+            ensure_success("hetzner", "add TXT record", status, &value)?;
+            return Ok(TxtHandle::new(handle_zone, None, record));
+        }
+        let (status, value) = send_json(
+            "hetzner",
+            "create TXT rrset",
+            self.client
+                .post(format!(
+                    "{}/zones/{}/rrsets",
+                    self.base.trim_end_matches('/'),
+                    encode_segment(&zone_id),
+                ))
+                .bearer_auth(&self.api_token)
                 .json(&json!({
-                    "zone_id": zone_id,
-                    "type": "TXT",
                     "name": relative,
-                    "value": record.value,
-                    "ttl": clamp_ttl(self.ttl, 60, 604_800),
+                    "type": "TXT",
+                    "ttl": clamp_ttl(self.ttl, 60, 2_147_483_647),
+                    "records": [{ "value": quote_txt(&record.value) }],
                 })),
         )
         .await?;
-        ensure_success("hetzner", "create TXT record", status, &value)?;
-        let record_id = value
-            .pointer("/record/id")
-            .and_then(json_id)
-            .context("hetzner create response did not include a record id")?;
-        Ok(TxtHandle::new(zone_name, Some(record_id), record))
+        ensure_success("hetzner", "create TXT rrset", status, &value)?;
+        Ok(TxtHandle::new(handle_zone, None, record))
     }
 
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
-        let record_id = handle
-            .record_id
-            .as_deref()
-            .context("hetzner handle is missing the record id")?;
+        let (zone_id, zone_name) = handle
+            .zone
+            .split_once(':')
+            .context("hetzner handle is missing the zone id")?;
+        let relative = relative_name(&handle.fqdn, zone_name)?;
         let (status, value) = send_json(
             "hetzner",
-            "delete TXT record",
+            "remove TXT record",
             self.client
-                .delete(format!(
-                    "{}/records/{}",
+                .post(format!(
+                    "{}/zones/{}/rrsets/{}/TXT/actions/remove_records",
                     self.base.trim_end_matches('/'),
-                    encode_segment(record_id),
+                    encode_segment(zone_id),
+                    encode_segment(&relative),
                 ))
-                .header("Auth-API-Token", &self.api_token),
+                .bearer_auth(&self.api_token)
+                .json(&json!({
+                    "records": [{ "value": quote_txt(&handle.value) }],
+                })),
         )
         .await?;
         if status != StatusCode::NOT_FOUND {
-            ensure_success("hetzner", "delete TXT record", status, &value)?;
+            ensure_success("hetzner", "remove TXT record", status, &value)?;
         }
         Ok(())
     }
@@ -1915,7 +2467,11 @@ impl GandiProvider {
         )
     }
 
-    async fn existing(&self, zone: &str, relative: &str) -> anyhow::Result<Vec<String>> {
+    async fn existing(
+        &self,
+        zone: &str,
+        relative: &str,
+    ) -> anyhow::Result<(Vec<String>, Option<u64>)> {
         let (status, value) = send_json(
             "gandi",
             "get TXT rrset",
@@ -1925,23 +2481,23 @@ impl GandiProvider {
         )
         .await?;
         if status == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         ensure_success("gandi", "get TXT rrset", status, &value)?;
-        Ok(value
-            .get("rrset_values")
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(unquote_txt)
-                    .collect()
-            })
-            .unwrap_or_default())
+        let values = parse_txt_values_strict("gandi", &value, "rrset_values")?;
+        let ttl = value.get("rrset_ttl").and_then(Value::as_u64);
+        Ok((values, ttl))
     }
 
-    async fn replace(&self, zone: &str, relative: &str, values: &[String]) -> anyhow::Result<()> {
+    async fn replace(
+        &self,
+        zone: &str,
+        relative: &str,
+        values: &[String],
+        ttl: Option<u64>,
+    ) -> anyhow::Result<()> {
+        // Gandi expects quoted TXT character-strings.
+        let quoted: Vec<String> = values.iter().map(|value| quote_txt(value)).collect();
         let (status, value) = send_json(
             "gandi",
             "replace TXT rrset",
@@ -1949,8 +2505,8 @@ impl GandiProvider {
                 .put(self.rrset_url(zone, relative))
                 .bearer_auth(&self.bearer_token)
                 .json(&json!({
-                    "rrset_ttl": clamp_ttl(self.ttl, 300, 2_592_000),
-                    "rrset_values": values,
+                    "rrset_ttl": clamp_ttl(ttl.unwrap_or(self.ttl), 300, 2_592_000),
+                    "rrset_values": quoted,
                 })),
         )
         .await?;
@@ -1959,6 +2515,9 @@ impl GandiProvider {
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
+            let Ok(relative) = relative_name(&record.fqdn, &zone) else {
+                continue;
+            };
             let (status, value) = send_json(
                 "gandi",
                 "get domain",
@@ -1975,10 +2534,13 @@ impl GandiProvider {
                 continue;
             }
             ensure_success("gandi", "get domain", status, &value)?;
-            let relative = relative_name(&record.fqdn, &zone)?;
-            let existing = self.existing(&zone, &relative).await?;
+            let (existing, existing_ttl) = self.existing(&zone, &relative).await?;
+            if existing.iter().any(|value| value == &record.value) {
+                return Ok(TxtHandle::adopted(zone, None, record));
+            }
             let values = merge_txt_values(&existing, &record.value);
-            self.replace(&zone, &relative, &values).await?;
+            self.replace(&zone, &relative, &values, existing_ttl)
+                .await?;
             return Ok(TxtHandle::new(zone, None, record));
         }
         bail!("unable to resolve gandi zone for {}", record.fqdn)
@@ -1986,7 +2548,7 @@ impl GandiProvider {
 
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
         let relative = relative_name(&handle.fqdn, &handle.zone)?;
-        let existing = self.existing(&handle.zone, &relative).await?;
+        let (existing, existing_ttl) = self.existing(&handle.zone, &relative).await?;
         let remaining = remove_txt_value(&existing, &handle.value);
         if remaining.is_empty() {
             let (status, value) = send_json(
@@ -2002,7 +2564,8 @@ impl GandiProvider {
             }
             Ok(())
         } else {
-            self.replace(&handle.zone, &relative, &remaining).await
+            self.replace(&handle.zone, &relative, &remaining, existing_ttl)
+                .await
         }
     }
 }
@@ -2057,7 +2620,9 @@ impl PorkbunProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let mut last_error = None;
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
-            let relative = relative_name_empty_apex(&record.fqdn, &zone)?;
+            let Ok(relative) = relative_name_empty_apex(&record.fqdn, &zone) else {
+                continue;
+            };
             match self
                 .call(
                     "retrieve domain",
@@ -2124,29 +2689,39 @@ pub(super) struct NetlifyProvider {
 
 impl NetlifyProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
-        let (status, value) = send_json(
-            "netlify",
-            "list DNS zones",
-            self.client
-                .get(format!("{}/dns_zones", self.base.trim_end_matches('/')))
-                .bearer_auth(&self.access_token),
-        )
-        .await?;
-        ensure_success("netlify", "list DNS zones", status, &value)?;
-        let zones: Vec<(String, String)> = value
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        Some((
-                            item.get("id").and_then(json_id)?,
-                            item.get("name")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut zones: Vec<(String, String)> = Vec::new();
+        let mut page = 1u64;
+        let mut _pages = 0u32;
+        loop {
+            _pages += 1;
+            anyhow::ensure!(_pages <= 100, "dns provider pagination exceeded 100 pages");
+            let (status, value) = send_json(
+                "netlify",
+                "list DNS zones",
+                self.client
+                    .get(format!(
+                        "{}/dns_zones?page={page}&per_page=100",
+                        self.base.trim_end_matches('/')
+                    ))
+                    .bearer_auth(&self.access_token),
+            )
+            .await?;
+            ensure_success("netlify", "list DNS zones", status, &value)?;
+            let items = value.as_array().cloned().unwrap_or_default();
+            let count = items.len();
+            for item in &items {
+                if let (Some(id), Some(name)) = (
+                    item.get("id").and_then(json_id),
+                    item.get("name").and_then(Value::as_str),
+                ) {
+                    zones.push((id, name.to_string()));
+                }
+            }
+            if count < 100 {
+                break;
+            }
+            page += 1;
+        }
         let zone_name = pick_zone_hinted(
             &record.fqdn,
             self.zone_name.as_deref(),
@@ -2274,6 +2849,37 @@ impl BunnyProvider {
             .map(|(id, _)| id.clone())
             .context("bunny zone disappeared during lookup")?;
         let relative = relative_name_empty_apex(&record.fqdn, &zone_name)?;
+        // Adopt a pre-existing identical record instead of
+        // claiming it by listing after a duplicate create.
+        if let Ok((status, zone_value)) = send_json(
+            "bunny",
+            "list zone records",
+            self.client
+                .get(format!(
+                    "{}/dnszone/{}",
+                    self.base.trim_end_matches('/'),
+                    encode_segment(&zone_id),
+                ))
+                .header("AccessKey", &self.access_key),
+        )
+        .await
+            && status.is_success()
+            && let Some(existing_id) = zone_value
+                .get("Records")
+                .and_then(Value::as_array)
+                .and_then(|records| {
+                    records.iter().find(|item| {
+                        item.get("Type").and_then(Value::as_u64) == Some(3)
+                            && item.get("Name").and_then(Value::as_str) == Some(relative.as_str())
+                            && item.get("Value").and_then(Value::as_str)
+                                == Some(record.value.as_str())
+                    })
+                })
+                .and_then(|item| item.get("Id"))
+                .and_then(json_id)
+        {
+            return Ok(TxtHandle::adopted(zone_id, Some(existing_id), record));
+        }
         let (status, value) = send_json(
             "bunny",
             "create TXT record",
@@ -2481,7 +3087,11 @@ impl DesecProvider {
         )
     }
 
-    async fn existing(&self, zone: &str, relative: &str) -> anyhow::Result<Vec<String>> {
+    async fn existing(
+        &self,
+        zone: &str,
+        relative: &str,
+    ) -> anyhow::Result<(Vec<String>, Option<u64>)> {
         let (status, value) = send_json(
             "desec",
             "get TXT rrset",
@@ -2491,23 +3101,21 @@ impl DesecProvider {
         )
         .await?;
         if status == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         ensure_success("desec", "get TXT rrset", status, &value)?;
-        Ok(value
-            .get("records")
-            .and_then(Value::as_array)
-            .map(|records| {
-                records
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(unquote_txt)
-                    .collect()
-            })
-            .unwrap_or_default())
+        let values = parse_txt_values_strict("desec", &value, "records")?;
+        let ttl = value.get("ttl").and_then(Value::as_u64);
+        Ok((values, ttl))
     }
 
-    async fn replace(&self, zone: &str, relative: &str, values: &[String]) -> anyhow::Result<()> {
+    async fn replace(
+        &self,
+        zone: &str,
+        relative: &str,
+        values: &[String],
+        ttl: Option<u64>,
+    ) -> anyhow::Result<()> {
         let quoted: Vec<String> = values.iter().map(|value| quote_txt(value)).collect();
         let (status, value) = send_json(
             "desec",
@@ -2516,7 +3124,7 @@ impl DesecProvider {
                 .put(self.rrset_url(zone, relative))
                 .header("Authorization", format!("Token {}", self.api_token))
                 .json(&json!({
-                    "ttl": clamp_ttl(self.ttl, 60, 604_800),
+                    "ttl": clamp_ttl(ttl.unwrap_or(self.ttl), 60, 604_800),
                     "records": quoted,
                 })),
         )
@@ -2526,6 +3134,10 @@ impl DesecProvider {
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
+            // deSEC spells the apex "@" in URL paths.
+            let Ok(relative) = relative_name(&record.fqdn, &zone) else {
+                continue;
+            };
             let (status, value) = send_json(
                 "desec",
                 "get domain",
@@ -2542,11 +3154,13 @@ impl DesecProvider {
                 continue;
             }
             ensure_success("desec", "get domain", status, &value)?;
-            // deSEC spells the apex "@" in URL paths.
-            let relative = relative_name(&record.fqdn, &zone)?;
-            let existing = self.existing(&zone, &relative).await?;
+            let (existing, existing_ttl) = self.existing(&zone, &relative).await?;
+            if existing.iter().any(|value| value == &record.value) {
+                return Ok(TxtHandle::adopted(zone, None, record));
+            }
             let values = merge_txt_values(&existing, &record.value);
-            self.replace(&zone, &relative, &values).await?;
+            self.replace(&zone, &relative, &values, existing_ttl)
+                .await?;
             return Ok(TxtHandle::new(zone, None, record));
         }
         bail!("unable to resolve desec zone for {}", record.fqdn)
@@ -2554,7 +3168,7 @@ impl DesecProvider {
 
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
         let relative = relative_name(&handle.fqdn, &handle.zone)?;
-        let existing = self.existing(&handle.zone, &relative).await?;
+        let (existing, existing_ttl) = self.existing(&handle.zone, &relative).await?;
         let remaining = remove_txt_value(&existing, &handle.value);
         if remaining.is_empty() {
             let (status, value) = send_json(
@@ -2570,7 +3184,8 @@ impl DesecProvider {
             }
             Ok(())
         } else {
-            self.replace(&handle.zone, &relative, &remaining).await
+            self.replace(&handle.zone, &relative, &remaining, existing_ttl)
+                .await
         }
     }
 }
@@ -2588,10 +3203,22 @@ pub(super) struct AzureProvider {
     ttl: u64,
     base: String,
     login_base: String,
+    /// Cached OAuth token with its expiry (unix seconds), so
+    /// create+delete share one token request.
+    token_cache: Mutex<Option<(String, u64)>>,
 }
 
 impl AzureProvider {
     async fn access_token(&self) -> anyhow::Result<String> {
+        if let Some((token, expires_at)) = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            && expires_at > unix_now() + 60
+        {
+            return Ok(token);
+        }
         let (status, value) = send_json(
             "azure",
             "request access token",
@@ -2611,11 +3238,25 @@ impl AzureProvider {
         )
         .await?;
         ensure_success("azure", "request access token", status, &value)?;
-        value
+        let token = value
             .get("access_token")
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .context("azure token response did not include access_token")
+            .context("azure token response did not include access_token")?;
+        let expires_in = value
+            .get("expires_in")
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+            })
+            .unwrap_or(3600);
+        *self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((token.clone(), unix_now() + expires_in));
+        Ok(token)
     }
 
     fn zone_url(&self, zone: &str) -> String {
@@ -2628,12 +3269,14 @@ impl AzureProvider {
         )
     }
 
+    /// Existing values, TTL, and the full properties object
+    /// (replace must preserve tags/metadata it does not own).
     async fn existing(
         &self,
         token: &str,
         zone: &str,
         relative: &str,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<(Vec<String>, Option<u64>, Option<Value>)> {
         let (status, value) = send_json(
             "azure",
             "get TXT record set",
@@ -2647,29 +3290,41 @@ impl AzureProvider {
         )
         .await?;
         if status == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None, None));
         }
         ensure_success("azure", "get TXT record set", status, &value)?;
-        let mut values = Vec::new();
-        if let Some(records) = value
-            .pointer("/properties/TXTRecords")
+        // Strict: whole-set PUT rewrites from this parse, so a
+        // malformed record dropped here would be deleted.
+        let properties = value
+            .get("properties")
+            .filter(|properties| properties.is_object())
+            .cloned()
+            .context(
+                "azure TXT response is missing the properties object; refusing whole-set replace",
+            )?;
+        let records = properties
+            .get("TXTRecords")
             .and_then(Value::as_array)
-        {
-            for record in records {
-                if let Some(parts) = record.get("value").and_then(Value::as_array) {
-                    // Azure splits long TXT values into chunks.
-                    let joined: String = parts
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("");
-                    if !joined.is_empty() {
-                        values.push(joined);
-                    }
-                }
+            .context("azure TXT response is missing TXTRecords; refusing whole-set replace")?;
+        let mut values = Vec::with_capacity(records.len());
+        for record in records {
+            let parts = record.get("value").and_then(Value::as_array).context(
+                "azure TXT record is missing its value array; refusing whole-set replace",
+            )?;
+            let mut joined = String::new();
+            for part in parts {
+                joined.push_str(part.as_str().context(
+                    "azure TXT record value contains a non-string chunk; refusing whole-set replace",
+                )?);
             }
+            ensure!(
+                !joined.is_empty(),
+                "azure TXT record value is empty; refusing whole-set replace"
+            );
+            values.push(joined);
         }
-        Ok(values)
+        let ttl = properties.get("TTL").and_then(Value::as_u64);
+        Ok((values, ttl, Some(properties)))
     }
 
     async fn replace(
@@ -2678,11 +3333,24 @@ impl AzureProvider {
         zone: &str,
         relative: &str,
         values: &[String],
+        ttl: Option<u64>,
+        existing_properties: Option<Value>,
     ) -> anyhow::Result<()> {
+        // Azure TXT records are arrays of <=255-byte strings.
         let records: Vec<Value> = values
             .iter()
-            .map(|value| json!({ "value": [value] }))
+            .map(|value| json!({ "value": txt_fragments(value) }))
             .collect();
+        // Start from the existing properties so tags/metadata
+        // survive the whole-set PUT; only TTL/TXTRecords change.
+        let mut properties = existing_properties
+            .and_then(|properties| properties.as_object().cloned())
+            .unwrap_or_default();
+        properties.insert(
+            "TTL".to_string(),
+            json!(clamp_ttl(ttl.unwrap_or(self.ttl), 60, 604_800)),
+        );
+        properties.insert("TXTRecords".to_string(), json!(records));
         let (status, value) = send_json(
             "azure",
             "replace TXT record set",
@@ -2693,12 +3361,7 @@ impl AzureProvider {
                     encode_segment(relative),
                 ))
                 .bearer_auth(token)
-                .json(&json!({
-                    "properties": {
-                        "TTL": clamp_ttl(self.ttl, 60, 604_800),
-                        "TXTRecords": records,
-                    }
-                })),
+                .json(&json!({ "properties": properties })),
         )
         .await?;
         ensure_success("azure", "replace TXT record set", status, &value)
@@ -2707,6 +3370,9 @@ impl AzureProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let token = self.access_token().await?;
         for zone in zone_candidates(&record.fqdn, self.zone_name.as_deref()) {
+            let Ok(relative) = relative_name(&record.fqdn, &zone) else {
+                continue;
+            };
             let (status, value) = send_json(
                 "azure",
                 "get DNS zone",
@@ -2719,10 +3385,14 @@ impl AzureProvider {
                 continue;
             }
             ensure_success("azure", "get DNS zone", status, &value)?;
-            let relative = relative_name(&record.fqdn, &zone)?;
-            let existing = self.existing(&token, &zone, &relative).await?;
+            let (existing, existing_ttl, properties) =
+                self.existing(&token, &zone, &relative).await?;
+            if existing.iter().any(|value| value == &record.value) {
+                return Ok(TxtHandle::adopted(zone, None, record));
+            }
             let values = merge_txt_values(&existing, &record.value);
-            self.replace(&token, &zone, &relative, &values).await?;
+            self.replace(&token, &zone, &relative, &values, existing_ttl, properties)
+                .await?;
             return Ok(TxtHandle::new(zone, None, record));
         }
         bail!("unable to resolve azure zone for {}", record.fqdn)
@@ -2731,7 +3401,8 @@ impl AzureProvider {
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
         let token = self.access_token().await?;
         let relative = relative_name(&handle.fqdn, &handle.zone)?;
-        let existing = self.existing(&token, &handle.zone, &relative).await?;
+        let (existing, existing_ttl, properties) =
+            self.existing(&token, &handle.zone, &relative).await?;
         let remaining = remove_txt_value(&existing, &handle.value);
         if remaining.is_empty() {
             let (status, value) = send_json(
@@ -2751,8 +3422,15 @@ impl AzureProvider {
             }
             Ok(())
         } else {
-            self.replace(&token, &handle.zone, &relative, &remaining)
-                .await
+            self.replace(
+                &token,
+                &handle.zone,
+                &relative,
+                &remaining,
+                existing_ttl,
+                properties,
+            )
+            .await
         }
     }
 }
@@ -2771,12 +3449,16 @@ pub(super) struct GoogleCloudDnsProvider {
 
 impl GoogleCloudDnsProvider {
     async fn access_token(&self) -> anyhow::Result<String> {
-        let jwt = google_service_account_jwt(&self.service_account_json, unix_now())?;
+        // The service account's own token_uri (when present) is
+        // both the endpoint and the JWT audience.
+        let token_url =
+            google_token_uri(&self.service_account_json).unwrap_or_else(|| self.token_url.clone());
+        let jwt = google_service_account_jwt(&self.service_account_json, unix_now(), &token_url)?;
         let (status, value) = send_json(
             "googleclouddns",
             "request access token",
             self.client
-                .post(&self.token_url)
+                .post(&token_url)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .body(form_body(&[
                     ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
@@ -2793,7 +3475,11 @@ impl GoogleCloudDnsProvider {
     }
 
     async fn resolve_zone(&self, token: &str, fqdn: &str) -> anyhow::Result<(String, String)> {
+        let mut saw_private_only = false;
         for zone in zone_candidates(fqdn, self.zone_name.as_deref()) {
+            if !zone_contains(&zone, fqdn) {
+                continue;
+            }
             let (status, value) = send_json(
                 "googleclouddns",
                 "list managed zones",
@@ -2810,15 +3496,16 @@ impl GoogleCloudDnsProvider {
             ensure_success("googleclouddns", "list managed zones", status, &value)?;
             if let Some(zones) = value.get("managedZones").and_then(Value::as_array) {
                 // A private zone with the same dnsName must not
-                // shadow the public one ACME validators query.
-                let managed = zones
-                    .iter()
-                    .find(|zone| {
-                        zone.get("visibility")
-                            .and_then(Value::as_str)
-                            .is_none_or(|visibility| visibility == "public")
-                    })
-                    .or_else(|| zones.first());
+                // shadow the public one ACME validators query,
+                // and a private-only match is never used silently.
+                let managed = zones.iter().find(|zone| {
+                    zone.get("visibility")
+                        .and_then(Value::as_str)
+                        .is_none_or(|visibility| visibility == "public")
+                });
+                if managed.is_none() && !zones.is_empty() {
+                    saw_private_only = true;
+                }
                 if let Some(name) = managed
                     .and_then(|zone| zone.get("name"))
                     .and_then(Value::as_str)
@@ -2826,6 +3513,11 @@ impl GoogleCloudDnsProvider {
                     return Ok((name.to_string(), zone));
                 }
             }
+        }
+        if saw_private_only {
+            bail!(
+                "only a private googleclouddns managed zone matches {fqdn}; ACME DNS-01 needs a public zone"
+            );
         }
         bail!("unable to resolve googleclouddns zone for {fqdn}")
     }
@@ -2845,7 +3537,7 @@ impl GoogleCloudDnsProvider {
         token: &str,
         managed_zone: &str,
         fqdn: &str,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<(Vec<String>, Option<u64>)> {
         let (status, value) = send_json(
             "googleclouddns",
             "get TXT rrset",
@@ -2855,20 +3547,12 @@ impl GoogleCloudDnsProvider {
         )
         .await?;
         if status == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         ensure_success("googleclouddns", "get TXT rrset", status, &value)?;
-        Ok(value
-            .get("rrdatas")
-            .and_then(Value::as_array)
-            .map(|datas| {
-                datas
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(unquote_txt)
-                    .collect()
-            })
-            .unwrap_or_default())
+        let values = parse_txt_values_strict("googleclouddns", &value, "rrdatas")?;
+        let ttl = value.get("ttl").and_then(Value::as_u64);
+        Ok((values, ttl))
     }
 
     async fn replace(
@@ -2877,13 +3561,14 @@ impl GoogleCloudDnsProvider {
         managed_zone: &str,
         fqdn: &str,
         values: &[String],
+        ttl: Option<u64>,
         create: bool,
     ) -> anyhow::Result<()> {
         let quoted: Vec<String> = values.iter().map(|value| quote_txt(value)).collect();
         let body = json!({
             "name": format!("{}.", fqdn.trim_end_matches('.')),
             "type": "TXT",
-            "ttl": clamp_ttl(self.ttl, 60, 604_800),
+            "ttl": clamp_ttl(ttl.unwrap_or(self.ttl), 60, 604_800),
             "rrdatas": quoted,
         });
         let request = if create {
@@ -2908,13 +3593,17 @@ impl GoogleCloudDnsProvider {
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let token = self.access_token().await?;
         let (managed_zone, _zone) = self.resolve_zone(&token, &record.fqdn).await?;
-        let existing = self.existing(&token, &managed_zone, &record.fqdn).await?;
+        let (existing, existing_ttl) = self.existing(&token, &managed_zone, &record.fqdn).await?;
+        if existing.iter().any(|value| value == &record.value) {
+            return Ok(TxtHandle::adopted(managed_zone, None, record));
+        }
         let values = merge_txt_values(&existing, &record.value);
         self.replace(
             &token,
             &managed_zone,
             &record.fqdn,
             &values,
+            existing_ttl,
             existing.is_empty(),
         )
         .await?;
@@ -2923,7 +3612,7 @@ impl GoogleCloudDnsProvider {
 
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
         let token = self.access_token().await?;
-        let existing = self.existing(&token, &handle.zone, &handle.fqdn).await?;
+        let (existing, existing_ttl) = self.existing(&token, &handle.zone, &handle.fqdn).await?;
         let remaining = remove_txt_value(&existing, &handle.value);
         if remaining.is_empty() {
             let (status, value) = send_json(
@@ -2939,8 +3628,15 @@ impl GoogleCloudDnsProvider {
             }
             Ok(())
         } else {
-            self.replace(&token, &handle.zone, &handle.fqdn, &remaining, false)
-                .await
+            self.replace(
+                &token,
+                &handle.zone,
+                &handle.fqdn,
+                &remaining,
+                existing_ttl,
+                false,
+            )
+            .await
         }
     }
 }
@@ -2948,7 +3644,21 @@ impl GoogleCloudDnsProvider {
 /// Build a signed RS256 JWT for the Google service-account flow.
 /// `service_account_json` is the raw key file content (the caller
 /// resolves the xbnode path-or-JSON env value).
-fn google_service_account_jwt(service_account_json: &str, now: u64) -> anyhow::Result<String> {
+fn google_token_uri(service_account_json: &str) -> Option<String> {
+    let account: Value = serde_json::from_str(service_account_json).ok()?;
+    account
+        .get("token_uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uri| uri.starts_with("https://"))
+        .map(ToString::to_string)
+}
+
+fn google_service_account_jwt(
+    service_account_json: &str,
+    now: u64,
+    audience: &str,
+) -> anyhow::Result<String> {
     let account: Value = serde_json::from_str(service_account_json)
         .context("parse googleclouddns service account JSON")?;
     let client_email = account
@@ -2962,12 +3672,18 @@ fn google_service_account_jwt(service_account_json: &str, now: u64) -> anyhow::R
     let key_id = account
         .get("private_key_id")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let header = json!({ "alg": "RS256", "typ": "JWT", "kid": key_id });
+        .map(str::trim)
+        .filter(|key_id| !key_id.is_empty());
+    // Omit kid entirely when the key file has none; an empty
+    // kid is rejected by Google's token endpoint.
+    let header = match key_id {
+        Some(key_id) => json!({ "alg": "RS256", "typ": "JWT", "kid": key_id }),
+        None => json!({ "alg": "RS256", "typ": "JWT" }),
+    };
     let claims = json!({
         "iss": client_email,
         "scope": "https://www.googleapis.com/auth/ndev.clouddns.readwrite",
-        "aud": "https://oauth2.googleapis.com/token",
+        "aud": audience,
         "iat": now,
         "exp": now + 3600,
     });
@@ -2989,6 +3705,10 @@ fn rsa_sha256_sign(private_key_pem: &str, data: &[u8]) -> anyhow::Result<Vec<u8>
     use boring::sign::Signer;
     let key = PKey::private_key_from_pem(private_key_pem.as_bytes())
         .context("parse googleclouddns service account private key")?;
+    ensure!(
+        key.id() == boring::pkey::Id::RSA,
+        "googleclouddns service account key is not RSA; RS256 signing requires an RSA key"
+    );
     let mut signer =
         Signer::new(MessageDigest::sha256(), &key).context("initialize RS256 signer")?;
     signer.update(data).context("feed RS256 signing input")?;
@@ -3132,6 +3852,9 @@ impl HuaweiProvider {
 
     async fn resolve_zone_id(&self, fqdn: &str) -> anyhow::Result<String> {
         for zone in zone_candidates(fqdn, self.zone_name.as_deref()) {
+            if !zone_contains(&zone, fqdn) {
+                continue;
+            }
             let (status, value) = self
                 .call(
                     "list zones",
@@ -3169,7 +3892,7 @@ impl HuaweiProvider {
         &self,
         zone_id: &str,
         fqdn: &str,
-    ) -> anyhow::Result<Option<(String, Vec<String>)>> {
+    ) -> anyhow::Result<Option<(String, Vec<String>, Option<u64>)>> {
         let (status, value) = self
             .call(
                 "list record sets",
@@ -3186,37 +3909,56 @@ impl HuaweiProvider {
             )
             .await?;
         self.ensure_ok("list record sets", status, &value)?;
-        if let Some(recordset) = value
+        let want_name = format!("{}.", fqdn.trim_end_matches('.'));
+        // Strict: a malformed recordsets list must not read as
+        // "no existing set" (create would duplicate) and a
+        // malformed records entry must not be dropped from the
+        // whole-set update (which would delete it).
+        let sets = value
             .get("recordsets")
             .and_then(Value::as_array)
-            .and_then(|sets| sets.first())
-            && let Some(id) = recordset.get("id").and_then(json_id)
-        {
-            let records = recordset
-                .get("records")
-                .and_then(Value::as_array)
-                .map(|records| {
-                    records
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(unquote_txt)
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Ok(Some((id, records)));
-        }
-        Ok(None)
+            .context(
+                "huaweicloud recordsets response is missing the recordsets array; refusing whole-set replace",
+            )?;
+        let Some(recordset) = sets.iter().find(|set| {
+            set.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&want_name))
+                && set
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("TXT"))
+        }) else {
+            return Ok(None);
+        };
+        let id = recordset
+            .get("id")
+            .and_then(json_id)
+            .context("huaweicloud TXT record set has no id; refusing whole-set replace")?;
+        let records = parse_txt_values_strict("huaweicloud", recordset, "records")?;
+        let ttl = match recordset.get("ttl") {
+            None | Some(Value::Null) => None,
+            Some(ttl) => Some(ttl.as_u64().context(
+                "huaweicloud TXT record set TTL is not a number; refusing whole-set replace",
+            )?),
+        };
+        Ok(Some((id, records, ttl)))
     }
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let zone_id = self.resolve_zone_id(&record.fqdn).await?;
         let name = format!("{}.", record.fqdn.trim_end_matches('.'));
-        let ttl = clamp_ttl(self.ttl, 60, 604_800);
-        if let Some((recordset_id, existing)) =
+        // Huawei v2 TTL range is 300..=2147483647.
+        let ttl = clamp_ttl(self.ttl, 300, 2_147_483_647);
+        if let Some((recordset_id, existing, existing_ttl)) =
             self.existing_recordset(&zone_id, &record.fqdn).await?
         {
+            if existing.iter().any(|value| value == &record.value) {
+                return Ok(TxtHandle::adopted(zone_id, Some(recordset_id), record));
+            }
             let values = merge_txt_values(&existing, &record.value);
             let quoted: Vec<String> = values.iter().map(|value| quote_txt(value)).collect();
+            // Update requires name and type in the body.
             let (status, value) = self
                 .call(
                     "update record set",
@@ -3227,7 +3969,12 @@ impl HuaweiProvider {
                         encode_segment(&recordset_id)
                     ),
                     &[],
-                    Some(json!({ "records": quoted, "ttl": ttl })),
+                    Some(json!({
+                        "name": name,
+                        "type": "TXT",
+                        "records": quoted,
+                        "ttl": clamp_ttl(existing_ttl.unwrap_or(ttl), 300, 2_147_483_647),
+                    })),
                 )
                 .await?;
             self.ensure_ok("update record set", status, &value)?;
@@ -3260,7 +4007,9 @@ impl HuaweiProvider {
             .record_id
             .as_deref()
             .context("huaweicloud handle is missing the record set id")?;
-        let Some((_, existing)) = self.existing_recordset(&handle.zone, &handle.fqdn).await? else {
+        let Some((_, existing, existing_ttl)) =
+            self.existing_recordset(&handle.zone, &handle.fqdn).await?
+        else {
             return Ok(());
         };
         let remaining = remove_txt_value(&existing, &handle.value);
@@ -3295,8 +4044,14 @@ impl HuaweiProvider {
                     ),
                     &[],
                     Some(json!({
+                        "name": format!("{}.", handle.fqdn.trim_end_matches('.')),
+                        "type": "TXT",
                         "records": quoted,
-                        "ttl": clamp_ttl(self.ttl, 60, 604_800),
+                        "ttl": clamp_ttl(
+                            existing_ttl.unwrap_or(self.ttl),
+                            300,
+                            2_147_483_647
+                        ),
                     })),
                 )
                 .await?;
@@ -3313,6 +4068,13 @@ pub(super) struct DuckDnsProvider {
     override_domain: Option<String>,
     base: String,
 }
+
+/// Process-wide DuckDNS TXT claims, keyed by (base, label):
+/// DuckDNS holds one TXT value per domain, and separate
+/// provider instances (apex + wildcard orders, two nodes)
+/// must not overwrite or clear each other's challenge. A
+/// per-instance map could not see the other instance's claim.
+static DUCKDNS_CLAIMS: Mutex<BTreeMap<(String, String), String>> = Mutex::new(BTreeMap::new());
 
 impl DuckDnsProvider {
     fn label(&self, fqdn: &str) -> anyhow::Result<String> {
@@ -3371,14 +4133,101 @@ impl DuckDnsProvider {
 
     async fn create(&self, record: &DnsChallengeRecord) -> anyhow::Result<TxtHandle> {
         let label = self.label(&record.fqdn)?;
-        self.update(&label, &[("txt", record.value.as_str())])
-            .await?;
+        let claim_key = (self.base.clone(), label.clone());
+        {
+            let mut claims = DUCKDNS_CLAIMS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match claims.get(&claim_key) {
+                Some(existing) if existing == &record.value => {
+                    return Ok(TxtHandle::adopted(label, None, record));
+                }
+                Some(_) => bail!(
+                    "duckdns holds a single TXT value per domain and {label}.duckdns.org \
+                     already carries a different challenge value (apex + wildcard \
+                     orders cannot share DuckDNS); use another DNS provider for \
+                     one of the names"
+                ),
+                None => {
+                    // Claim before the update so a concurrent
+                    // instance cannot race a different value in.
+                    claims.insert(claim_key.clone(), record.value.clone());
+                }
+            }
+        }
+        let release_claim = |claims_key: &(String, String)| {
+            DUCKDNS_CLAIMS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(claims_key);
+        };
+        // Best-effort pre-existing TXT check against a public
+        // resolver (production endpoint only, so mocks stay
+        // offline): never silently overwrite someone else's TXT.
+        if self.base.contains("duckdns.org") {
+            match super::dns::lookup_txt_records(&format!("{label}.duckdns.org"), "1.1.1.1").await {
+                Ok(existing)
+                    if existing
+                        .iter()
+                        .any(|value| unquote_txt(value) != record.value) =>
+                {
+                    release_claim(&claim_key);
+                    bail!(
+                        "duckdns domain {label}.duckdns.org already has a TXT value \
+                         this issuance did not create; refusing to overwrite it"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "duckdns pre-existing TXT check failed; proceeding"
+                    );
+                }
+            }
+        }
+        if let Err(error) = self.update(&label, &[("txt", record.value.as_str())]).await {
+            release_claim(&claim_key);
+            return Err(error);
+        }
         Ok(TxtHandle::new(label, None, record))
     }
 
     async fn delete(&self, handle: &TxtHandle) -> anyhow::Result<()> {
-        self.update(&handle.zone, &[("txt", ""), ("clear", "true")])
+        let claim_key = (self.base.clone(), handle.zone.clone());
+        {
+            let mut claims = DUCKDNS_CLAIMS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match claims.get(&claim_key) {
+                Some(value) if value == &handle.value => {
+                    claims.remove(&claim_key);
+                }
+                _ => {
+                    // Not our claim (adopted, another instance's,
+                    // or already cleared): clearing would delete
+                    // someone else's TXT.
+                    tracing::warn!(
+                        label = %handle.zone,
+                        "duckdns TXT slot is not claimed by this handle; not clearing it"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        if let Err(error) = self
+            .update(&handle.zone, &[("txt", ""), ("clear", "true")])
             .await
+        {
+            // Clear failed: the value is still there, restore
+            // the claim so a retry/other instance stays honest.
+            DUCKDNS_CLAIMS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(claim_key, handle.value.clone());
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -3420,7 +4269,14 @@ pub(super) struct OvhProvider {
 
 impl OvhProvider {
     async fn server_timestamp(&self) -> u64 {
-        let cached = *self.time_offset.lock().expect("ovh time offset lock");
+        // Poison-recover: the cached value is a plain Option<i64>
+        // with no invariant a panicking holder could break, so a
+        // poisoned lock must not cascade into every later OVH
+        // call failing.
+        let cached = *self
+            .time_offset
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let offset = match cached {
             Some(offset) => offset,
             None => {
@@ -3439,7 +4295,10 @@ impl OvhProvider {
                         .unwrap_or(0),
                     _ => 0,
                 };
-                *self.time_offset.lock().expect("ovh time offset lock") = Some(offset);
+                *self
+                    .time_offset
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(offset);
                 offset
             }
         };
@@ -3509,13 +4368,18 @@ impl OvhProvider {
                     .collect()
             })
             .unwrap_or_default();
-        let zone = pick_zone(&record.fqdn, zones.iter().map(String::as_str))
-            .or_else(|| {
-                self.zone_name
-                    .clone()
-                    .filter(|zone| relative_name(&record.fqdn, zone).is_ok())
-            })
-            .with_context(|| format!("unable to resolve ovh zone for {}", record.fqdn))?;
+        let zone = pick_zone_hinted(
+            &record.fqdn,
+            self.zone_name.as_deref(),
+            zones.iter().map(String::as_str),
+        )
+        .or_else(|| {
+            self.zone_name
+                .as_deref()
+                .map(normalize_zone_name)
+                .filter(|zone| zone_contains(zone, &record.fqdn))
+        })
+        .with_context(|| format!("unable to resolve ovh zone for {}", record.fqdn))?;
         let relative = relative_name_empty_apex(&record.fqdn, &zone)?;
         let (status, value) = self
             .call(
@@ -3535,7 +4399,11 @@ impl OvhProvider {
             .get("id")
             .and_then(json_id)
             .context("ovh create response did not include a record id")?;
-        self.refresh(&zone).await?;
+        // The record exists now: a refresh failure must not lose
+        // the handle and leak it.
+        if let Err(error) = self.refresh(&zone).await {
+            tracing::warn!(%error, zone = %zone, "ovh zone refresh after TXT create failed");
+        }
         Ok(TxtHandle::new(zone, Some(record_id), record))
     }
 
@@ -3559,7 +4427,14 @@ impl OvhProvider {
         if status != StatusCode::NOT_FOUND {
             ensure_success("ovh", "delete TXT record", status, &value)?;
         }
-        self.refresh(&handle.zone).await
+        if let Err(error) = self.refresh(&handle.zone).await {
+            tracing::warn!(
+                %error,
+                zone = %handle.zone,
+                "ovh zone refresh after TXT delete failed"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -3673,6 +4548,7 @@ impl RegistryProvider {
                     api_key: env.require(canonical, &["NAMECHEAP_API_KEY"])?,
                     api_user: env.require(canonical, &["NAMECHEAP_API_USER", "NAMECHEAP_USER"])?,
                     client_ip: env.first_of(&["NAMECHEAP_CLIENT_IP"]),
+                    detected_client_ip: Mutex::new(None),
                     endpoint,
                     zone_name,
                     ttl,
@@ -3708,11 +4584,17 @@ impl RegistryProvider {
             })),
             "hetzner" => Self::Hetzner(Box::new(HetznerProvider {
                 client,
-                api_token: env
-                    .require(canonical, &["HETZNER_API_TOKEN", "HETZNER_DNS_API_TOKEN"])?,
+                api_token: env.require(
+                    canonical,
+                    &[
+                        "HETZNER_CLOUD_API_TOKEN",
+                        "HETZNER_API_TOKEN",
+                        "HETZNER_DNS_API_TOKEN",
+                    ],
+                )?,
                 zone_name,
                 ttl,
-                base: "https://dns.hetzner.com/api/v1".to_string(),
+                base: "https://api.hetzner.cloud/v1".to_string(),
             })),
             "gandi" => Self::Gandi(Box::new(GandiProvider {
                 client,
@@ -3782,6 +4664,7 @@ impl RegistryProvider {
                     ttl,
                     base: "https://management.azure.com".to_string(),
                     login_base: "https://login.microsoftonline.com".to_string(),
+                    token_cache: Mutex::new(None),
                 }))
             }
             "googleclouddns" => {
@@ -3907,6 +4790,13 @@ impl RegistryProvider {
     }
 
     pub(super) async fn delete_record(&self, handle: &TxtHandle) -> anyhow::Result<()> {
+        if handle.adopted {
+            tracing::debug!(
+                fqdn = %handle.fqdn,
+                "leaving adopted pre-existing TXT record in place"
+            );
+            return Ok(());
+        }
         match self {
             Self::Tencent(provider) => provider.delete(handle).await,
             Self::Route53(provider) => provider.delete(handle).await,
@@ -4127,13 +5017,22 @@ mod tests {
             ),
             Some("example.com".to_string())
         );
+        // An unlisted or non-containing hint is ignored, not a wedge.
         assert_eq!(
             pick_zone_hinted(
                 "_acme-challenge.foo.example.com",
                 Some("missing.net"),
                 zones.iter().copied()
             ),
-            None
+            Some("foo.example.com".to_string())
+        );
+        assert_eq!(
+            pick_zone_hinted(
+                "_acme-challenge.foo.example.com",
+                Some("other.net"),
+                zones.iter().copied()
+            ),
+            Some("foo.example.com".to_string())
         );
     }
 
@@ -4150,17 +5049,113 @@ mod tests {
     }
 
     #[test]
+    fn txt_quote_unquote_multi_string_roundtrip() {
+        assert_eq!(unquote_txt(r#""part1" "part2""#), "part1part2");
+        assert_eq!(unquote_txt(r#""a\"b" "c\\d""#), "a\"bc\\d");
+        assert_eq!(unquote_txt("plain"), "plain");
+        let long = "x".repeat(500);
+        let quoted = quote_txt(&long);
+        assert!(quoted.contains("\" \""), "{quoted}");
+        for chunk in quoted.split(' ') {
+            assert!(chunk.len() <= 255, "chunk {} bytes", chunk.len());
+        }
+        assert_eq!(unquote_txt(&quoted), long);
+        assert_eq!(quote_txt("txt-value-123"), "\"txt-value-123\"");
+        let fragments = txt_fragments(&long);
+        assert_eq!(fragments.concat(), long);
+        assert!(fragments.iter().all(|fragment| fragment.len() <= 255));
+        let existing = vec![r#""part1" "part2""#.to_string()];
+        assert_eq!(
+            merge_txt_values(&existing, "part1part2"),
+            vec!["part1part2".to_string()]
+        );
+    }
+
+    #[test]
     fn namecheap_host_parsing_roundtrip() {
         let xml = r#"<ApiResponse Status="OK"><CommandResponse>
-            <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true">
-            <host HostId="1" Name="@" Type="A" Address="192.0.2.1" MXPref="10" TTL="1800"/>
+            <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true" EmailType="FWD">
+            <host HostId="1" Name="@" Type="A" Address="192.0.2.1" MXPref="10" TTL="1800" IsActive="true" FriendlyName="web"/>
             <host HostId="2" Name="@" Type="MX" Address="mail.example.com" MXPref="10" TTL="1800"/>
             <host HostId="3" Name="_acme-challenge" Type="TXT" Address="a&amp;b&quot;c" MXPref="10" TTL="60"/>
             </DomainDNSGetHostsResult></CommandResponse></ApiResponse>"#;
-        let hosts = parse_namecheap_hosts(xml);
+        let hosts = parse_namecheap_hosts(xml).expect("parse hosts");
         assert_eq!(hosts.len(), 3);
         assert_eq!(hosts[2].address, "a&b\"c");
         assert_eq!(hosts[1].record_type, "MX");
+        assert_eq!(
+            hosts[0].extra_attrs,
+            vec![
+                ("IsActive".to_string(), "true".to_string()),
+                ("FriendlyName".to_string(), "web".to_string()),
+            ]
+        );
+        assert_eq!(parse_namecheap_email_type(xml).as_deref(), Some("FWD"));
+    }
+
+    #[test]
+    fn namecheap_malformed_host_aborts_whole_zone_rewrite() {
+        // Missing Address, unterminated element, bad TTL: all
+        // must error instead of dropping the host from the
+        // whole-zone setHosts rewrite (which would delete it).
+        for xml in [
+            r#"<host Name="@" Type="A" TTL="1800"/>"#,
+            r#"<host Name="@" Type="A" Address="192.0.2.1" TTL="1800">"#,
+            r#"<host Name="@" Type="A" Address="192.0.2.1" TTL="soon"/>"#,
+        ] {
+            assert!(parse_namecheap_hosts(xml).is_err(), "{xml}");
+        }
+        // Strict TXT whole-set parse rejects non-string entries.
+        assert!(
+            parse_txt_values_strict(
+                "gandi",
+                &json!({"rrset_values": ["\"ok\"", 42]}),
+                "rrset_values"
+            )
+            .is_err()
+        );
+        assert!(parse_txt_values_strict("gandi", &json!({}), "rrset_values").is_err());
+    }
+
+    #[test]
+    fn namecheap_attr_matching_hosts_and_split_zone() {
+        // FriendlyName before Name must not be read as Name, and a
+        // `/>` inside an attribute value must not truncate the
+        // element (or drop the hosts after it).
+        let xml = r#"<DomainDNSGetHostsResult Domain="example.com">
+            <host HostId="1" FriendlyName="friendly" Name="_acme-challenge" Type="TXT" Address="a/>b" MXPref="10" TTL="60"/>
+            <host HostId="2" Name="@" Type="A" Address="192.0.2.1" MXPref="10" TTL="1800"/>
+            </DomainDNSGetHostsResult>"#;
+        let hosts = parse_namecheap_hosts(xml).expect("parse hosts");
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].name, "_acme-challenge");
+        assert_eq!(hosts[0].address, "a/>b");
+        assert_eq!(
+            hosts[0].extra_attrs,
+            vec![("FriendlyName".to_string(), "friendly".to_string())]
+        );
+        assert_eq!(hosts[1].record_type, "A");
+        assert_eq!(
+            xml_attr(r#"<host FriendlyName="x" Name="y"/>"#, "Name").as_deref(),
+            Some("y")
+        );
+
+        assert_eq!(
+            NamecheapProvider::split_zone("example.com").unwrap(),
+            ("example".to_string(), "com".to_string())
+        );
+        assert_eq!(
+            NamecheapProvider::split_zone("example.co.uk").unwrap(),
+            ("example".to_string(), "co.uk".to_string())
+        );
+        for delegated in ["sub.example.com", "sub.example.co.uk", "localhost"] {
+            let error = NamecheapProvider::split_zone(delegated)
+                .expect_err("delegated subdomain must be rejected");
+            assert!(
+                error.to_string().contains("registrable domain"),
+                "{delegated}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -4281,7 +5276,12 @@ mod tests {
             "private_key": pem,
             "private_key_id": "key-id-1",
         });
-        let jwt = google_service_account_jwt(&account.to_string(), 1_700_000_000).expect("jwt");
+        let jwt = google_service_account_jwt(
+            &account.to_string(),
+            1_700_000_000,
+            "https://oauth2.googleapis.com/token",
+        )
+        .expect("jwt");
         let parts: Vec<&str> = jwt.split('.').collect();
         assert_eq!(parts.len(), 3);
         let header: Value =
@@ -4291,6 +5291,7 @@ mod tests {
         let claims: Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
         assert_eq!(claims["iss"], "svc@project.iam.gserviceaccount.com");
+        assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
         assert_eq!(claims["exp"], 1_700_003_600);
         let signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         let mut verifier =
@@ -4417,15 +5418,20 @@ mod tests {
     #[tokio::test]
     async fn hetzner_create_delete_mock() {
         let (base, requests) = mock_server(|method, path, _| match (method, path) {
-            ("GET", path) if path.starts_with("/zones") => (
+            ("GET", path) if path.starts_with("/zones?") => (
                 200,
-                r#"{"zones":[{"id":"z1","name":"example.com"}],"meta":{"pagination":{"last_page":1}}}"#
+                r#"{"zones":[{"id":42,"name":"example.com"}],"meta":{"pagination":{"last_page":1}}}"#
                     .to_string(),
             ),
-            ("POST", "/records") => {
-                (201, r#"{"record":{"id":"r1"}}"#.to_string())
+            ("GET", path) if path.starts_with("/zones/42/rrsets?") => {
+                (200, r#"{"rrsets":[]}"#.to_string())
             }
-            ("DELETE", "/records/r1") => (204, String::new()),
+            ("POST", "/zones/42/rrsets") => {
+                (201, r#"{"rrset":{"name":"_acme-challenge"}}"#.to_string())
+            }
+            ("POST", "/zones/42/rrsets/_acme-challenge/TXT/actions/remove_records") => {
+                (201, r#"{"action":{"status":"success"}}"#.to_string())
+            }
             _ => (404, "{}".to_string()),
         })
         .await;
@@ -4439,18 +5445,70 @@ mod tests {
         let handle = provider.create(&record()).await.expect("create");
         provider.delete(&handle).await.expect("delete");
         let requests = captured(&requests);
-        assert_eq!(requests[0].header("Auth-API-Token"), Some("hetzner-token"));
-        let body: Value = serde_json::from_str(&requests[1].body).unwrap();
-        assert_eq!(body["zone_id"], "z1");
+        assert_eq!(
+            requests[0].header("Authorization"),
+            Some("Bearer hetzner-token")
+        );
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/zones/42/rrsets")
+            .expect("create rrset");
+        let body: Value = serde_json::from_str(&create.body).unwrap();
         assert_eq!(body["name"], "_acme-challenge");
         assert_eq!(body["type"], "TXT");
-        assert_eq!(body["value"], "txt-value-123");
+        assert_eq!(body["ttl"], 60);
+        assert_eq!(body["records"][0]["value"], "\"txt-value-123\"");
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/actions/remove_records")),
+            "delete removes by value"
+        );
+    }
+
+    #[tokio::test]
+    async fn godaddy_first_txt_create_mock() {
+        // Records 404 but the domain exists: first creation proceeds.
+        let (base, requests) = mock_server(|method, path, _| match (method, path) {
+            ("GET", "/v1/domains/example.com/records/TXT/_acme-challenge") => {
+                (404, "{}".to_string())
+            }
+            ("GET", "/v1/domains/example.com") => (200, "{}".to_string()),
+            ("PUT", "/v1/domains/example.com/records/TXT/_acme-challenge") => {
+                (200, "{}".to_string())
+            }
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+        let provider = GodaddyProvider {
+            client: Client::new(),
+            api_token: "key:secret".to_string(),
+            zone_name: None,
+            ttl: 60,
+            base,
+        };
+        let handle = provider.create(&record()).await.expect("create");
+        assert_eq!(handle.zone, "example.com");
+        let requests = captured(&requests);
+        let put = requests
+            .iter()
+            .find(|request| request.method == "PUT")
+            .expect("put");
+        let body: Value = serde_json::from_str(&put.body).unwrap();
+        assert_eq!(body[0]["data"], "txt-value-123");
     }
 
     #[tokio::test]
     async fn godaddy_preserves_existing_txt_mock() {
+        // Includes abnormal entries (no `data`, no `ttl`): the
+        // whole-set write-back must carry them verbatim instead
+        // of dropping them or inventing a TTL.
         let (base, requests) = mock_server(|method, _path, _| match method {
-            "GET" => (200, r#"[{"data":"other-value","ttl":600}]"#.to_string()),
+            "GET" => (
+                200,
+                r#"[{"data":"other-value","ttl":600},{"ttl":3600},{"data":"no-ttl-value"}]"#
+                    .to_string(),
+            ),
             "PUT" => (200, "{}".to_string()),
             "DELETE" => (204, String::new()),
             _ => (404, "{}".to_string()),
@@ -4471,7 +5529,10 @@ mod tests {
             .expect("put");
         assert_eq!(put.header("Authorization"), Some("sso-key key:secret"));
         let body: Value = serde_json::from_str(&put.body).unwrap();
-        assert_eq!(body.as_array().unwrap().len(), 2);
+        assert_eq!(body.as_array().unwrap().len(), 4);
+        assert_eq!(body[1], json!({ "ttl": 3600 }));
+        assert_eq!(body[2], json!({ "data": "no-ttl-value" }));
+        assert_eq!(body[3]["data"], "txt-value-123");
         provider.delete(&handle).await.expect("delete");
         let requests = captured(&requests);
         let last_put = requests
@@ -4480,8 +5541,10 @@ mod tests {
             .find(|request| request.method == "PUT")
             .expect("delete put");
         let body: Value = serde_json::from_str(&last_put.body).unwrap();
-        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body.as_array().unwrap().len(), 3);
         assert_eq!(body[0]["data"], "other-value");
+        assert_eq!(body[1], json!({ "ttl": 3600 }));
+        assert_eq!(body[2], json!({ "data": "no-ttl-value" }));
     }
 
     #[tokio::test]
@@ -4568,6 +5631,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tencent_zone_fallback_probes_candidates_mock() {
+        // Domain list comes back empty (permission-scoped) and
+        // only example.com is held: probing must skip
+        // sub.example.com instead of blindly taking it.
+        let (base, requests) = mock_server(|_, _, body| {
+            if body.contains("\"Offset\"") {
+                (
+                    200,
+                    r#"{"Response":{"DomainList":[],"DomainCountInfo":{"DomainTotal":0}}}"#
+                        .to_string(),
+                )
+            } else if body.contains("\"SubDomain\"") {
+                (200, r#"{"Response":{"RecordId":6789}}"#.to_string())
+            } else if body.contains("sub.example.com") {
+                (
+                    200,
+                    r#"{"Response":{"Error":{"Code":"ResourceNotFound.DomainNotFound","Message":"domain not found"}}}"#
+                        .to_string(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"Response":{"DomainInfo":{"Name":"example.com"}}}"#.to_string(),
+                )
+            }
+        })
+        .await;
+        let provider = TencentProvider {
+            client: Client::new(),
+            secret_id: "AKIDEXAMPLE".to_string(),
+            secret_key: "secretkey".to_string(),
+            region: None,
+            zone_name: None,
+            ttl: 60,
+            base,
+        };
+        let record = DnsChallengeRecord {
+            fqdn: "_acme-challenge.sub.example.com".to_string(),
+            value: "txt-value-123".to_string(),
+        };
+        let handle = provider.create(&record).await.expect("create");
+        assert_eq!(handle.zone, "example.com");
+        let requests = captured(&requests);
+        let actions: Vec<_> = requests
+            .iter()
+            .map(|request| request.header("X-TC-Action"))
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                Some("DescribeDomainList"),
+                Some("DescribeDomain"),
+                Some("DescribeDomain"),
+                Some("CreateRecord"),
+            ]
+        );
+        let body: Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(body["Domain"], "example.com");
+        assert_eq!(body["SubDomain"], "_acme-challenge.sub");
+    }
+
+    #[tokio::test]
     async fn route53_create_delete_mock() {
         let (base, requests) = mock_server(|method, path, _| match (method, path) {
             ("GET", path) if path.starts_with("/2013-04-01/hostedzone?") => (
@@ -4577,7 +5702,10 @@ mod tests {
             ),
             ("GET", path) if path.contains("/rrset?") => (
                 200,
-                r#"<?xml version="1.0"?><ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ResourceRecordSets></ResourceRecordSets></ListResourceRecordSetsResponse>"#
+                // Existing TXT set with an operator-set TTL: both
+                // UPSERTs (create merge, delete-remaining) must
+                // keep 3600, not the provider default.
+                r#"<?xml version="1.0"?><ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.example.com.</Name><Type>TXT</Type><TTL>3600</TTL><ResourceRecords><ResourceRecord><Value>&quot;other-value&quot;</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"#
                     .to_string(),
             ),
             ("POST", "/2013-04-01/hostedzone/Z123/rrset") => {
@@ -4599,16 +5727,66 @@ mod tests {
         let handle = provider.create(&record()).await.expect("create");
         provider.delete(&handle).await.expect("delete");
         let requests = captured(&requests);
-        let post = requests
+        let posts: Vec<_> = requests
             .iter()
-            .find(|request| request.method == "POST")
-            .expect("post");
+            .filter(|request| request.method == "POST")
+            .collect();
+        assert_eq!(posts.len(), 2, "create UPSERT + delete-remaining UPSERT");
+        let post = posts[0];
         assert!(
             post.header("Authorization")
                 .is_some_and(|auth| auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"))
         );
         assert!(post.body.contains("<Action>UPSERT</Action>"));
         assert!(post.body.contains("&quot;txt-value-123&quot;"));
+        assert!(post.body.contains("&quot;other-value&quot;"));
+        for post in &posts {
+            assert!(
+                post.body.contains("<TTL>3600</TTL>"),
+                "existing TTL must be preserved: {}",
+                post.body
+            );
+        }
+        assert!(posts[1].body.contains("&quot;other-value&quot;"));
+        assert!(!posts[1].body.contains("txt-value-123"));
+    }
+
+    #[tokio::test]
+    async fn route53_private_zone_does_not_shadow_public_mock() {
+        // Private zone listed first with the same name: resolution
+        // must pick the public zone, and a private-only match must
+        // fail explicitly instead of writing an invisible TXT.
+        let (base, _requests) = mock_server(|method, path, _| match (method, path) {
+            ("GET", path) if path.starts_with("/2013-04-01/hostedzone?") => (
+                200,
+                r#"<?xml version="1.0"?><ListHostedZonesResponse><HostedZones><HostedZone><Id>/hostedzone/ZPRIV</Id><Name>example.com.</Name><Config><PrivateZone>true</PrivateZone></Config></HostedZone><HostedZone><Id>/hostedzone/ZPUB</Id><Name>example.com.</Name><Config><PrivateZone>false</PrivateZone></Config></HostedZone><HostedZone><Id>/hostedzone/ZONLY</Id><Name>private.example.org.</Name><Config><PrivateZone>true</PrivateZone></Config></HostedZone></HostedZones><IsTruncated>false</IsTruncated></ListHostedZonesResponse>"#
+                    .to_string(),
+            ),
+            _ => (404, "<Error><Code>No</Code><Message>no</Message></Error>".to_string()),
+        })
+        .await;
+        let provider = Route53Provider {
+            client: Client::new(),
+            access_key: "AKIDEXAMPLE".to_string(),
+            secret_key: "secret".to_string(),
+            session_token: None,
+            hosted_zone_id: None,
+            zone_name: None,
+            ttl: 60,
+            base,
+        };
+        assert_eq!(
+            provider
+                .resolve_zone_id("_acme-challenge.example.com")
+                .await
+                .expect("public zone"),
+            "ZPUB"
+        );
+        let error = provider
+            .resolve_zone_id("_acme-challenge.private.example.org")
+            .await
+            .expect_err("private-only must fail");
+        assert!(error.to_string().contains("private"), "{error}");
     }
 
     #[tokio::test]
@@ -4617,7 +5795,7 @@ mod tests {
             if body.contains("getHosts") {
                 (
                     200,
-                    r#"<ApiResponse Status="OK"><CommandResponse><DomainDNSGetHostsResult Domain="example.com"><host HostId="1" Name="@" Type="A" Address="192.0.2.1" MXPref="10" TTL="1800"/><host HostId="2" Name="@" Type="MX" Address="mail.example.com" MXPref="10" TTL="1800"/></DomainDNSGetHostsResult></CommandResponse></ApiResponse>"#
+                    r#"<ApiResponse Status="OK"><CommandResponse><DomainDNSGetHostsResult Domain="example.com" EmailType="MX"><host HostId="1" Name="@" Type="A" Address="192.0.2.1" MXPref="10" TTL="1800" IsActive="true" FriendlyName="web"/><host HostId="2" Name="@" Type="MX" Address="mail.example.com" MXPref="10" TTL="1800"/></DomainDNSGetHostsResult></CommandResponse></ApiResponse>"#
                         .to_string(),
                 )
             } else {
@@ -4634,6 +5812,7 @@ mod tests {
             api_key: "namecheap-key".to_string(),
             api_user: "user".to_string(),
             client_ip: Some("192.0.2.55".to_string()),
+            detected_client_ip: Mutex::new(None),
             endpoint: format!("{base}/xml.response"),
             zone_name: None,
             ttl: 60,
@@ -4654,6 +5833,8 @@ mod tests {
         assert!(set_hosts.body.contains("EmailType=MX"));
         assert!(set_hosts.body.contains("RecordType3=TXT"));
         assert!(set_hosts.body.contains("Address1=192.0.2.1"));
+        assert!(set_hosts.body.contains("IsActive1=true"));
+        assert!(set_hosts.body.contains("FriendlyName1=web"));
     }
 
     #[tokio::test]
@@ -4681,6 +5862,7 @@ mod tests {
             ttl: 60,
             base: base.clone(),
             login_base: base,
+            token_cache: Mutex::new(None),
         };
         let handle = provider.create(&record()).await.expect("create");
         assert_eq!(handle.zone, "example.com");
@@ -4761,7 +5943,7 @@ mod tests {
                 r#"{"domains":[{"name":"example.com"}],"links":{"pages":{}}}"#
             } else if path.starts_with("/domains?") && path.contains("page_size") {
                 r#"{"data":[{"id":11,"domain":"example.com"}],"pages":1}"#
-            } else if path == "/dns_zones" {
+            } else if path.starts_with("/dns_zones?") {
                 r#"[{"id":"nz1","name":"example.com"}]"#
             } else if path.starts_with("/dnszone?") {
                 r#"{"Items":[{"Id":22,"Domain":"example.com"}],"TotalItems":1}"#
@@ -4947,6 +6129,12 @@ mod tests {
             .expect("duckdns update");
         assert!(duck.path.contains("domains=myhost"));
         assert!(duck.path.contains("txt=txt-value-123"));
+        let gandi_put = requests
+            .iter()
+            .find(|request| request.method == "PUT")
+            .expect("gandi put");
+        let body: Value = serde_json::from_str(&gandi_put.body).unwrap();
+        assert_eq!(body["rrset_values"][0], "\"txt-value-123\"");
     }
 
     #[tokio::test]
@@ -4992,6 +6180,9 @@ mod tests {
         assert!(post.header("X-Sdk-Date").is_some());
         let body: Value = serde_json::from_str(&post.body).unwrap();
         assert_eq!(body["name"], "_acme-challenge.example.com.");
+        assert_eq!(body["type"], "TXT");
+        // v2 minimum TTL is 300 even when 60 was requested.
+        assert_eq!(body["ttl"], 300);
         assert_eq!(body["records"][0], "\"txt-value-123\"");
     }
 
@@ -5046,5 +6237,74 @@ mod tests {
         let body: Value = serde_json::from_str(&post.body).unwrap();
         assert_eq!(body["name"], "_acme-challenge.example.com.");
         assert_eq!(body["rrdatas"][0], "\"txt-value-123\"");
+    }
+
+    #[tokio::test]
+    async fn huawei_update_existing_mock() {
+        let (base, requests) = mock_server(|method, path, _| {
+            if path.starts_with("/v2/zones?") {
+                (
+                    200,
+                    r#"{"zones":[{"id":"zone1","name":"example.com."}]}"#.to_string(),
+                )
+            } else if method == "GET" && path.contains("/recordsets?") {
+                (
+                    200,
+                    r#"{"recordsets":[{"id":"rs1","name":"_acme-challenge.example.com.","type":"TXT","ttl":600,"records":["\"other-value\""]}]}"#
+                        .to_string(),
+                )
+            } else if method == "PUT" {
+                (202, "{}".to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+        let provider = HuaweiProvider {
+            client: Client::new(),
+            access_key: "huawei-ak".to_string(),
+            secret_key: "huawei-secret".to_string(),
+            zone_name: None,
+            ttl: 60,
+            base,
+        };
+        let handle = provider.create(&record()).await.expect("create");
+        provider.delete(&handle).await.expect("delete");
+        let requests = captured(&requests);
+        let puts: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 2);
+        let body: Value = serde_json::from_str(&puts[0].body).unwrap();
+        assert_eq!(body["name"], "_acme-challenge.example.com.");
+        assert_eq!(body["type"], "TXT");
+        assert_eq!(body["ttl"], 600);
+        assert_eq!(body["records"].as_array().unwrap().len(), 2);
+        let body: Value = serde_json::from_str(&puts[1].body).unwrap();
+        assert_eq!(body["name"], "_acme-challenge.example.com.");
+        assert_eq!(body["ttl"], 600);
+        assert_eq!(body["records"][0], "\"other-value\"");
+    }
+
+    #[tokio::test]
+    async fn duckdns_second_different_value_rejected_mock() {
+        let (base, _requests) = mock_server(|_, _, _| (200, "OK".to_string())).await;
+        let provider = DuckDnsProvider {
+            client: Client::new(),
+            api_token: "duck-token".to_string(),
+            override_domain: Some("myhost.duckdns.org".to_string()),
+            base,
+        };
+        let handle = provider.create(&record()).await.expect("first create");
+        let mut second = record();
+        second.value = "different-value".to_string();
+        let error = provider
+            .create(&second)
+            .await
+            .expect_err("second different value must not overwrite the first");
+        assert!(error.to_string().contains("single TXT"), "{error}");
+        provider.delete(&handle).await.expect("delete first");
+        provider.create(&second).await.expect("create after delete");
     }
 }

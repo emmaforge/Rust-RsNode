@@ -39,7 +39,7 @@ rsnode
 | --- | --- |
 | 完整服务名 | `rsnode-1-123456789` |
 | machine_id | `1` |
-| PxBoard 机器 | `pxboard-1` |
+| 存量 PxBoard 机器（仅清理） | `pxboard-1` |
 | 节点实例 | `node-7`（或完整实例 id `node-7-<api_hash>`） |
 | 实例后缀 | `1-123456789` |
 | `all` | 作用于全部实例 |
@@ -48,10 +48,10 @@ rsnode
 rsnode restart 1              # 只重启 machine_id = 1 的实例
 rsnode log -f 1-123456789     # 跟踪一个实例的日志
 rsnode stop all               # 停止全部
-rsnode restart pxboard-1      # 只重启 PxBoard 编号为 1 的机器
+rsnode uninstall --panel-type pxboard --machine-id 1  # 清理存量 PxBoard 实例（绑定已移除）
 ```
 
-数字选择器会选择两种面板中相同编号的机器。卸载指定机器时默认查找 Xboard；PxBoard 使用 `rsnode uninstall --panel-type pxboard --machine-id 1`。完整 PxBoard 实例后缀为 `pxboard-<machine_id>-<api_hash>`。
+数字选择器会选择两种面板中相同编号的机器。卸载指定机器时默认查找 Xboard；存量 PxBoard 实例用 `rsnode uninstall --panel-type pxboard --machine-id 1` 清理（PxBoard 绑定已移除，不能再新建）。完整 PxBoard 实例后缀为 `pxboard-<machine_id>-<api_hash>`。
 
 ## 交互菜单
 

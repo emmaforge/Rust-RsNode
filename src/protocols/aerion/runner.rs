@@ -11,6 +11,21 @@ pub(super) struct RunningServer {
     pub(super) handles: Vec<JoinHandle<anyhow::Result<()>>>,
 }
 
+/// Dropping a RunningServer must never leave an orphan listener
+/// holding the port: a bare JoinHandle drop detaches the task.
+/// Every error path that drops the server (failed replace_users,
+/// failed verify, rollback) now aborts the listener tasks.
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.stop();
+        }
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
 pub(super) fn spawn_running_server(
     protocol: ProtocolKind,
     config: BuiltServerConfig,
@@ -25,19 +40,16 @@ pub(super) fn spawn_running_server(
             })]
         }
         BuiltServerConfig::Flux(config) => {
+            let Some(flux_state) = flux_state else {
+                anyhow::bail!("Flux controller state not configured");
+            };
             let stop_token = ::aerion::ListenerStopToken::new();
             let task_stop = stop_token.clone();
             stop = Some(stop_token);
             vec![spawn_aerion_task(protocol, async move {
-                ::aerion::start_flux_server_with_state(
-                    config,
-                    flux_state
-                        .as_ref()
-                        .expect("Flux controller state configured"),
-                    task_stop,
-                )?
-                .wait()
-                .await
+                ::aerion::start_flux_server_with_state(config, &flux_state, task_stop)?
+                    .wait()
+                    .await
             })]
         }
         BuiltServerConfig::Hysteria(config) => vec![spawn_aerion_task(protocol, async move {
