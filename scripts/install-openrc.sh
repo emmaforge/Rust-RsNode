@@ -2001,10 +2001,10 @@ install_service() {
   local systemd_existing=()
   local _ng_saved_1; _ng_saved_1="$(shopt -p nullglob || true)"; shopt -s nullglob
   systemd_existing=(
-    /etc/systemd/system/${SERVICE_NAME}.service /etc/systemd/system/${SERVICE_NAME}-*.service
-    /etc/systemd/system/${LEGACY_SERVICE_NAME}.service /etc/systemd/system/${LEGACY_SERVICE_NAME}-*.service
-    /etc/systemd/system/${OLD_SERVICE_NAME}.service /etc/systemd/system/${OLD_SERVICE_NAME}-*.service
-    /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}.service /etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}-*.service
+    "/etc/systemd/system/${SERVICE_NAME}.service" "/etc/systemd/system/${SERVICE_NAME}-"*.service
+    "/etc/systemd/system/${LEGACY_SERVICE_NAME}.service" "/etc/systemd/system/${LEGACY_SERVICE_NAME}-"*.service
+    "/etc/systemd/system/${OLD_SERVICE_NAME}.service" "/etc/systemd/system/${OLD_SERVICE_NAME}-"*.service
+    "/etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}.service" "/etc/systemd/system/${OLD_LEGACY_SERVICE_NAME}-"*.service
   )
   eval "$_ng_saved_1"
   if [[ ${#systemd_existing[@]} -gt 0 ]]; then
@@ -2350,7 +2350,7 @@ remove_all_nodes() {
 }
 
 uninstall() {
-  local spec panel_api machine_id instance_id skip_machine_id spec_machine_id spec_panel_type spec_mode node_id
+  local spec panel_api machine_id instance_id skip_machine_id spec_panel_type spec_mode node_id
   require_linux
   prepare_legacy_uninstall_paths
 

@@ -131,7 +131,7 @@ for scan_file in "${scan_files[@]}"; do
   # audit21 L09: any depth under src/, not just three levels.
   case "$scan_file" in
     src/*.rs|crates/*.rs|build.rs)
-      case "$scan_file" in */tests.rs|*/tests/*|src/tests.rs) ;; *) prod_rs+=("$scan_file") ;; esac
+      case "$scan_file" in */tests.rs|*/tests/*) ;; *) prod_rs+=("$scan_file") ;; esac
       ;;
   esac
 done
@@ -173,13 +173,16 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 not found; cannot verify encoded pure-Rust surface." >&2
   exit 1
 fi
-printf '%s\0' "${scan_files[@]}" | python3 - <<'PYEOF'
+# audit34: filenames via argv; stdin is the heredoc
+# script (pipe+heredoc fed python an empty stdin, so
+# the encoded-form scan silently scanned zero files).
+python3 - "${scan_files[@]}" <<'PYEOF'
 import pathlib, re, sys, urllib.parse
 spawn = re.compile(r"Command\s*(?:/\*.*?\*/\s*)?::\s*(?:/\*.*?\*/\s*)?new\b|\binclude!\s*\(|\b(execveat|execve|posix_spawn|exec[lvp]e?|system|popen)\s*\(|\.\s*exec\s*\(|\bpre_exec\b|process::Command\s+as\s+\w+|use\s+(std|tokio)::process::\*|use\s+(std|tokio)::process::\{[^}]*\bCommand\b|type\s+\w+\s*=\s*(std::|tokio::)?process::Command", re.I|re.S)
 download = re.compile(r"(?:https?|git)://[^\s\"']+/(sing-box|singbox|xray-core|xray|mihomo|clash)(/|[-_.?&#]|$)", re.I)
 path_attr = re.compile(r'#\[(?:path\s*=\s*"([^"]+)"|cfg_attr\((?:[^()]|\([^()]*\))*path\s*=\s*"([^"]+)")')
 bad = []
-for name in sys.stdin.buffer.read().decode().split("\0"):
+for name in sys.argv[1:]:
     if not name:
         continue
     raw = pathlib.Path(name).read_bytes()

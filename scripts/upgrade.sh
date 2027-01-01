@@ -1482,7 +1482,7 @@ discover_restart_targets() {
     systemd)
       for unit_name in "${DISCOVERED_UNITS[@]}"; do
         unit_is_migration_handled "$unit_name" && continue
-        case "$(systemctl show -p ActiveState --value "$unit_name" 29>&- 7>&- >/dev/null || true)" in
+        case "$(systemctl show -p ActiveState --value "$unit_name" 9>&- 7>&- 2>/dev/null || true)" in
           active|activating|reloading|failed)
             RESTART_TARGET_UNITS+=("$unit_name")
             ;;

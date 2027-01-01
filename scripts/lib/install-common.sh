@@ -563,6 +563,13 @@ print_bind_later_guidance() {
 }
 
 validate_args() {
+  # audit34: direct callers (tests, manager bind) may not
+  # have run parse_args; unset selector arrays must read
+  # as empty under set -u, not abort validation.
+  if [[ -z "${TARGET_MACHINE_IDS+x}" ]]; then TARGET_MACHINE_IDS=(); fi
+  if [[ -z "${TARGET_NODE_IDS+x}" ]]; then TARGET_NODE_IDS=(); fi
+  if [[ -z "${TARGET_INSTANCE_IDS+x}" ]]; then TARGET_INSTANCE_IDS=(); fi
+  if [[ -z "${XBOARD_SPECS+x}" ]]; then XBOARD_SPECS=(); fi
   PANEL_TYPE="${PANEL_TYPE:-xboard}"
   case "$PANEL_TYPE" in
     xboard) ;;
@@ -1404,7 +1411,7 @@ openrc_command_user() {
         if (( _cmd_pos )); then
           case "$_tok" in
             if|for|while|until|case|select) _depth=$((_depth + 1)) ;;
-            fi|done|esac) _depth=$((_depth - 1)); (( _depth < 0 )) && _depth=0 ;;
+            fi|done|'esac') _depth=$((_depth - 1)); (( _depth < 0 )) && _depth=0 ;;
           esac
         fi
         # then/do/else/elif are keywords only in command
@@ -3029,13 +3036,12 @@ DEFAULT_LOG_DIR="/var/log/rsnode"
 DEFAULT_RUN_DIR="/run/rsnode"
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# Command name is lowercase rsnode; DISPLAY_NAME is the
-# user-facing product name. OLD_NAME is the pre-rename spelling,
+# Command name is lowercase rsnode. OLD_NAME is the
+# pre-rename spelling,
 # kept only so a not-yet-migrated install (old units, support dir
 # or binary) stays manageable until install/upgrade migrates it;
 # the placeholder is filled in by write_management_script.
 PROG_NAME="rsnode"
-DISPLAY_NAME="RsNode"
 OLD_NAME="__OLD_NAME__"
 OLD_SERVICE_NAME="$OLD_NAME"
 OLD_LEGACY_SERVICE_NAME="${OLD_NAME}-anytls"
@@ -3799,6 +3805,7 @@ run_update() {
   # makes the subshell acquisition a no-op.
   (
     acquire_install_lock
+    # shellcheck disable=SC2097,SC2098 # group default reads parent SERVICE_USER; prefix vars reach helper only
     SERVICE_NAME="$SERVICE_NAME" LEGACY_SERVICE_NAME="$LEGACY_SERVICE_NAME" SERVICE_USER="${SERVICE_USER:-rsnode}" SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER:-rsnode}}" bash "$helper" --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --state-dir "$STATE_DIR" --log-dir "$LOG_DIR" --run-dir "$RUN_DIR" --openrc-dir "$OPENRC_DIR" "$@"
   )
 }
@@ -3809,6 +3816,7 @@ run_uninstall() {
   require_helper_script "$helper"
   (
     acquire_install_lock
+    # shellcheck disable=SC2097,SC2098 # group default reads parent SERVICE_USER; prefix vars reach helper only
     SERVICE_NAME="$SERVICE_NAME" LEGACY_SERVICE_NAME="$LEGACY_SERVICE_NAME" SERVICE_USER="${SERVICE_USER:-rsnode}" SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER:-rsnode}}" bash "$helper" --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --state-dir "$STATE_DIR" --log-dir "$LOG_DIR" --run-dir "$RUN_DIR" --openrc-dir "$OPENRC_DIR" --uninstall "$@"
   )
 }
@@ -4055,6 +4063,7 @@ menu_is_tty() {
 menu_read() {
   local prompt="$1"
   local -n menu_read_ref="$2"
+  # shellcheck disable=SC2034 # read writes through the nameref to caller var
   if ! IFS= read -r -p "$prompt" menu_read_ref; then
     return 1
   fi
@@ -4066,6 +4075,7 @@ menu_read() {
 menu_read_secret() {
   local prompt="$1"
   local -n menu_read_secret_ref="$2"
+  # shellcheck disable=SC2034 # read writes through the nameref to caller var
   if ! IFS= read -r -s -p "$prompt" menu_read_secret_ref; then
     echo >&2
     return 1
@@ -4106,7 +4116,7 @@ unit_active_state() {
   local unit="$1" state=""
   case "$SERVICE_MANAGER" in
     systemd)
-      state="$(systemctl is-active "$unit" 29>&- 7>&- >/dev/null || true)"
+      state="$(systemctl is-active "$unit" 9>&- 7>&- 2>/dev/null || true)"
       ;;
     openrc)
       if rc-service "$unit" status 9>&- 7>&- >/dev/null 2>&1; then
@@ -4123,7 +4133,7 @@ unit_enabled_state() {
   local unit="$1" state=""
   case "$SERVICE_MANAGER" in
     systemd)
-      state="$(systemctl is-enabled "$unit" 29>&- 7>&- >/dev/null || true)"
+      state="$(systemctl is-enabled "$unit" 9>&- 7>&- 2>/dev/null || true)"
       ;;
     openrc)
       if rc-update show default 2>/dev/null | grep -qw "$unit"; then
@@ -4885,7 +4895,8 @@ run_bounded_3() {
 }
 
 probe_health_port() {
-  local port="$1" binary="$(manager_binary_path)"
+  local port="$1" binary
+  binary="$(manager_binary_path)"
   if [[ -f "$binary" && -x "$binary" && -s "$binary" && ! -L "$binary" ]]; then
     run_bounded_3 "$binary" health --port "$port" >/dev/null 2>&1
     return
@@ -5254,7 +5265,8 @@ cmd_health() {
 }
 
 show_version() {
-  local binary="$(manager_binary_path)"
+  local binary
+  binary="$(manager_binary_path)"
   if [[ -f "$binary" && -x "$binary" && -s "$binary" && ! -L "$binary" ]]; then
     "$binary" --version
   else
@@ -5471,6 +5483,7 @@ menu_bind_node() {
   if [[ -n "$node_type" ]]; then
     bind_args+=(--node-type "$node_type")
   fi
+  # shellcheck disable=SC2097,SC2098 # group default reads parent SERVICE_USER; prefix vars reach helper only
   SERVICE_NAME="$SERVICE_NAME" LEGACY_SERVICE_NAME="$LEGACY_SERVICE_NAME" SERVICE_USER="${SERVICE_USER:-rsnode}" SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER:-rsnode}}" RSNODE_PANEL_KEY="$panel_key" bash "$helper" "${bind_args[@]}" || status=$?
   unset panel_key
   return "$status"
@@ -5538,6 +5551,7 @@ menu_bind_machine() {
   # up in `ps`. install.sh/install-openrc.sh read RSNODE_PANEL_KEY in
   # parse_args; the download path still sha256-verifies the bundle.
   MENU_EXIT_AFTER=1
+  # shellcheck disable=SC2097,SC2098 # group default reads parent SERVICE_USER; prefix vars reach helper only
   SERVICE_NAME="$SERVICE_NAME" LEGACY_SERVICE_NAME="$LEGACY_SERVICE_NAME" SERVICE_USER="${SERVICE_USER:-rsnode}" SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER:-rsnode}}" RSNODE_PANEL_KEY="$panel_key" bash "$helper" \
     --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --state-dir "$STATE_DIR" \
     --log-dir "$LOG_DIR" --run-dir "$RUN_DIR" --openrc-dir "$OPENRC_DIR" \
@@ -5555,7 +5569,8 @@ menu_bind_machine() {
 # binaries print the pre-rename name); an older binary
 # without the aerion line is reported as unknown rather than guessed.
 show_kernel_version() {
-  local binary="$(manager_binary_path)" output rsnode_version aerion_version
+  local binary output rsnode_version aerion_version
+  binary="$(manager_binary_path)"
   if [[ ! -f "$binary" || ! -x "$binary" || ! -s "$binary" || -L "$binary" ]]; then
     echo "未找到 RsNode 二进制：$binary（尚未安装？）" >&2
     return 1
@@ -8362,6 +8377,7 @@ prompt_instance_selector() {
       stem="$(basename "$config_path" .toml)"
       machine_id="$(config_field "$config_path" machine_id)"
       if [[ "$choice" == "$stem" || "$choice" == "$machine_id" ]]; then
+        # shellcheck disable=SC2034 # nameref assignment to caller var
         selector_ref="$stem"
         return 0
       fi
@@ -8421,7 +8437,7 @@ parse_block_rule_selection() {
         start="${token%%-*}"
         end="${token##*-}"
         if ! [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] \
-           || [[ "10#$start" -lt 1 || "10#$end" -gt ${#BLOCK_RULE_MENU[@]} || "10#$start" -gt "10#$end" ]]; then
+           || (( 10#$start < 1 || 10#$end > ${#BLOCK_RULE_MENU[@]} || 10#$start > 10#$end )); then
           return 1
         fi
         for ((n = 10#$start; n <= 10#$end; n++)); do
@@ -8432,7 +8448,7 @@ parse_block_rule_selection() {
         return 1
         ;;
       *)
-        if [[ "10#$token" -lt 1 || "10#$token" -gt ${#BLOCK_RULE_MENU[@]} ]]; then
+        if (( 10#$token < 1 || 10#$token > ${#BLOCK_RULE_MENU[@]} )); then
           return 1
         fi
         picked[$((10#$token - 1))]=1
@@ -8833,7 +8849,7 @@ cmd_bind() {
       --node-type|--node-type=*) _canon=node-type ;;
       --panel-type|--panel-type=*) _canon=panel-type ;;
       --kernel|--kernel=*) _canon=kernel ;;
-      --health-port|--health-port=*) _canon=health-port ;;
+      --health-port|--health-port=*) _canon='health-port' ;;
       --allow-insecure-panel) _canon=allow-insecure-panel ;;
       --skip-panel-check) _canon=skip-panel-check ;;
       -h|--help) _canon=help ;;
@@ -9098,6 +9114,7 @@ cmd_bind() {
       if [[ -n "$health_port" ]]; then
         bind_args+=(--health-port "$health_port")
       fi
+      # shellcheck disable=SC2097,SC2098 # group default reads parent SERVICE_USER; prefix vars reach helper only
       SERVICE_NAME="$SERVICE_NAME" LEGACY_SERVICE_NAME="$LEGACY_SERVICE_NAME" SERVICE_USER="${SERVICE_USER:-rsnode}" SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER:-rsnode}}" RSNODE_PANEL_KEY="$token" bash "$helper" "${bind_args[@]}" || status=$?
       unset token
       return "$status"
@@ -9156,7 +9173,8 @@ cmd_bind() {
 
 cmd_config() {
   local subcommand="${1:-}"
-  local binary="$(manager_binary_path)"
+  local binary
+  binary="$(manager_binary_path)"
   case "$subcommand" in
     -h|--help)
       action_usage
@@ -9203,7 +9221,7 @@ cmd_config() {
           --protocol|--protocol=*) _canon=protocol ;;
           --server-port|--server-port=*) _canon=server-port ;;
           --tls|--tls=*) _canon=tls ;;
-          --health-port|--health-port=*) _canon=health-port ;;
+          --health-port|--health-port=*) _canon='health-port' ;;
           --allow-insecure-panel|--allow-insecure-panel=*) _canon=allow-insecure-panel ;;
           --force|--force=*) _canon=force ;;
           --kernel|--kernel=*) _canon=kernel ;;
@@ -9299,6 +9317,7 @@ cmd_config() {
         _id_val="${node_id#"${node_id%%[![:space:]]*}"}"; _id_val="${_id_val%"${_id_val##*[![:space:]]}"}"
         _id_val="${_id_val#+}"
         while [[ "$_id_val" == 0?* ]]; do _id_val="${_id_val#0}"; done
+        # shellcheck disable=SC2071 # equal-length digit strings: lexicographic == numeric (i64 max)
         if [[ ! "$_id_val" =~ ^[1-9][0-9]*$ ]] || [[ ${#_id_val} -gt 19 ]] \
             || { [[ ${#_id_val} -eq 19 ]] && [[ "$_id_val" > "9223372036854775807" ]]; }; then
           echo "config init --node-id must be a positive integer" >&2; return 1
@@ -9309,6 +9328,7 @@ cmd_config() {
         _id_val="${machine_id#"${machine_id%%[![:space:]]*}"}"; _id_val="${_id_val%"${_id_val##*[![:space:]]}"}"
         _id_val="${_id_val#+}"
         while [[ "$_id_val" == 0?* ]]; do _id_val="${_id_val#0}"; done
+        # shellcheck disable=SC2071 # equal-length digit strings: lexicographic == numeric (i64 max)
         if [[ ! "$_id_val" =~ ^[1-9][0-9]*$ ]] || [[ ${#_id_val} -gt 19 ]] \
             || { [[ ${#_id_val} -eq 19 ]] && [[ "$_id_val" > "9223372036854775807" ]]; }; then
           echo "config init --machine-id must be a positive integer" >&2; return 1

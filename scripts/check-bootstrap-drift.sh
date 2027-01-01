@@ -60,52 +60,17 @@ extract() {
       echo "bootstrap extract failed for $fn in $1" >&2
       exit 1
     fi
-    # audit15 L-26: a column-0 } inside a heredoc
-    # truncates the extract; brace balance catches it.
-    # audit23 L11: braces inside strings/comments
-    # do not count toward balance.
-    read -r opens closes <<EOF2
-$(printf '%s' "$block" | python3 - <<'PYEOF'
-import re, sys
-text = sys.stdin.read()
-# audit24 L17: heredoc bodies are data, not code --
-# braces inside them do not count. Strip lines
-# between <<EOF / <<'EOF' and the terminator.
-lines, kept, heredoc = text.splitlines(), [], None
-for line in lines:
-    if heredoc is not None:
-        if line.strip() == heredoc:
-            heredoc = None
-        continue
-    kept.append(line)
-    m = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
-    if m and '<<<' not in line:
-        heredoc = m.group(1)
-text = "\n".join(kept)
-out, quote, i = [], None, 0
-while i < len(text):
-    ch = text[i]
-    if quote:
-        if ch == "\\" and quote == '"':
-            i += 2; continue
-        if ch == quote:
-            quote = None
-    elif ch in "'\"":
-        quote = ch
-    elif ch == "#" and (i == 0 or text[i-1] in " \t\n"):
-        while i < len(text) and text[i] != "\n":
-            i += 1
-        continue
-    else:
-        out.append(ch)
-    i += 1
-body = "".join(out)
-print(body.count("{"), body.count("}"))
-PYEOF
-)
-EOF2
-    if [ "$opens" -ne "$closes" ]; then
-      echo "bootstrap extract truncated for $fn in $1 (braces $opens/$closes)" >&2
+    # audit15 L-26: a column-0 } inside a heredoc or
+    # string truncates the awk extract; the truncated
+    # text no longer parses as a complete function.
+    # audit34: the old python brace counter never saw
+    # the block (pipe+heredoc SC2259: stdin was the
+    # script, counts always 0/0), and its naive quote
+    # tracking false-positives on "$(... '...' ...)"
+    # in resolve_release_tag once fed real input.
+    # bash -n is the authoritative truncation check.
+    if ! printf '%s\n' "$block" | bash -n 2>/dev/null; then
+      echo "bootstrap extract truncated for $fn in $1 (unparseable)" >&2
       exit 1
     fi
     printf '%s\n' "$block"
@@ -142,24 +107,23 @@ diff "$tmpdir"/bootstrap-install.txt "$tmpdir"/bootstrap-upgrade.txt
 # identical in the two installers (upgrade.sh has
 # no loader); diff it explicitly with the same
 # definition-count/truncation checks.
-for fn in load_common_or_bootstrap; do
-  for file in scripts/install.sh scripts/install-openrc.sh; do
-    defs="$(grep -Ec "^[[:space:]]*${fn}[[:space:]]*\\(\\)[[:space:]]*(\\{|\\()|^[[:space:]]*function[[:space:]]+${fn}([[:space:]]*\\(\\))?[[:space:]]*(\\{|\\()|^[[:space:]]*${fn}[[:space:]]*\\(\\)[[:space:]]*$" "$file" || true)"
-    if [ "$defs" != "1" ]; then
-      echo "expected exactly 1 definition of $fn in $file, found $defs" >&2
-      exit 1
-    fi
-  done
-  awk -v fn="$fn" '$0 ~ "^" fn "\\(\\) \\{" {p=1} p {print} p && /^\}/ {exit}' \
-    scripts/install.sh > "$tmpdir"/bootstrap-loader.txt
-  awk -v fn="$fn" '$0 ~ "^" fn "\\(\\) \\{" {p=1} p {print} p && /^\}/ {exit}' \
-    scripts/install-openrc.sh > "$tmpdir"/bootstrap-loader-openrc.txt
-  if [ ! -s "$tmpdir"/bootstrap-loader.txt ] || [ ! -s "$tmpdir"/bootstrap-loader-openrc.txt ]; then
-    echo "bootstrap extract failed for $fn" >&2
+fn=load_common_or_bootstrap
+for file in scripts/install.sh scripts/install-openrc.sh; do
+  defs="$(grep -Ec "^[[:space:]]*${fn}[[:space:]]*\\(\\)[[:space:]]*(\\{|\\()|^[[:space:]]*function[[:space:]]+${fn}([[:space:]]*\\(\\))?[[:space:]]*(\\{|\\()|^[[:space:]]*${fn}[[:space:]]*\\(\\)[[:space:]]*$" "$file" || true)"
+  if [ "$defs" != "1" ]; then
+    echo "expected exactly 1 definition of $fn in $file, found $defs" >&2
     exit 1
   fi
-  diff "$tmpdir"/bootstrap-loader.txt "$tmpdir"/bootstrap-loader-openrc.txt
 done
+awk -v fn="$fn" '$0 ~ "^" fn "\\(\\) \\{" {p=1} p {print} p && /^\}/ {exit}' \
+  scripts/install.sh > "$tmpdir"/bootstrap-loader.txt
+awk -v fn="$fn" '$0 ~ "^" fn "\\(\\) \\{" {p=1} p {print} p && /^\}/ {exit}' \
+  scripts/install-openrc.sh > "$tmpdir"/bootstrap-loader-openrc.txt
+if [ ! -s "$tmpdir"/bootstrap-loader.txt ] || [ ! -s "$tmpdir"/bootstrap-loader-openrc.txt ]; then
+  echo "bootstrap extract failed for $fn" >&2
+  exit 1
+fi
+diff "$tmpdir"/bootstrap-loader.txt "$tmpdir"/bootstrap-loader-openrc.txt
 # Fourth lock copy lives in the generated manager
 # script inside install-common.sh; it must match too,
 # with the same definition-count/truncation checks

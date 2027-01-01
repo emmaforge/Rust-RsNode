@@ -2318,7 +2318,7 @@ remove_all_nodes() {
 }
 
 uninstall() {
-  local spec panel_api machine_id instance_id skip_machine_id spec_machine_id spec_panel_type spec_mode node_id
+  local spec panel_api machine_id instance_id skip_machine_id spec_panel_type spec_mode node_id
   require_linux
   prepare_legacy_uninstall_paths
 

@@ -104,7 +104,11 @@ for name in ('install.sh', 'install-openrc.sh'):
 # audit22/23 L01/L11: PIPESTATUS capture must be real code
 # (not a comment) adjacent to the wget sidecar pipeline.
 common = strip_comments((root / 'scripts/lib/install-common.sh').read_text())
-idx = common.find('sidecar_pipe=("${PIPESTATUS[@]}")')
+# audit34: strip_comments blanks quoted contents, so the
+# capture reads sidecar_pipe=("   ") in stripped text;
+# searching for the literal ${PIPESTATUS[@]} never matched.
+_m = re.search(r'sidecar_pipe=\("\s+"\)', common)
+idx = _m.start() if _m else -1
 _window = common[max(0, idx-600):idx] if idx >= 0 else ''
 if idx < 0 or '_wget_side' not in _window:
     sys.exit('geo wget sidecar PIPESTATUS guard missing or not by the wget pipeline')
@@ -369,10 +373,14 @@ EOF
     echo "upgrade.sh left the pre-rename binary/support behind" >&2
     exit 1
   }
-  [[ ! -e "$PREFIX/bin/${OLD_NAME}-anytls" ]] || {
-    echo "upgrade.sh did not remove the legacy anytls binary" >&2
+  # audit25 L20: --no-restart defers legacy-binary removal
+  # (still-running processes keep their binary); finalize
+  # on the next service-restarting run removes it.
+  [[ -e "$PREFIX/bin/${OLD_NAME}-anytls" ]] || {
+    echo "upgrade.sh removed the legacy anytls binary despite --no-restart" >&2
     exit 1
   }
+  assert_contains "pre-rename units and directories were kept" "$stderr_path" "upgrade.sh did not report deferred migration cleanup"
   [[ -f "$CONFIG_DIR/machines/${expected_instance}.toml" ]] || {
     echo "upgrade.sh did not migrate the legacy numeric config name" >&2
     exit 1
@@ -410,7 +418,7 @@ test_upgrade_removes_stale_numeric_systemd_unit() (
   STATE_DIR="$tmp_root/state"
   OPENRC_DIR="$tmp_root/openrc"
   install -d "$PREFIX/bin" "$CONFIG_DIR/machines" "$STATE_DIR" "$OPENRC_DIR" /etc/systemd/system
-  printf '#!/usr/bin/env bash\nPROG_NAME="rsnode"\n' > "$PREFIX/bin/${OLD_NAME}"
+  printf '#!/usr/bin/env bash\nPROG_NAME="rsnode"\nacquire_install_lock() { :; }\n' > "$PREFIX/bin/${OLD_NAME}"
   chmod 0755 "$PREFIX/bin/${OLD_NAME}"
   ln -s "$OLD_NAME" "$PREFIX/bin/rsnode"
   cat > "$unit_path" <<'EOF'
@@ -581,15 +589,19 @@ printf "v0.1.99\n"'
 set -euo pipefail
 out=""
 url=""
+wfmt=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    -w) shift 2 ;;
+    -w) wfmt="$2"; shift 2 ;;
     http*) url="$1"; shift ;;
     *) shift ;;
   esac
 done
 if [[ "$url" == *rsnode-v0.1.98* ]]; then
+  # Definitive 404 (audit24 L20): report the code like
+  # real curl -w, so the legacy-name fallback triggers.
+  [[ -n "$wfmt" ]] && printf "404"
   exit 22
 elif [[ "$url" == *.sig ]]; then
   # Unsigned fake release: definitive 404 exercises the
@@ -603,9 +615,14 @@ elif [[ "$url" == *.sha256 ]]; then
   else
     (cd "$(dirname "$RSNODE_FAKE_RELEASE_TARBALL")" && sha256sum "$(basename "$RSNODE_FAKE_RELEASE_TARBALL")") > "$out"
   fi
+  # audit34: bootstrap reads %{http_code} via -w; the
+  # fake must report it like real curl.
+  [[ -n "$wfmt" ]] && printf "200"
 else
   cp "$RSNODE_FAKE_RELEASE_TARBALL" "$out"
+  [[ -n "$wfmt" ]] && printf "200"
 fi
+exit 0
 FAKE_CURL_EOF
   chmod 0755 "$fake_bin/curl"
 
@@ -679,6 +696,9 @@ test_upgrade_respects_install_lock() (
   # must wait, give up, and refuse instead of interleaving
   # binary replacement with the lock holder.
   exec 8>"$tmp_root/install.lock"
+  # Lock hardening refuses group/other-readable lock files;
+  # the fixture lock must be tight like a real one.
+  chmod 600 "$tmp_root/install.lock"
   flock -x 8
   if RSNODE_LOCK_FILE="$tmp_root/install.lock" RSNODE_LOCK_WAIT=1 \
       bash "$bundle_dir/upgrade.sh" --prefix "$tmp_root/prefix" \
@@ -2046,7 +2066,7 @@ exit 0'
     install -d "$1/bin" "$1/lib/${OLD_NAME}" "$2/machines" "$state_dir" /etc/systemd/system
     make_fake_binary_stub "$1/lib/${OLD_NAME}/${OLD_NAME}"
     echo "# old-binary" >> "$1/lib/${OLD_NAME}/${OLD_NAME}"
-    printf '#!/usr/bin/env bash\nPROG_NAME="rsnode"\n' > "$1/bin/${OLD_NAME}"
+    printf '#!/usr/bin/env bash\nPROG_NAME="rsnode"\nacquire_install_lock() { :; }\n' > "$1/bin/${OLD_NAME}"
     chmod 0755 "$1/bin/${OLD_NAME}"
     ln -sf "$OLD_NAME" "$1/bin/rsnode"
     cat > "$2/machines/$3.toml" <<EOF
@@ -2526,7 +2546,8 @@ test_audit31_guards() (
         purge) PURGE=1 ;;
         pxboard) PANEL_TYPE="pxboard"; TARGET_MACHINE_IDS=() ;;
         version) VERSION="v1.2.3" ;;
-        health) HEALTH_PORT_SET=1; HEALTH_PORT=65530 ;;
+        # export: HEALTH_PORT is read by validate_args (SC2034)
+        health) HEALTH_PORT_SET=1; export HEALTH_PORT=65530 ;;
         # audit32 relevance: allow-insecure with no panel
         # address under uninstall; binding-scoped flags
         # with no binding under install; node-type next to
@@ -2554,6 +2575,7 @@ test_audit31_guards() (
   done
   # audit32 L32-1-3: --version latest under uninstall is
   # the allowed default spelling.
+  # shellcheck disable=SC2034 # globals below are read by validate_args
   (
     PANEL_API=""; PANEL_KEY=""; PANEL_MACHINE_ID=""; PANEL_NODE_ID=""
     PANEL_NODE_TYPE=""; PANEL_TYPE="xboard"; UNINSTALL=1
@@ -3236,6 +3258,7 @@ test_audit33_guards() (
   eval "$(awk '/^uninstall\(\) \{/{p=1} p{print} p&&/^\}/{exit}' \
     "$ROOT_DIR/scripts/install.sh")"
   run_uninstall_case33() {
+    # shellcheck disable=SC2034 # globals below are read by eval-extracted uninstall
     (
       require_linux() { :; }
       prepare_legacy_uninstall_paths() { :; }

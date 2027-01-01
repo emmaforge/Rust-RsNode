@@ -617,7 +617,10 @@ class MihomoProtocolTester:
             self.workdir = tempfile.mkdtemp(prefix=f"rsnode-mihomo-{self.protocol}-")
             config_path = os.path.join(self.workdir, "config.toml")
             with open(config_path, "w") as f:
+                # Local simulated panel is plain http; the
+                # https guard requires the explicit opt-in.
                 f.write(f'[panel]\napi = "http://127.0.0.1:{panel_port}"\n')
+                f.write("allow_insecure_panel = true\n")
                 f.write(f'key = "{PANEL_TOKEN}"\n')
                 f.write(f"machine_id = {MACHINE_ID}\n")
 
