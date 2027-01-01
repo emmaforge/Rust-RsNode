@@ -1,56 +1,765 @@
 name: Release
+
+# Rust toolchain is pinned to 1.100.1 (self-maintained, KK decision
+# 2026-12-28): it must not float with the upstream stable channel or
+# the runner image. To upgrade, change rust-toolchain.toml and every
+# `toolchain:` input in this repo's workflows in the same commit
+# (Aerion: ci.yml; NodeRS: ci.yml, protocol-test.yml, release.yml),
+# keeping Aerion and NodeRS on the same version, then let CI prove it.
+
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing tag to publish; leave empty for a dev build only'
+        required: false
+        default: ''
+        type: string
+
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  # Keyed by the release tag being published, not the dispatch
+  # ref: two dispatches for different tags from main must not
+  # serialize behind (or cancel into) each other, and a rerun
+  # for the same tag queues behind the first attempt.
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  BIN_NAME: rsnode
+  GNU_GLIBC_FLOOR: "2.36"
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'dev') || github.ref_name }}
+
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { target: x86_64-unknown-linux-gnu, suffix: linux-amd64 }
-          - { target: aarch64-unknown-linux-gnu, suffix: linux-arm64 }
+  validate-ref:
+    name: Validate release ref
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          targets: ${{ matrix.target }}
-      - name: Install cross linkers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref }}
+      - name: Tag must match Cargo version
+        # A v0.2.17 tag over a 0.2.16 Cargo.toml would ship
+        # bundles named for one version reporting another;
+        # installers bind the signed checksum name to the asset
+        # name, so the tag, bundle name and --version must agree.
+        # Dev dispatch (no tag) is exempt.
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-      - run: bash scripts/package-release-bundle.sh --release-tag ${{ github.ref_name }} --target ${{ matrix.target }} --asset-suffix ${{ matrix.suffix }}
-      - uses: actions/upload-artifact@v4
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            echo "dev build: no tag/version check"
+            exit 0
+          fi
+          # audit24 L08: TOML parse (version="x" spacing and
+          # workspace-inherited versions are valid shapes).
+          version="$(python3 -c '
+          import tomllib
+          data = tomllib.load(open("Cargo.toml", "rb"))
+          v = data["package"]["version"]
+          if isinstance(v, dict):
+              v = data["workspace"]["package"]["version"]
+          print(v)
+          ')"
+          if [ "$tag" != "v$version" ]; then
+            echo "tag $tag does not match Cargo.toml version $version (expected v$version); bump Cargo.toml or retag" >&2
+            exit 1
+          fi
+          echo "tag $tag matches Cargo.toml version $version"
+      - name: Dispatch tag must be an existing v* tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            case "$INPUT_TAG" in
+              v[0-9]*)
+                # audit24 L08: allowlist before the tag enters
+                # an API path (no /, .., or control chars).
+                case "$INPUT_TAG" in
+                  *[!A-Za-z0-9._+-]*|*..*)
+                    echo "release_tag has unsafe characters: $INPUT_TAG" >&2; exit 1 ;;
+                esac
+                ;;
+              *) echo "release_tag must be a v* tag, got: $INPUT_TAG" >&2; exit 1 ;;
+            esac
+            # API check, not git ls-remote: checkout runs with
+            # persist-credentials: false, and ls-remote would
+            # have no credentials for a private repository.
+            encoded_tag="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$INPUT_TAG")"
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$encoded_tag" >/dev/null
+          elif [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            [ "$REF_TYPE" = "tag" ] || { echo "release must run from a tag" >&2; exit 1; }
+            case "$REF_NAME" in v[0-9]*) ;; *) echo "tag must be v*: $REF_NAME" >&2; exit 1 ;; esac
+          fi
+      - name: Release guards (toolchain pins, installer guards, script syntax)
+        # audit25 L07 + audit32 M32-1-2/M32-5-4 + audit33
+        # M33-1-1/M33-5-1: a tag that never passed CI must
+        # not ship drifted scripts/pins. Tag pushes do not
+        # trigger ci.yml, so the installer guard (prescan
+        # anchor, bootstrap verify chain and implementation
+        # bodies, pubkey contract) AND the shared bootstrap
+        # drift checks (cross-script diff, eval/source
+        # bans, glibc floor) run here too; shellcheck
+        # absence fails closed instead of silently skipping.
+        run: |
+          set -euo pipefail
+          python3 scripts/toolchain_pins.py
+          python3 scripts/check-installer-guards.py
+          bash scripts/check-bootstrap-drift.sh
+          for f in scripts/*.sh scripts/lib/*.sh; do bash -n "$f"; done
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            echo "shellcheck not found; refusing to ship unchecked scripts" >&2
+            exit 1
+          fi
+          shellcheck -S warning scripts/*.sh scripts/lib/*.sh
+  build-gnu:
+    needs: validate-ref
+    name: Build GNU release bundle (linux-amd64, Debian 12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      # Digest-pinned 2026-12-28 (debian:12 manifest list); bump deliberately.
+      image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+    steps:
+      - name: Install GNU build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates 'curl=7.88.*' 'git=1:2.*' 'build-essential=12.*' 'pkg-config=1.*' 'cmake=3.25.*' 'clang=1:14.*' 'libclang-dev=1:14.*' 'llvm-dev=1:14.*' 'zstd=1.5.*' 'file=1:5.*'
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          name: rsnode-${{ matrix.suffix }}
-          path: dist/*.tar.gz*
+          persist-credentials: false
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          # Release binaries must not restore a cached target
+          # dir (audit13 L-18); registry cache only.
+          cache-targets: "false"
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Enforce pure Rust protocol implementation
+        run: bash scripts/verify-pure-rust.sh
+
+      - name: Run tests
+        run: cargo test --locked --offline
+
+      - name: Build release binary
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu
+
+      - name: Verify GNU glibc requirement
+        run: |
+          # audit18 L14: capture readelf first; a failing
+          # readelf in a pipeline without pipefail read as
+          # "no symbols" and skipped the floor check.
+          version_info="$(readelf --version-info "target/x86_64-unknown-linux-gnu/release/${BIN_NAME}")"
+          max_glibc="$(printf '%s' "$version_info" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n1 || true)"
+          printf 'max required glibc: %s; configured floor: %s\n' "$max_glibc" "$GNU_GLIBC_FLOOR"
+          test -n "$max_glibc"
+          dpkg --compare-versions "$max_glibc" le "$GNU_GLIBC_FLOOR"
+          # audit17 L26: libstdc++ symbol floors too (glibc
+          # 2.36-era distros ship GLIBCXX <= 3.4.30 / CXXABI
+          # <= 1.3.13; anything newer breaks the GNU leg there).
+          for sym in GLIBCXX CXXABI; do
+            max_sym="$(printf '%s' "$version_info" | grep -o "${sym}_[0-9.]*" | sed "s/${sym}_//" | sort -V | tail -n1 || true)"
+            printf 'max required %s: %s\n' "$sym" "${max_sym:-none}"
+            if [ -n "$max_sym" ]; then
+              case "$sym" in
+                GLIBCXX) dpkg --compare-versions "$max_sym" le 3.4.30 ;;
+                CXXABI) dpkg --compare-versions "$max_sym" le 1.3.13 ;;
+              esac
+            fi
+          done
+
+      - name: Prepare release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-release-bundle.sh \
+            --release-tag "${RELEASE_TAG}" \
+            --target x86_64-unknown-linux-gnu \
+            --asset-suffix linux-amd64
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-release-bundle-linux-amd64
+          # Only release assets: dist/ also holds the unpacked
+          # bundle directories, which upload-artifact would
+          # otherwise ship and break the publish asset assert
+          # (audit13 M-H).
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-arm64-gnu:
+    needs: validate-ref
+    name: Build GNU release bundle (linux-arm64, Debian 12)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    container:
+      # Digest-pinned 2026-12-28 (debian:12 manifest list); bump deliberately.
+      image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+    steps:
+      - name: Install GNU build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates 'curl=7.88.*' 'git=1:2.*' 'build-essential=12.*' 'pkg-config=1.*' 'cmake=3.25.*' 'clang=1:14.*' 'libclang-dev=1:14.*' 'llvm-dev=1:14.*' 'zstd=1.5.*' 'file=1:5.*'
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          # Release binaries must not restore a cached target
+          # dir (audit13 L-18); registry cache only.
+          cache-targets: "false"
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Enforce pure Rust protocol implementation
+        run: bash scripts/verify-pure-rust.sh
+
+      - name: Run tests
+        run: cargo test --locked --offline --target aarch64-unknown-linux-gnu
+
+      - name: Build release binary
+        run: cargo build --locked --release --target aarch64-unknown-linux-gnu
+
+      - name: Verify GNU glibc requirement
+        run: |
+          # audit18 L14: capture readelf first; a failing
+          # readelf in a pipeline without pipefail read as
+          # "no symbols" and skipped the floor check.
+          version_info="$(readelf --version-info "target/aarch64-unknown-linux-gnu/release/${BIN_NAME}")"
+          max_glibc="$(printf '%s' "$version_info" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n1 || true)"
+          printf 'max required glibc: %s; configured floor: %s\n' "$max_glibc" "$GNU_GLIBC_FLOOR"
+          test -n "$max_glibc"
+          dpkg --compare-versions "$max_glibc" le "$GNU_GLIBC_FLOOR"
+          for sym in GLIBCXX CXXABI; do
+            max_sym="$(printf '%s' "$version_info" | grep -o "${sym}_[0-9.]*" | sed "s/${sym}_//" | sort -V | tail -n1 || true)"
+            printf 'max required %s: %s\n' "$sym" "${max_sym:-none}"
+            if [ -n "$max_sym" ]; then
+              case "$sym" in
+                GLIBCXX) dpkg --compare-versions "$max_sym" le 3.4.30 ;;
+                CXXABI) dpkg --compare-versions "$max_sym" le 1.3.13 ;;
+              esac
+            fi
+          done
+
+      - name: Prepare release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-release-bundle.sh \
+            --release-tag "${RELEASE_TAG}" \
+            --target aarch64-unknown-linux-gnu \
+            --asset-suffix linux-arm64
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-release-bundle-linux-arm64
+          # Only release assets: dist/ also holds the unpacked
+          # bundle directories, which upload-artifact would
+          # otherwise ship and break the publish asset assert
+          # (audit13 M-H).
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-musl:
+    needs: validate-ref
+    name: Build musl release bundle (linux-amd64-musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      # Digest-pinned 2026-12-28 (ghcr.io manifest list for tag
+      # x86_64-musl); bump deliberately. The image only provides the
+      # musl cross linker/sysroot; the Rust toolchain itself is the
+      # pinned version installed by the step below, not the image's
+      # bundled (older, floating) one.
+      image: ghcr.io/rust-cross/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-unknown-linux-musl
+
+      - name: Resolve libclang path
+        run: |
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          # Release binaries must not restore a cached target
+          # dir (audit13 L-18); registry cache only.
+          cache-targets: "false"
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Enforce pure Rust protocol implementation
+        run: bash scripts/verify-pure-rust.sh
+
+      - name: Run tests
+        run: cargo test --locked --offline --target x86_64-unknown-linux-musl
+
+      - name: Build release binary
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+
+      - name: Prepare release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-release-bundle.sh \
+            --release-tag "${RELEASE_TAG}" \
+            --target x86_64-unknown-linux-musl \
+            --asset-suffix linux-amd64-musl
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-release-bundle-linux-amd64-musl
+          # Only release assets: dist/ also holds the unpacked
+          # bundle directories, which upload-artifact would
+          # otherwise ship and break the publish asset assert
+          # (audit13 M-H).
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-arm64-musl:
+    needs: validate-ref
+    name: Build musl release bundle (linux-arm64-musl)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    container:
+      # Digest-pinned 2026-12-28 (ghcr.io manifest list for tag
+      # aarch64-musl); bump deliberately. The image only provides the
+      # musl cross linker/sysroot; the Rust toolchain itself is the
+      # pinned version installed by the step below, not the image's
+      # bundled (older, floating) one.
+      image: ghcr.io/rust-cross/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-unknown-linux-musl
+
+      - name: Resolve libclang path
+        run: |
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          # Release binaries must not restore a cached target
+          # dir (audit13 L-18); registry cache only.
+          cache-targets: "false"
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Enforce pure Rust protocol implementation
+        run: bash scripts/verify-pure-rust.sh
+
+      - name: Run tests
+        run: cargo test --locked --offline --target aarch64-unknown-linux-musl
+
+      - name: Build release binary
+        run: cargo build --locked --release --target aarch64-unknown-linux-musl
+
+      - name: Prepare release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-release-bundle.sh \
+            --release-tag "${RELEASE_TAG}" \
+            --target aarch64-unknown-linux-musl \
+            --asset-suffix linux-arm64-musl
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-release-bundle-linux-arm64-musl
+          # Only release assets: dist/ also holds the unpacked
+          # bundle directories, which upload-artifact would
+          # otherwise ship and break the publish asset assert
+          # (audit13 M-H).
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
   publish:
-    needs: build
+    name: Publish Linux release assets
+    needs: [build-gnu, build-arm64-gnu, build-musl, build-arm64-musl]
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    if: github.event_name != 'workflow_dispatch' || inputs.release_tag != ''
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          merge-multiple: true
-      - name: Sign checksums (ed25519)
-        env:
-          UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY }}
+          path: dist-artifacts
+          # audit21 L10: no merge-multiple -- same-named files
+          # from different legs must not silently overwrite.
+          merge-multiple: false
+      - name: Flatten artifacts (duplicate names fail)
         run: |
-          cat *.sha256 > SHA256SUMS.txt
-          printf '%s' "$UPDATE_SIGNING_PRIVATE_KEY" > /tmp/signing.pem
-          openssl pkeyutl -sign -inkey /tmp/signing.pem -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
-          rm /tmp/signing.pem
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            *.tar.gz
-            *.tar.gz.sha256
-            SHA256SUMS.txt
-            SHA256SUMS.txt.sig
+          set -euo pipefail
+          mkdir -p dist
+          # audit22 L11: symlink artifacts reject, not ignored.
+          links="$(find dist-artifacts -type l -printf '%p\n')"
+          if [ -n "$links" ]; then
+            echo "symlink artifact entries:" >&2
+            printf '%s\n' "$links" >&2
+            exit 1
+          fi
+          # audit23 L11: FIFO/device/socket entries must not
+          # be silently ignored by the -type f flatten.
+          special="$(find dist-artifacts ! -type f ! -type d ! -type l -printf '%p\n')"
+          if [ -n "$special" ]; then
+            echo "special artifact entries:" >&2
+            printf '%s\n' "$special" >&2
+            exit 1
+          fi
+          dupes="$(find dist-artifacts -type f -printf '%f\n' | sort | uniq -d)"
+          if [ -n "$dupes" ]; then
+            echo "duplicate artifact file names across legs:" >&2
+            printf '%s\n' "$dupes" >&2
+            exit 1
+          fi
+          # audit25 L07: a bundle must come from its own leg
+          # directory (linux-release-bundle-<suffix>).
+          for _f in $(find dist-artifacts -type f -printf '%p\n'); do
+            _leg="$(printf '%s' "$_f" | cut -d/ -f2)"
+            _base="$(basename "$_f")"
+            case "$_base" in
+              *-"${_leg#linux-release-bundle-}".tar.gz|*-"${_leg#linux-release-bundle-}".tar.gz.sha256) ;;
+              *) echo "artifact $_base in wrong leg dir $_leg" >&2; exit 1 ;;
+            esac
+          done
+          find dist-artifacts -type f -exec mv -t dist/ {} +
+
+      - name: Assert exact release asset set
+        run: |
+          set -euo pipefail
+          # 4 architectures x (rsnode + legacy noders alias)
+          # bundles, each with its checksum: exactly these 16
+          # files, no more, no fewer. A missing architecture
+          # must fail here, not publish a partial release that
+          # only some installs can use.
+          expected=""
+          for suffix in linux-amd64 linux-arm64 linux-amd64-musl linux-arm64-musl; do
+            for name in rsnode noders; do
+              expected="${expected}${name}-${RELEASE_TAG}-${suffix}.tar.gz
+          ${name}-${RELEASE_TAG}-${suffix}.tar.gz.sha256
+          "
+            done
+          done
+          # No -maxdepth (audit14 L-24): nested files from a
+          # bad artifact layout must fail the exact-set assert.
+          # audit15 L-28: symlinks/empty dirs are invisible
+          # to -type f; reject them explicitly.
+          stray="$(cd dist && find . \( ! -type f ! -type d -o \( -type d -empty ! -path . \) \) -printf '%P\n')"
+          if [ -n "$stray" ]; then
+            echo "release dist holds non-regular entries/empty dirs:" >&2
+            printf '%s\n' "$stray" >&2
+            exit 1
+          fi
+          actual="$(cd dist && find . -type f -printf '%P\n' | sort)"
+          expected="$(printf '%s' "$expected" | sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "release asset set mismatch for $RELEASE_TAG" >&2
+            echo "--- expected ---" >&2; printf '%s\n' "$expected" >&2
+            echo "--- actual ---" >&2; printf '%s\n' "$actual" >&2
+            exit 1
+          fi
+          echo "asset set OK: 8 bundles + 8 checksums"
+          # audit17 L25 + audit18 L14: each tarball must match
+          # its .sha256, and the recorded name inside must be
+          # that tarball (swapped sidecars verified clean
+          # against each other's bundles before).
+          for sidecar in dist/*.tar.gz.sha256; do
+            # audit23 L11: exactly one line, 64 hex, two
+            # fields, bare filename (no path traversal).
+            if ! awk 'NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ || $2 ~ /\// {bad=1} END {exit (bad || NR != 1)}' "$sidecar"; then
+              echo "malformed checksum sidecar: $sidecar" >&2
+              exit 1
+            fi
+            recorded="$(awk '{print $2; exit}' "$sidecar")"
+            recorded="${recorded#\*}"
+            want="$(basename "${sidecar%.sha256}")"
+            if [ "$recorded" != "$want" ]; then
+              echo "checksum file $sidecar records $recorded, want $want" >&2
+              exit 1
+            fi
+            # audit19 L15: total lines, not non-empty lines
+            # (a valid line plus a blank line passed before).
+            lines="$(awk 'END {print NR}' "$sidecar")"
+            if [ "$lines" != "1" ]; then
+              echo "checksum file $sidecar has $lines lines, want 1" >&2
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
+          # audit21 L10: re-verify ELF machine per bundle at
+          # publish (build-leg checks alone are not rechecked).
+          python3 - <<'PYEOF'
+          import glob, hashlib, struct, sys, tarfile
+          want = {'linux-amd64': 62, 'linux-amd64-musl': 62,
+                  'linux-arm64': 183, 'linux-arm64-musl': 183}
+          # audit22/23 L11: legacy noders bundles too; exact
+          # member set (no extra/symlink/hardlink/traversal/
+          # special members); ELF e_type and PT_INTERP parsed
+          # from program headers, not substring decoys.
+          bundles = sorted(glob.glob('dist/rsnode-*.tar.gz')
+                           + glob.glob('dist/noders-*.tar.gz'))
+          if len(bundles) != 8:
+              sys.exit(f'expected 8 bundles, found {len(bundles)}')
+          _member_hashes = {}
+          _binary_hashes = {}
+          for bundle in bundles:
+              suffix = next((s for s in want if bundle.endswith(f'-{s}.tar.gz')), None)
+              if suffix is None:
+                  sys.exit(f'unknown bundle suffix: {bundle}')
+              stem = bundle[len('dist/'):-len('.tar.gz')]
+              expected_files = {
+                  f'{stem}/rsnode', f'{stem}/README.md', f'{stem}/LICENSE',
+                  f'{stem}/config.example.toml', f'{stem}/install.sh',
+                  f'{stem}/install-openrc.sh', f'{stem}/upgrade.sh',
+                  f'{stem}/lib/install-common.sh',
+                  f'{stem}/packaging/systemd/rsnode.service'}
+              expected_dirs = {stem, f'{stem}/lib', f'{stem}/packaging',
+                               f'{stem}/packaging/systemd'}
+              with tarfile.open(bundle) as tf:
+                  seen_files, seen_dirs, data = set(), set(), None
+                  total_size = 0
+                  _count = 0
+                  for m in tf:
+                      _count += 1
+                      if _count > 64:
+                          sys.exit(f'too many tar members in {bundle}')
+                      if m.uid != 0 or m.gid != 0 or m.uname not in ('', 'root') or m.gname not in ('', 'root'):
+                          sys.exit(f'non-root tar owner {m.name} in {bundle}')
+                      # audit24 L08: member mode/size gates --
+                      # setuid/setgid/sticky, group/other
+                      # writable, or an oversize member must
+                      # not reach publish (whole-file read
+                      # OOMed the runner).
+                      if m.mode & 0o7000 or m.mode & 0o022:
+                          sys.exit(f'unsafe mode {oct(m.mode)} for {m.name} in {bundle}')
+                      total_size += m.size
+                      if m.size > 256 * 1024 * 1024 or total_size > 512 * 1024 * 1024:
+                          sys.exit(f'oversize member {m.name} in {bundle}')
+                      name = m.name[2:] if m.name.startswith('./') else m.name
+                      name = name.rstrip('/')
+                      if not name:
+                          continue
+                      if name.startswith('/') or '..' in name.split('/'):
+                          sys.exit(f'traversal member {m.name} in {bundle}')
+                      if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
+                          sys.exit(f'non-regular member {m.name} in {bundle}')
+                      if m.isdir():
+                          if (m.mode & 0o500) != 0o500:
+                              sys.exit(f'dir not owner r-x {name} in {bundle}')
+                          if name in seen_dirs:
+                              sys.exit(f'duplicate dir member {name} in {bundle}')
+                          seen_dirs.add(name)
+                      else:
+                          if name in seen_files:
+                              sys.exit(f'duplicate file member {name} in {bundle}')
+                          seen_files.add(name)
+                          executable = name == f'{stem}/rsnode' or name.endswith('.sh')
+                          if executable and not (m.mode & 0o100):
+                              sys.exit(f'non-executable {name} in {bundle}')
+                          if not executable and (m.mode & 0o111):
+                              sys.exit(f'unexpected executable {name} in {bundle}')
+                          _content = tf.extractfile(m).read(256 * 1024 * 1024 + 1)
+                          if len(_content) > 256 * 1024 * 1024:
+                              sys.exit(f'oversize member {name} in {bundle}')
+                          _rel = name[len(stem) + 1:]
+                          if _rel == 'rsnode':
+                              data = _content
+                              _binary_hashes.setdefault(suffix, set()).add(
+                                  hashlib.sha256(_content).hexdigest())
+                          else:
+                              _member_hashes.setdefault(_rel, set()).add(
+                                  hashlib.sha256(_content).hexdigest())
+                  if seen_files != expected_files:
+                      sys.exit(f'bundle member set mismatch in {bundle}: '
+                               f'extra={sorted(seen_files-expected_files)} '
+                               f'missing={sorted(expected_files-seen_files)}')
+                  if not seen_dirs <= expected_dirs:
+                      sys.exit(f'extra dir members in {bundle}: {sorted(seen_dirs-expected_dirs)}')
+              if data is None or len(data) < 64 or data[:4] != b'\x7fELF':
+                  sys.exit(f'not an ELF binary in {bundle}')
+              if data[4] != 2 or data[5] != 1:
+                  sys.exit(f'ELF class/endianness {data[4]}/{data[5]} != 64-bit LE for {bundle}')
+              e_type, machine = struct.unpack('<HH', data[16:20])
+              if e_type not in (2, 3):  # ET_EXEC / ET_DYN
+                  sys.exit(f'ELF e_type {e_type} not EXEC/DYN for {bundle}')
+              if machine != want[suffix]:
+                  sys.exit(f'ELF machine {machine} != {want[suffix]} for {bundle}')
+              e_entry = struct.unpack('<Q', data[24:32])[0]
+              if e_entry == 0:
+                  sys.exit(f'ELF e_entry is 0 (shared-library shape) in {bundle}')
+              phoff = struct.unpack('<Q', data[32:40])[0]
+              phentsize, phnum = struct.unpack('<HH', data[54:58])
+              # audit24 L08: phentsize sanity + PN_XNUM
+              # extended count from section header 0 sh_info.
+              if phnum and phentsize != 56:
+                  sys.exit(f'bad e_phentsize {phentsize} in {bundle}')
+              if phnum and not phoff:
+                  sys.exit(f'phoff=0 with phnum={phnum} in {bundle}')
+              if phnum == 0xffff:
+                  shoff = struct.unpack('<Q', data[40:48])[0]
+                  if not shoff or shoff + 48 > len(data):
+                      sys.exit(f'PN_XNUM without section headers in {bundle}')
+                  shentsize = struct.unpack('<H', data[58:60])[0]
+                  if shentsize != 64:
+                      sys.exit(f'bad e_shentsize {shentsize} in {bundle}')
+                  phnum = struct.unpack('<I', data[shoff+44:shoff+48])[0]
+              interp = None
+              dynamic = None
+              for i in range(phnum):
+                  off = phoff + i * phentsize
+                  if off + 56 > len(data):
+                      sys.exit(f'truncated program headers in {bundle}')
+                  p_type = struct.unpack('<I', data[off:off+4])[0]
+                  if p_type == 2:  # PT_DYNAMIC
+                      dynamic = struct.unpack('<QQ', data[off+8:off+24])
+                  if p_type == 3:  # PT_INTERP
+                      if interp is not None:
+                          sys.exit(f'multiple PT_INTERP in {bundle}')
+                      p_offset, p_filesz = struct.unpack('<QQ', data[off+8:off+24])
+                      if p_offset > len(data) or p_filesz > len(data) - p_offset:
+                          sys.exit(f'PT_INTERP out of bounds in {bundle}')
+                      raw = data[p_offset:p_offset+p_filesz]
+                      interp = raw.split(b'\0')[0].decode('utf-8', 'replace')
+              musl = suffix.endswith('-musl')
+              if musl and dynamic is not None:
+                  _doff, _dsz = dynamic
+                  for _j in range(0, min(_dsz, len(data) - _doff) - 15, 16):
+                      _tag = struct.unpack('<q', data[_doff+_j:_doff+_j+8])[0]
+                      if _tag == 1:  # DT_NEEDED
+                          sys.exit(f'DT_NEEDED in static musl bundle {bundle}')
+                      if _tag == 0:
+                          break
+              if musl:
+                  # audit24 L08: musl bundles are static --
+                  # any PT_INTERP (ld-musl included) means
+                  # the binary needs a loader the target may
+                  # not have.
+                  if interp is not None:
+                      sys.exit(f'dynamic interpreter {interp} in static musl bundle {bundle}')
+              else:
+                  _want_interp = ('ld-linux-x86-64' if machine == 62
+                                  else 'ld-linux-aarch64')
+                  if interp is None or _want_interp not in interp:
+                      sys.exit(f'wrong-arch interpreter {interp} in gnu bundle {bundle}')
+          for _rel, _hashes in _member_hashes.items():
+              if len(_hashes) != 1:
+                  sys.exit(f'non-binary member {_rel} differs across bundles')
+          for _suffix, _hashes in _binary_hashes.items():
+              if len(_hashes) != 1:
+                  sys.exit(f'rsnode/noders binaries differ for {_suffix}')
+          print('ELF architecture/interpreter/member check OK')
+          PYEOF
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Release assets are immutable: never clobber an
+          # existing release; publish a new tag instead.
+          # Rerun after a failed publish: if the previous run
+          # left a DRAFT for this tag, delete that draft first
+          # (gh release delete "$RELEASE_TAG" --yes) and rerun;
+          # a published release is never touched.
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG already exists; refusing to overwrite assets" >&2
+            echo "if it is a leftover draft from a failed run: gh release delete $RELEASE_TAG --yes, then rerun" >&2
+            exit 1
+          fi
+          # Draft first: the .sha256 files are signed offline
+          # (scripts/sign-release-assets.sh) and the .sig assets
+          # uploaded before the release goes public, so there is
+          # no window where the latest release is unsigned.
+          # Publish checklist (operator, offline key):
+          #   1. gh release download "$RELEASE_TAG" -p '*.sha256' -D dist
+          #      (expect exactly 8 .sha256 files)
+          #   2. RSNODE_SIGNING_KEY=/path/to/key.pem scripts/sign-release-assets.sh dist/*.sha256
+          #      (refuses a key that is not in RSNODE_RELEASE_PUBKEYS)
+          #   3. gh release upload "$RELEASE_TAG" dist/*.sha256.sig
+          #      (expect exactly 8 .sig files uploaded)
+          #   4. Gate: gh release download "$RELEASE_TAG" -p '*.sha256*' -D verify
+          #      scripts/sign-release-assets.sh --verify-only verify/*.sha256
+          #      (every architecture's signature must verify
+          #      against the built-in keys before publishing)
+          #   5. gh release edit "$RELEASE_TAG" --draft=false
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --generate-notes --draft dist/*.tar.gz dist/*.sha256
+          echo "DRAFT release $RELEASE_TAG created. Sign dist/*.sha256 offline, upload the .sig assets, then publish the draft (see checklist in release.yml)." 
