@@ -2273,7 +2273,7 @@ remove_all_nodes() {
     for purge_user in rsnode "$OLD_SERVICE_USER"; do
       if id "$purge_user" >/dev/null 2>&1; then
         purge_uid="$(id -u "$purge_user" 2>/dev/null || echo 99999)"
-        purge_shell="$(getent passwd "$purge_user" 2>/dev/null | cut -d: -f7)"
+        purge_shell="$(getent passwd "$purge_user" 2>/dev/null | cut -d: -f7 || true)"
         if [[ "$purge_uid" -lt 1000 && "$purge_shell" == *nologin* ]]; then
           userdel "$purge_user" >/dev/null 2>&1 || true
         else
@@ -2282,11 +2282,13 @@ remove_all_nodes() {
       fi
     done
     # audit22 L10: only delete installer system groups with
-    # no remaining members.
+    # no remaining members. getent exits 2 for a missing
+    # group (userdel may have removed it); under pipefail
+    # that must read as empty, not abort the uninstall.
     local purge_group purge_gid purge_members purge_primary
     for purge_group in rsnode "$OLD_SERVICE_USER"; do
-      purge_gid="$(getent group "$purge_group" 2>/dev/null | cut -d: -f3)"
-      purge_members="$(getent group "$purge_group" 2>/dev/null | cut -d: -f4)"
+      purge_gid="$(getent group "$purge_group" 2>/dev/null | cut -d: -f3 || true)"
+      purge_members="$(getent group "$purge_group" 2>/dev/null | cut -d: -f4 || true)"
       # audit23 L10: supplementary members are not the whole
       # story; a user whose PRIMARY gid is this group also
       # keeps it alive.

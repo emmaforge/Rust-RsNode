@@ -2481,7 +2481,7 @@ test_audit15_script_guards() (
     # $_held_fd/$_fd9_path variables, not the literal
     # /proc/self/fd/9 path this grep used to anchor on
     # (it matched zero files and made the suite always red).
-    grep -Eq "stat -L -c '%u' \"\$_(held_fd|fd9_path)\"" "$ROOT_DIR/$f" \
+    grep -Eq 'stat -L -c .%u. "\$_(held_fd|fd9_path)"' "$ROOT_DIR/$f" \
       || { echo "lock fd owner check lacks stat -L in $f" >&2; exit 1; }
     # audit32 L32-1-1: tightening goes through fd 9 after
     # the inode recheck, not through the lock path.

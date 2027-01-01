@@ -2125,7 +2125,7 @@ remove_service_account() {
   for account in rsnode "$OLD_SERVICE_USER"; do
     if id "$account" >/dev/null 2>&1; then
       _uid="$(id -u "$account" 2>/dev/null || echo 99999)"
-      _shell="$(getent passwd "$account" 2>/dev/null | cut -d: -f7)"
+      _shell="$(getent passwd "$account" 2>/dev/null | cut -d: -f7 || true)"
       if [[ "$_uid" -ge 1000 || "$_shell" != *nologin* ]]; then
         echo "Keeping pre-existing account $account (not an installer system account)." >&2
         continue
@@ -2140,8 +2140,8 @@ remove_service_account() {
   # audit22 L10: only delete empty installer system groups.
   local _gid _members _primary
   for group in rsnode "$OLD_SERVICE_USER"; do
-    _gid="$(getent group "$group" 2>/dev/null | cut -d: -f3)"
-    _members="$(getent group "$group" 2>/dev/null | cut -d: -f4)"
+    _gid="$(getent group "$group" 2>/dev/null | cut -d: -f3 || true)"
+    _members="$(getent group "$group" 2>/dev/null | cut -d: -f4 || true)"
     _primary=""
     if [[ "$_gid" =~ ^[0-9]+$ ]]; then
       _primary="$(getent passwd 2>/dev/null | awk -F: -v gid="$_gid" '$4 == gid {print $1; exit}')"

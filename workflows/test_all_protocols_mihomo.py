@@ -623,6 +623,10 @@ class MihomoProtocolTester:
                 f.write("allow_insecure_panel = true\n")
                 f.write(f'key = "{PANEL_TOKEN}"\n')
                 f.write(f"machine_id = {MACHINE_ID}\n")
+                # Echo targets are 127.0.0.1; the private-IP
+                # SSRF block (default on) would drop every
+                # protocol's traffic. Local test opt-out only.
+                f.write("[routing]\nblock_private = false\n")
 
             # 3. Start RsNode
             self.rsnode_proc = run_in_background(
