@@ -1,15 +1,558 @@
 name: CI
+
+# Rust toolchain is pinned to 1.100.1 (self-maintained, KK decision
+# 2026-12-28): it must not float with the upstream stable channel or
+# the runner image. To upgrade, change rust-toolchain.toml and every
+# `toolchain:` input in this repo's workflows in the same commit
+# (Aerion: ci.yml; NodeRS: ci.yml, protocol-test.yml, release.yml),
+# keeping Aerion and NodeRS on the same version, then let CI prove it.
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  msrv:
+    name: MSRV 1.95 check
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install CI dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates 'curl=7.88.*' 'git=1:2.*' 'build-essential=12.*' 'pkg-config=1.*' 'cmake=3.25.*' 'clang=1:14.*' 'libclang-dev=1:14.*' 'llvm-dev=1:14.*'
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          components: clippy
-      - run: cargo test --release --locked
-      - run: cargo clippy --release --locked -- -D warnings
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.95'
+      # rust-toolchain.toml pins 1.100.1 for every other job;
+      # RUSTUP_TOOLCHAIN overrides the file so this job actually
+      # proves the declared rust-version = "1.95" (code + locked
+      # dependencies, including the pinned Aerion rev).
+      - name: Check on MSRV (all targets)
+        env:
+          RUSTUP_TOOLCHAIN: '1.95'
+        run: cargo check --locked --all-targets
+      - name: Check on MSRV (mimalloc feature)
+        env:
+          RUSTUP_TOOLCHAIN: '1.95'
+        run: cargo check --locked --all-targets --features mimalloc
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      # Digest-pinned 2026-12-28 (debian:12 manifest list); bump deliberately.
+      image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+    steps:
+      - name: Install CI dependencies
+        run: |
+          apt-get update
+          # Bookworm major-version pins: point/security updates flow, distro jumps do not.
+          apt-get install -y --no-install-recommends ca-certificates 'curl=7.88.*' 'git=1:2.*' 'build-essential=12.*' 'pkg-config=1.*' 'cmake=3.25.*' 'clang=1:14.*' 'libclang-dev=1:14.*' 'llvm-dev=1:14.*' 'sudo=1.9.*' 'zstd=1.5.*' 'shellcheck=0.9.*' 'python3=3.11.*' 'python3-yaml=6.*'
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        # SHA-pinned action instead of curl|sh rustup bootstrap.
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # SHA-pinned action
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+
+      - name: Toolchain pins agree (audit20 L11)
+        run: python3 scripts/toolchain_pins.py
+      - name: Reject replacement-character mojibake in sources/docs
+        shell: bash
+        run: |
+          # audit15 L-26: grep rc=2 (unreadable file etc.)
+          # must fail closed, not read as "no mojibake".
+          set +e
+          grep -RIn --exclude-dir=.git --exclude-dir=target \
+              --include='*.md' --include='*.rs' --include='*.toml' \
+              --include='*.yml' --include='*.yaml' --include='*.sh' \
+              --include='*.py' --include='*.json' --include='*.go' \
+              --include='*.service' --include='*.lock' \
+              --include='LICENSE' --include='.gitignore' \
+              $'\xef\xbf\xbd' .
+          grep_rc=$?
+          set -e
+          if [ "$grep_rc" -eq 0 ]; then
+            echo 'U+FFFD found above; fix the encoding instead of shipping mojibake.' >&2
+            exit 1
+          elif [ "$grep_rc" -ne 1 ]; then
+            echo "mojibake grep failed with rc=$grep_rc; failing closed" >&2
+            exit 1
+          fi
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Enforce pure Rust protocol implementation
+        run: bash scripts/verify-pure-rust.sh
+
+      - name: Cargo.lock keeps git dependency sources
+        # audit16 M5: a local [patch] test rewrote the aerion
+        # entry as a path dep (no source); --locked then fails
+        # on every release leg. Static check, no cargo run.
+        run: |
+          python3 - <<'PYEOF'
+          # audit17 L08: parse TOML properly (multi-line tables,
+          # target/workspace deps) and compare url AND rev
+          # exactly, not a regex prefix.
+          import re, sys, tomllib
+          manifest = tomllib.load(open('Cargo.toml', 'rb'))
+          lock = tomllib.load(open('Cargo.lock', 'rb'))
+          git_deps = []
+          # audit20 L10: only dependency sections count -- a
+          # [package.metadata] git= or [patch] entry is not a
+          # declared git dependency.
+          def walk(node, key=None):
+              if isinstance(node, dict):
+                  if 'git' in node and key:
+                      git_deps.append((node.get('package', key), node))
+                  for k, v in node.items():
+                      walk(v, k)
+              elif isinstance(node, list):
+                  for v in node:
+                      walk(v, key)
+          import glob as _glob
+          _manifests = [manifest] + [tomllib.load(open(f, 'rb'))
+                                     for f in sorted(_glob.glob('crates/*/Cargo.toml'))]
+          for _mf in _manifests:
+              for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+                  walk(_mf.get(section, {}))
+              for target in _mf.get('target', {}).values():
+                  for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+                      walk(target.get(section, {}))
+          for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+              walk(manifest.get(section, {}))
+          for target in manifest.get('target', {}).values():
+              for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+                  walk(target.get(section, {}))
+          walk(manifest.get('workspace', {}).get('dependencies', {}))
+          if not git_deps:
+              sys.exit('no git dependencies parsed from Cargo.toml; guard is blind')
+          packages = lock.get('package', [])
+          for name, spec in git_deps:
+              url = spec['git']
+              rev = spec.get('rev')
+              # audit18 L14: branch/tag git deps (no rev) let
+              # any commit into the lock; fail closed.
+              if not rev:
+                  sys.exit(f'git dependency {name} must pin rev= (branch/tag not allowed): {spec}')
+              same_name = [p for p in packages if p.get('name') == name]
+              sources = [p.get('source', '') for p in same_name]
+              def norm_url(u):
+                  # audit22/23 L11: query/fragment, scheme/host
+                  # case, userinfo and ssh spellings
+                  # (git@host:path, ssh://git@host/path) are
+                  # not a different repository.
+                  # audit24 L17: percent-decoded, case-folded
+                  # path (GitHub paths are case-insensitive)
+                  # and only the scheme-default port is
+                  # stripped (https:22 is a different endpoint).
+                  import urllib.parse
+                  u = u.split('?', 1)[0].split('#', 1)[0].rstrip('/')
+                  if '://' in u:
+                      scheme, rest = u.split('://', 1)
+                      host, _, path = rest.partition('/')
+                      host = host.rsplit('@', 1)[-1].lower()
+                      default_port = {'https': ':443', 'http': ':80',
+                                      'ssh': ':22', 'git': ':9418'}.get(scheme.lower())
+                      if default_port and host.endswith(default_port):
+                          host = host.rsplit(':', 1)[0]
+                      u = host + '/' + path
+                  elif '@' in u and ':' in u.split('@', 1)[1]:
+                      host, path = u.split('@', 1)[1].split(':', 1)
+                      u = host.lower() + '/' + path.lstrip('/')
+                  # Only unreserved percent-escapes decode;
+                  # %2F must not become a path separator.
+                  u = re.sub(r'%([0-9A-Fa-f]{2})',
+                             lambda m: chr(int(m.group(1), 16))
+                             if chr(int(m.group(1), 16)) in
+                             'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~'
+                             else m.group(0), u)
+                  if u.lower().endswith('.git'):
+                      u = u[:-4]
+                  return u.rstrip('/').lower()
+              def matches(source):
+                  # audit21 L09: trailing slash / .git suffix on
+                  # either side is the same repository.
+                  if not source.startswith('git+'):
+                      return False
+                  src_url = source[4:].split('?', 1)[0].split('#', 1)[0]
+                  if norm_url(src_url) != norm_url(url):
+                      return False
+                  rest = source[4 + len(src_url):]
+                  if rest and rest[0] not in '?#':
+                      return False
+                  # rev may sit among other query params;
+                  # hex rev comparison is case-insensitive.
+                  _q = source.split('?', 1)[1].split('#', 1)[0] if '?' in source else ''
+                  _params = dict(kv.split('=', 1) for kv in _q.split('&') if '=' in kv)
+                  return (_params.get('rev', '').lower() == str(rev).lower()
+                          and source.rsplit('#', 1)[-1].lower() == str(rev).lower())
+              if not any(matches(source) for source in sources):
+                  sys.exit(f'Cargo.lock entry for {name} lacks exact git source {url} rev={rev}: {sources}')
+              # audit18 L14: a second same-name package from a
+              # different git source must not hide behind the
+              # matching one. audit24 L17: target-specific
+              # same-name deps may legitimately pin different
+              # revs -- a source matching ANY declared spec
+              # for this name is not stray.
+              def matches_any(src):
+                  for other_name, other_spec in git_deps:
+                      if other_name != name:
+                          continue
+                      saved_url, saved_rev = url, rev
+                      try:
+                          globals()['url'] = other_spec['git']
+                          globals()['rev'] = other_spec.get('rev')
+                          if matches(src):
+                              return True
+                      finally:
+                          globals()['url'] = saved_url
+                          globals()['rev'] = saved_rev
+                  return False
+              stray = [src for src in sources if src.startswith('git+') and not matches_any(src)]
+              if stray:
+                  sys.exit(f'Cargo.lock has stray git sources for {name}: {stray}')
+              want_version = spec.get('version')
+              # audit19 L15: a partial version requirement
+              # ("0.2") matches by semver prefix, not equality.
+              def version_matches(actual):
+                  # audit21 L09: true Cargo semver requirement
+                  # semantics (partial versions, ~1/^0/^0.0,
+                  # wildcards, prerelease gate).
+                  if not want_version:
+                      return True
+                  def parse(v):
+                      # audit25 L07: strict semver pieces --
+                      # no +1/leading-zero/underscore/space,
+                      # build metadata must be non-empty idents.
+                      _raw = str(v)
+                      if _raw != _raw.strip() or '_' in _raw:
+                          raise ValueError('non-semver spelling')
+                      if '+' in _raw:
+                          _build = _raw.split('+', 1)[1]
+                          if not _build or any(not i for i in _build.split('.')):
+                              raise ValueError('empty build metadata')
+                      v = _raw.split('+', 1)[0]
+                      pre = ()
+                      if '-' in v:
+                          v, pre_s = v.split('-', 1)
+                          # audit24 L17: empty prerelease
+                          # identifiers are not semver.
+                          if not pre_s or any(not ident for ident in pre_s.split('.')):
+                              raise ValueError('empty prerelease identifier')
+                          pre = tuple(pre_s.split('.'))
+                      # audit24 L17: four-segment versions are
+                      # not Cargo semver requirements.
+                      if len(v.split('.')) > 3:
+                          raise ValueError('too many version segments')
+                      parts = []
+                      for piece in v.split('.'):
+                          if piece in ('*', 'x', 'X'):
+                              parts.append(None)
+                          elif not piece.isdigit() or (len(piece) > 1 and piece[0] == '0'):
+                              raise ValueError('non-semver numeric piece')
+                          else:
+                              parts.append(int(piece))
+                      if any(x is None for x in parts[:-1]):
+                          raise ValueError('non-final wildcard')
+                      return parts, pre
+                  try:
+                      have_parts, have_pre = parse(actual)
+                  except ValueError:
+                      return False
+                  if any(x is None for x in have_parts):
+                      return False
+                  have = (have_parts + [0, 0, 0])[:3]
+                  def pre_cmp(a, b):
+                      # SemVer prerelease ordering; release
+                      # (empty) outranks any prerelease.
+                      if a == b:
+                          return 0
+                      if not a:
+                          return 1
+                      if not b:
+                          return -1
+                      for x, y in zip(a, b):
+                          if x == y:
+                              continue
+                          xn, yn = x.isdigit(), y.isdigit()
+                          if xn and yn:
+                              return -1 if int(x) < int(y) else 1
+                          if xn != yn:
+                              return -1 if xn else 1
+                          return -1 if x < y else 1
+                      return -1 if len(a) < len(b) else 1
+                  for clause in str(want_version).split(','):
+                      clause = clause.strip()
+                      # audit24 L17: empty clause / ~* / ^* are
+                      # malformed requirements, not wildcards.
+                      if clause == '' or clause in ('~*', '^*', '=*', '>*', '<*', '>=*', '<=*'):
+                          return False
+                      if clause in ('*', 'x', 'X'):
+                          # audit23 L11: bare * does not match
+                          # a prerelease actual.
+                          if have_pre:
+                              return False
+                          continue
+                      op = ''
+                      for prefix in ('>=', '<=', '>', '<', '=', '^', '~'):
+                          if clause.startswith(prefix):
+                              op, clause = prefix, clause[len(prefix):].strip()
+                              break
+                      try:
+                          want_parts, want_pre = parse(clause)
+                      except ValueError:
+                          return False
+                      specified = len(want_parts)
+                      wild = any(x is None for x in want_parts)
+                      want = ([x or 0 for x in want_parts] + [0, 0, 0])[:3]
+                      full_cmp = (1 if have > want else -1 if have < want
+                                  else pre_cmp(have_pre, want_pre))
+                      # Prerelease gate: a prerelease actual only
+                      # matches a clause carrying a prerelease on
+                      # the same [major, minor, patch].
+                      # audit22 L11: gate applies to every op
+                      # (>=, >, <, <=, wildcard too).
+                      if have_pre:
+                          if not want_pre or want != have:
+                              return False
+                      if wild:
+                          # audit23 L11: wildcard with ^/~/=/>/<=
+                          # uses the range the wildcard spans.
+                          first_wild = want_parts.index(None)
+                          prefix_ok = all(
+                              w is None or w == h
+                              for w, h in zip(want_parts, have))
+                          upper = None
+                          if first_wild > 0:
+                              upper = want[:]
+                              upper[first_wild - 1] += 1
+                              for i in range(first_wild, 3):
+                                  upper[i] = 0
+                          if op == '>=':
+                              ok = full_cmp >= 0
+                          elif op == '>':
+                              ok = upper is not None and have >= upper
+                          elif op == '<=':
+                              ok = upper is None or have < upper
+                          elif op == '<':
+                              ok = full_cmp < 0
+                          elif op == '^':
+                              if want[0] > 0:
+                                  ok = full_cmp >= 0 and have[0] == want[0]
+                              elif first_wild >= 2 and want[1] > 0:
+                                  ok = full_cmp >= 0 and have[:2] == want[:2]
+                              else:
+                                  ok = prefix_ok and full_cmp >= 0
+                          elif op == '~':
+                              if first_wild <= 1:
+                                  ok = full_cmp >= 0 and have[0] == want[0]
+                              else:
+                                  ok = full_cmp >= 0 and have[:2] == want[:2]
+                          else:
+                              ok = prefix_ok
+                      elif op == '>=':
+                          ok = full_cmp >= 0
+                      elif op == '<=':
+                          # audit22 L11: <=1.2 means <1.3.0,
+                          # <=1 means <2.0.0 (Cargo partials).
+                          if specified == 1:
+                              ok = have < [want[0] + 1, 0, 0]
+                          elif specified == 2:
+                              ok = have < [want[0], want[1] + 1, 0]
+                          else:
+                              ok = full_cmp <= 0
+                      elif op == '>':
+                          # audit22 L11: >1.2 means >=1.3.0,
+                          # >1 means >=2.0.0.
+                          if specified == 1:
+                              ok = have >= [want[0] + 1, 0, 0]
+                          elif specified == 2:
+                              ok = have >= [want[0], want[1] + 1, 0]
+                          else:
+                              ok = full_cmp > 0
+                      elif op == '<':
+                          ok = full_cmp < 0
+                      elif op == '~':
+                          if specified <= 1:
+                              ok = full_cmp >= 0 and have[0] == want[0]
+                          else:
+                              ok = full_cmp >= 0 and have[0] == want[0] and have[1] == want[1]
+                      elif op == '=':
+                          if specified >= 3:
+                              ok = have == want and have_pre == want_pre
+                          else:
+                              ok = have[:specified] == want[:specified]
+                      else:  # ^ or bare
+                          if specified == 1:
+                              ok = full_cmp >= 0 and (have[0] == want[0] if want[0] > 0 else have[0] == 0)
+                          elif want[0] > 0:
+                              ok = full_cmp >= 0 and have[0] == want[0]
+                          elif specified == 2 and want[1] == 0:
+                              ok = full_cmp >= 0 and have[0] == 0 and have[1] == 0
+                          elif want[1] > 0:
+                              ok = full_cmp >= 0 and have[0] == 0 and have[1] == want[1]
+                          else:
+                              ok = have == want
+                      if not ok:
+                          return False
+                  return True
+              if want_version and not any(
+                  matches(p.get('source', '')) and version_matches(p.get('version', ''))
+                  for p in same_name
+              ):
+                  sys.exit(f'Cargo.lock entry for {name} lacks version {want_version} at rev={rev}')
+          # audit19 L15: every git source in the lock must be a
+          # declared git dependency -- a transitive git dep
+          # must not slip in unreviewed.
+          declared = {name for name, _ in git_deps}
+          for package in packages:
+              source = package.get('source', '')
+              if source.startswith('git+') and package.get('name') not in declared:
+                  sys.exit(
+                      f"undeclared transitive git dependency in Cargo.lock: "
+                      f"{package.get('name')} {source}"
+                  )
+          print('git dependency sources OK:', [n for n, _ in git_deps])
+          PYEOF
+
+      - name: Run formatter check
+        run: cargo fmt --check
+
+      - name: ShellCheck scripts
+        run: |
+          shellcheck -S warning scripts/*.sh scripts/lib/*.sh
+          # audit24 L17: the generated manager script is a
+          # shipped shell program too -- generate and check
+          # it, plus workflow inline bash blocks.
+          _mgr_tmp="$(mktemp)"
+          bash -c 'source scripts/lib/install-common.sh; write_management_script "$1"' _ "$_mgr_tmp"
+          shellcheck -S warning "$_mgr_tmp"
+          rm -f "$_mgr_tmp"
+          python3 - <<'PYEOF'
+          import glob, re, subprocess, sys, tempfile, os
+          try:
+              import yaml
+          except ImportError:
+              sys.exit('PyYAML required for workflow shellcheck extraction')
+          failures = 0
+          _files = (glob.glob('.github/workflows/*.yml')
+                    + glob.glob('.github/workflows/*.yaml')
+                    + glob.glob('.github/actions/**/action.yml', recursive=True)
+                    + glob.glob('.github/actions/**/action.yaml', recursive=True))
+          for wf in _files:
+              doc = yaml.safe_load(open(wf)) or {}
+              _default_shell = ((doc.get('defaults') or {}).get('run') or {}).get('shell')
+              _jobs = (doc.get('jobs') or {}).values()
+              _step_groups = [job.get('steps') or [] for job in _jobs]
+              if (doc.get('runs') or {}).get('steps'):
+                  _step_groups.append(doc['runs']['steps'])
+              for steps in _step_groups:
+                  for step in steps:
+                      run = step.get('run')
+                      _shell = step.get('shell') or _default_shell
+                      if not run or (_shell and not str(_shell).startswith('bash')):
+                          continue
+                      script = run
+                      for _ in range(8):
+                          _new = re.sub(r'\$\{\{(?:[^}]|\}(?!\}))*\}\}', 'GHA_EXPR', script)
+                          if _new == script:
+                              break
+                          script = _new
+                      with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as fh:
+                          fh.write('#!/usr/bin/env bash\n' + script)
+                          path = fh.name
+                      rc = subprocess.run(['shellcheck', '-S', 'warning', path]).returncode
+                      os.unlink(path)
+                      if rc:
+                          print(f'workflow inline bash shellcheck failed: {wf} step {step.get("name")}')
+                          failures += 1
+          sys.exit(1 if failures else 0)
+          PYEOF
+
+      - name: Run management script tests
+        env:
+          # Disposable CI container: explicit opt-in the script requires.
+          RSNODE_TEST_MANAGEMENT: "1"
+        run: sudo -E bash scripts/test-management-script.sh
+
+      - name: Python syntax check
+        run: |
+          python3 - <<'PYEOF'
+          import ast, glob, sys
+          # audit16 L09: workflows/*.py is where the Python
+          # lives; the old glob matched zero files and passed.
+          groups = {
+              'scripts': glob.glob('scripts/**/*.py', recursive=True),
+              '.github': glob.glob('.github/**/*.py', recursive=True),
+              'workflows': glob.glob('workflows/**/*.py', recursive=True),
+          }
+          # audit17 L08: workflows/*.py must exist as a class.
+          if not groups['workflows'] or not groups['scripts']:
+              sys.exit('python syntax check matched no workflows/scripts *.py files')
+          files = [f for group in groups.values() for f in group]
+          if not files:
+              sys.exit('python syntax check matched no files')
+          for f in files:
+              ast.parse(open(f).read(), f)
+          print(f'python syntax OK: {len(files)} files')
+          PYEOF
+
+      - name: Bootstrap blocks must not drift between install scripts
+        # install.sh / install-openrc.sh / upgrade.sh each carry
+        # a copy of the lock + signature + checksum bootstrap
+        # (a lone downloaded script cannot source the lib).
+        # audit33 M33-1-1: the diff/eval/source/glibc checks
+        # live in scripts/check-bootstrap-drift.sh, shared
+        # with the release workflow's validate-ref job, so a
+        # tag that never passed CI cannot ship drifted
+        # scripts. The installer guard (absolute anchors +
+        # behavioural probes of bootstrap_release AND its
+        # implementation bodies) runs alongside.
+        run: |
+          python3 scripts/check-installer-guards.py
+          bash scripts/check-bootstrap-drift.sh
+
+      - name: Clippy
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
+
+      - name: Clippy (mimalloc feature)
+        run: cargo clippy --locked --offline --all-targets --features mimalloc -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --offline
+
+      - name: Run tests (mimalloc feature)
+        run: cargo test --locked --offline --features mimalloc
+
+      # UDP loopback test is #[ignore]d only because the local
+      # sandbox blocks UDP send (EPERM); the CI container is a real
+      # host, so run it explicitly. No continue-on-error: failure
+      # must turn CI red (KK decision 2026-12-28).
+      - name: Run ignored UDP loopback test
+        run: |
+          # audit20 L11: existence assert (rename = empty green).
+          cargo test --locked --offline --bin rsnode -- --ignored --list | grep -Eq '(^|::)chain_udp_relay_accepts_association_bind_source_and_drops_forged: test$'
+          cargo test --locked --offline --bin rsnode chain_udp_relay_accepts_association_bind_source_and_drops_forged -- --ignored --nocapture
