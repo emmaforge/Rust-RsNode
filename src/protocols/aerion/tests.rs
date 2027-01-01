@@ -32,7 +32,7 @@ async fn file_backed_tls_identities_are_watched_for_all_tls_protocols() -> anyho
             }),
             ..Default::default()
         };
-        let config = build_server_config(protocol, &remote, &users).await?;
+        let config = build_server_config(protocol, &remote, &users, false).await?;
         let paths = collect_watched_tls_files(&config)
             .await
             .into_iter()
@@ -50,7 +50,7 @@ async fn file_backed_tls_identities_are_watched_for_all_tls_protocols() -> anyho
 
         // Self-signed identities are inline and have no files to monitor.
         remote.cert_config = None;
-        let config = build_server_config(protocol, &remote, &users).await?;
+        let config = build_server_config(protocol, &remote, &users, false).await?;
         assert!(
             collect_watched_tls_files(&config).await.is_empty(),
             "{}",
@@ -80,7 +80,7 @@ async fn builds_sudoku_with_distinct_users_and_dynamic_revoke() -> anyhow::Resul
         },
     ];
     let BuiltServerConfig::Sudoku(config) =
-        build_server_config(ProtocolKind::Sudoku, &remote, &users).await?
+        build_server_config(ProtocolKind::Sudoku, &remote, &users, false).await?
     else {
         panic!("expected Sudoku")
     };
@@ -117,7 +117,7 @@ fn builds_mieru_server_config() {
     }];
 
     let BuiltServerConfig::Mieru(config) =
-        build_mieru_config(&remote, &users).expect("build Mieru config")
+        build_mieru_config(&remote, &users, false).expect("build Mieru config")
     else {
         panic!("expected Mieru config");
     };
@@ -143,7 +143,7 @@ fn builds_mieru_udp_underlay_from_network() {
     }];
 
     let BuiltServerConfig::Mieru(config) =
-        build_mieru_config(&remote, &users).expect("build Mieru UDP config")
+        build_mieru_config(&remote, &users, false).expect("build Mieru UDP config")
     else {
         panic!("expected Mieru config");
     };
@@ -166,7 +166,7 @@ fn builds_mieru_udp_underlay_from_transport_field() {
     }];
 
     let BuiltServerConfig::Mieru(config) =
-        build_mieru_config(&remote, &users).expect("build Mieru UDP config")
+        build_mieru_config(&remote, &users, false).expect("build Mieru UDP config")
     else {
         panic!("expected Mieru config");
     };
@@ -188,7 +188,7 @@ fn builds_shadowsocks_legacy_server_config() {
     }];
 
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, &users).expect("build Shadowsocks config")
+        shadowsocks::build_config(&remote, &users, false).expect("build Shadowsocks config")
     else {
         panic!("expected Shadowsocks config");
     };
@@ -223,7 +223,7 @@ fn builds_shadowsocks_server_config_ignoring_tls_fields() {
     }];
 
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, &users).expect("build Shadowsocks config")
+        shadowsocks::build_config(&remote, &users, false).expect("build Shadowsocks config")
     else {
         panic!("expected Shadowsocks config");
     };
@@ -255,7 +255,7 @@ fn builds_shadowsocks_2022_udp_multi_user_config() {
     ];
 
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, &users).expect("build Shadowsocks config")
+        shadowsocks::build_config(&remote, &users, false).expect("build Shadowsocks config")
     else {
         panic!("expected Shadowsocks config");
     };
@@ -299,7 +299,7 @@ fn builds_shadowsocks_2022_tcp_multi_user_config() {
     ];
 
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, &users).expect("build TCP multi-user config")
+        shadowsocks::build_config(&remote, &users, false).expect("build TCP multi-user config")
     else {
         panic!("expected Shadowsocks config");
     };
@@ -344,7 +344,7 @@ fn shadowsocks_2022_uuid_keys_stay_stable_when_user_count_changes() {
         ];
         for active in [&users[..], &users[..1]] {
             let BuiltServerConfig::Shadowsocks(config) =
-                shadowsocks::build_config(&remote, active).expect("build UUID config")
+                shadowsocks::build_config(&remote, active, false).expect("build UUID config")
             else {
                 panic!("expected Shadowsocks config");
             };
@@ -376,7 +376,7 @@ fn shadowsocks_2022_chacha_multi_user_config() {
     };
     // Single user keeps the plain shape (password = user key).
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, std::slice::from_ref(&user)).unwrap()
+        shadowsocks::build_config(&remote, std::slice::from_ref(&user), false).unwrap()
     else {
         panic!("expected Shadowsocks config");
     };
@@ -395,7 +395,7 @@ fn shadowsocks_2022_chacha_multi_user_config() {
     };
     let users = [user, second_user];
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, &users).unwrap()
+        shadowsocks::build_config(&remote, &users, false).unwrap()
     else {
         panic!("expected Shadowsocks config");
     };
@@ -442,7 +442,7 @@ fn builds_mieru_server_config_ignoring_xboard_tls_ws_or_multiplex() {
     }];
 
     let BuiltServerConfig::Mieru(config) =
-        build_mieru_config(&remote, &users).expect("build Mieru config")
+        build_mieru_config(&remote, &users, false).expect("build Mieru config")
     else {
         panic!("expected Mieru config");
     };
@@ -488,7 +488,7 @@ async fn builds_naive_server_config() {
         },
     ];
 
-    let BuiltServerConfig::Naive(config) = build_naive_config(&remote, &users)
+    let BuiltServerConfig::Naive(config) = build_naive_config(&remote, &users, false)
         .await
         .expect("build Naive config")
     else {
@@ -519,7 +519,7 @@ async fn rejects_naive_server_config_without_email() {
         ..Default::default()
     }];
 
-    let error = match build_naive_config(&remote, &users).await {
+    let error = match build_naive_config(&remote, &users, false).await {
         Err(error) => error,
         Ok(_) => panic!("Naive without email must fail"),
     };
@@ -549,7 +549,7 @@ async fn builds_hysteria2_server_config_from_xboard_obfs_fields() {
         ..Default::default()
     }];
 
-    let BuiltServerConfig::Hysteria2(config) = build_hysteria2_config(&remote, &users)
+    let BuiltServerConfig::Hysteria2(config) = build_hysteria2_config(&remote, &users, false)
         .await
         .expect("build Hysteria2 config")
     else {
@@ -564,6 +564,16 @@ async fn builds_hysteria2_server_config_from_xboard_obfs_fields() {
     assert_eq!(config.congestion_control, "reno");
     assert_eq!(config.auth_timeout, Duration::from_secs(3));
     assert!(config.udp);
+    // block_private opt-out must reach the QUIC UDP relay,
+    // which dials destinations inside Aerion (not the router).
+    assert!(!config.allow_private_destinations);
+    let BuiltServerConfig::Hysteria2(open) = build_hysteria2_config(&remote, &users, true)
+        .await
+        .expect("build Hysteria2 config with private destinations allowed")
+    else {
+        panic!("expected Hysteria2 config");
+    };
+    assert!(open.allow_private_destinations);
     assert_eq!(config.cert_path, PathBuf::new());
     assert!(config.key.is_some());
     assert_eq!(config.certificates.len(), 1);
@@ -818,7 +828,7 @@ async fn builds_flux_xboard_and_dedups_listeners() -> anyhow::Result<()> {
     ];
 
     let BuiltServerConfig::Flux(xb_cfg) =
-        build_server_config(ProtocolKind::Flux, &xboard_remote, &users).await?
+        build_server_config(ProtocolKind::Flux, &xboard_remote, &users, false).await?
     else {
         panic!("expected Flux config for Xboard")
     };
@@ -873,7 +883,7 @@ async fn builds_flux_xboard_and_dedups_listeners() -> anyhow::Result<()> {
         }
     }))?;
     assert!(
-        build_server_config(ProtocolKind::Flux, &conflict_remote, &users)
+        build_server_config(ProtocolKind::Flux, &conflict_remote, &users, false)
             .await
             .is_err()
     );
@@ -894,7 +904,7 @@ async fn builds_flux_xboard_and_dedups_listeners() -> anyhow::Result<()> {
         }
     }))?;
     assert!(
-        build_server_config(ProtocolKind::Flux, &reality_rejected, &users)
+        build_server_config(ProtocolKind::Flux, &reality_rejected, &users, false)
             .await
             .is_err()
     );
@@ -907,7 +917,7 @@ async fn builds_flux_xboard_and_dedups_listeners() -> anyhow::Result<()> {
         "server_name": "edge.example.com"
     }))?;
     let BuiltServerConfig::Flux(default_tcp_cfg) =
-        build_server_config(ProtocolKind::Flux, &empty_channels_remote, &users).await?
+        build_server_config(ProtocolKind::Flux, &empty_channels_remote, &users, false).await?
     else {
         panic!("expected Flux config for empty channels")
     };
@@ -1456,7 +1466,7 @@ async fn builds_trojan_reality_config_from_panel_shape() {
         uuid: "uuid-secret".to_string(),
         ..Default::default()
     }];
-    let BuiltServerConfig::Trojan(config) = build_trojan_config(&remote, &users)
+    let BuiltServerConfig::Trojan(config) = build_trojan_config(&remote, &users, false)
         .await
         .expect("build Trojan Reality config")
     else {
@@ -1561,7 +1571,7 @@ async fn builds_hysteria1_config_from_panel_shape() {
         uuid: "uuid-secret".to_string(),
         ..Default::default()
     }];
-    let BuiltServerConfig::Hysteria(config) = build_hysteria_config(&remote, &users)
+    let BuiltServerConfig::Hysteria(config) = build_hysteria_config(&remote, &users, false)
         .await
         .expect("build Hysteria v1 config")
     else {
@@ -1577,15 +1587,23 @@ async fn builds_hysteria1_config_from_panel_shape() {
     // Masquerade on v1 fails loudly instead of being dropped.
     let mut masqueraded = remote.clone();
     masqueraded.masquerade = Some(json!("https://example.com"));
-    assert!(build_hysteria_config(&masqueraded, &users).await.is_ok()); // masquerade warn-ignored on hy1
+    assert!(
+        build_hysteria_config(&masqueraded, &users, false)
+            .await
+            .is_ok()
+    ); // masquerade warn-ignored on hy1
 
     // Protocol spelling pins the version.
     let mut pinned = remote.clone();
     pinned.protocol = "hysteria2".to_string();
-    assert!(build_hysteria_config(&pinned, &users).await.is_err());
+    assert!(build_hysteria_config(&pinned, &users, false).await.is_err());
     let mut bad_version = remote;
     bad_version.version = Some(json!(3));
-    assert!(build_hysteria_config(&bad_version, &users).await.is_err());
+    assert!(
+        build_hysteria_config(&bad_version, &users, false)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1609,7 +1627,7 @@ async fn builds_hysteria2_masquerade_config() {
             masquerade: Some(masquerade),
             ..Default::default()
         };
-        let BuiltServerConfig::Hysteria2(config) = build_hysteria_config(&remote, &users)
+        let BuiltServerConfig::Hysteria2(config) = build_hysteria_config(&remote, &users, false)
             .await
             .expect("build Hy2 masquerade config")
         else {
@@ -1625,7 +1643,7 @@ async fn builds_hysteria2_masquerade_config() {
         masquerade: Some(json!({"type": "bogus"})),
         ..Default::default()
     };
-    assert!(build_hysteria_config(&remote, &users).await.is_err());
+    assert!(build_hysteria_config(&remote, &users, false).await.is_err());
     // Masquerade on another protocol is rejected up front.
     let other = NodeConfigResponse {
         masquerade: Some(json!("https://example.com")),
@@ -1660,7 +1678,7 @@ async fn builds_socks_and_http_proxy_inbound_configs() {
     }))
     .expect("parse socks remote");
     let BuiltServerConfig::Socks(config) =
-        build_socks_config(&remote, &users).expect("build socks config")
+        build_socks_config(&remote, &users, false).expect("build socks config")
     else {
         panic!("expected Socks config");
     };
@@ -1675,7 +1693,7 @@ async fn builds_socks_and_http_proxy_inbound_configs() {
     // TLS socks fails loudly.
     let mut tls_socks = remote.clone();
     tls_socks.tls = Some(json!(1));
-    assert!(build_socks_config(&tls_socks, &users).is_err());
+    assert!(build_socks_config(&tls_socks, &users, false).is_err());
 
     let remote: NodeConfigResponse = serde_json::from_value(json!({
         "protocol": "http",
@@ -1686,7 +1704,7 @@ async fn builds_socks_and_http_proxy_inbound_configs() {
         "tls_settings": {"server_name": "proxy.example.com"}
     }))
     .expect("parse http remote");
-    let BuiltServerConfig::Http(config) = build_http_config(&remote, &users)
+    let BuiltServerConfig::Http(config) = build_http_config(&remote, &users, false)
         .await
         .expect("build http config")
     else {
@@ -1700,7 +1718,11 @@ async fn builds_socks_and_http_proxy_inbound_configs() {
     // Reality http fails loudly.
     let mut reality_http = remote;
     reality_http.tls = Some(json!(2));
-    assert!(build_http_config(&reality_http, &users).await.is_err());
+    assert!(
+        build_http_config(&reality_http, &users, false)
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -1723,7 +1745,7 @@ fn shadowsocks_legacy_multi_user_config() {
         },
     ];
     let BuiltServerConfig::Shadowsocks(config) =
-        shadowsocks::build_config(&remote, &users).expect("legacy multi-user")
+        shadowsocks::build_config(&remote, &users, false).expect("legacy multi-user")
     else {
         panic!("expected Shadowsocks config");
     };
@@ -1746,7 +1768,7 @@ fn shadowsocks_legacy_multi_user_config() {
             ..Default::default()
         },
     ];
-    let error = shadowsocks::build_config(&remote, &dup_users)
+    let error = shadowsocks::build_config(&remote, &dup_users, false)
         .err()
         .expect("duplicate credential must fail");
     assert!(!error.to_string().contains("same-secret"));
@@ -1759,10 +1781,10 @@ fn shadowsocks_legacy_multi_user_config() {
             ..Default::default()
         };
         assert!(
-            shadowsocks::build_config(&remote, &users).is_err(),
+            shadowsocks::build_config(&remote, &users, false).is_err(),
             "{cipher} multi-user must fail"
         );
-        assert!(shadowsocks::build_config(&remote, &users[..1]).is_ok());
+        assert!(shadowsocks::build_config(&remote, &users[..1], false).is_ok());
     }
 }
 
@@ -1983,7 +2005,7 @@ async fn flux_origin_plain_carries_private_key_and_requires_it() -> anyhow::Resu
         }]}
     }))?;
     let BuiltServerConfig::Flux(config) =
-        build_server_config(ProtocolKind::Flux, &remote, &users).await?
+        build_server_config(ProtocolKind::Flux, &remote, &users, false).await?
     else {
         panic!("expected Flux config");
     };
@@ -2016,7 +2038,7 @@ async fn flux_origin_plain_carries_private_key_and_requires_it() -> anyhow::Resu
             "cert_mode": "origin_plain"
         }]}
     }))?;
-    let error = match build_server_config(ProtocolKind::Flux, &remote, &users).await {
+    let error = match build_server_config(ProtocolKind::Flux, &remote, &users, false).await {
         Ok(_) => panic!("origin_plain without private_key must fail"),
         Err(error) => error,
     };
@@ -2039,7 +2061,7 @@ async fn flux_origin_plain_carries_private_key_and_requires_it() -> anyhow::Resu
         }]}
     }))?;
     assert!(
-        build_server_config(ProtocolKind::Flux, &remote, &users)
+        build_server_config(ProtocolKind::Flux, &remote, &users, false)
             .await
             .is_err()
     );
@@ -2343,7 +2365,7 @@ async fn audit33_flux_panel_kebab_options_and_skip_cert_verify() -> anyhow::Resu
         ..Default::default()
     }];
     let BuiltServerConfig::Flux(cfg) =
-        build_server_config(ProtocolKind::Flux, &remote, &users).await?
+        build_server_config(ProtocolKind::Flux, &remote, &users, false).await?
     else {
         panic!("expected Flux config");
     };

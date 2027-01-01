@@ -39,6 +39,7 @@ struct ShadowsocksMaterials<'a> {
 pub(super) fn build_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_remote(remote)?;
     let cipher = parse_cipher(remote)?;
@@ -47,7 +48,7 @@ pub(super) fn build_config(
 
     Ok(BuiltServerConfig::Shadowsocks(
         ::aerion::ShadowsocksServerConfig {
-            allow_private_destinations: false,
+            allow_private_destinations: allow_private,
             listen: listen_addr(remote)?,
             method: canonical_cipher(remote)?,
             password: materials.password,

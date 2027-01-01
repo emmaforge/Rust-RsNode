@@ -705,7 +705,9 @@ impl ServerController {
             return Ok(());
         }
 
-        let config = build_server_config(self.protocol, &remote, &users).await?;
+        let config =
+            build_server_config(self.protocol, &remote, &users, !self.routing.block_private)
+                .await?;
         // Compile routing before touching the running listener: a
         // bad panel route fails apply with the old config serving.
         let built_router =
@@ -806,7 +808,9 @@ impl ServerController {
             return;
         };
         let rebuilt = async {
-            let config = build_server_config(self.protocol, &remote, &users).await?;
+            let config =
+                build_server_config(self.protocol, &remote, &users, !self.routing.block_private)
+                    .await?;
             let built_router =
                 crate::routing::build_router(&remote, &self.routing, &self.geo_dir, false)
                     .await
@@ -1278,12 +1282,13 @@ async fn build_server_config(
     protocol: ProtocolKind,
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     match protocol {
-        ProtocolKind::Anytls => build_anytls_config(remote, users).await,
-        ProtocolKind::Flux => flux::build_config(remote, users).await,
-        ProtocolKind::Hysteria => build_hysteria_config(remote, users).await,
-        ProtocolKind::Mieru => build_mieru_config(remote, users),
+        ProtocolKind::Anytls => build_anytls_config(remote, users, allow_private).await,
+        ProtocolKind::Flux => flux::build_config(remote, users, allow_private).await,
+        ProtocolKind::Hysteria => build_hysteria_config(remote, users, allow_private).await,
+        ProtocolKind::Mieru => build_mieru_config(remote, users, allow_private),
         ProtocolKind::Sudoku => {
             let mut settings = remote
                 .sudoku
@@ -1367,7 +1372,7 @@ async fn build_server_config(
             options.validate()?;
             let (key, users) = split_primary(credentials_for_server(protocol, users)?)?;
             Ok(BuiltServerConfig::Sudoku(::aerion::SudokuServerConfig {
-                allow_private_destinations: false,
+                allow_private_destinations: allow_private,
                 listen: effective_listen_ip(remote)
                     .parse::<IpAddr>()
                     .map(|ip| SocketAddr::new(ip, remote.server_port))?,
@@ -1376,20 +1381,21 @@ async fn build_server_config(
                 options,
             }))
         }
-        ProtocolKind::Naive => build_naive_config(remote, users).await,
-        ProtocolKind::Shadowsocks => shadowsocks::build_config(remote, users),
-        ProtocolKind::Socks => build_socks_config(remote, users),
-        ProtocolKind::Http => build_http_config(remote, users).await,
-        ProtocolKind::Trojan => build_trojan_config(remote, users).await,
-        ProtocolKind::Tuic => build_tuic_config(remote, users).await,
-        ProtocolKind::Vless => build_vless_config(remote, users).await,
-        ProtocolKind::Vmess => build_vmess_config(remote, users).await,
+        ProtocolKind::Naive => build_naive_config(remote, users, allow_private).await,
+        ProtocolKind::Shadowsocks => shadowsocks::build_config(remote, users, allow_private),
+        ProtocolKind::Socks => build_socks_config(remote, users, allow_private),
+        ProtocolKind::Http => build_http_config(remote, users, allow_private).await,
+        ProtocolKind::Trojan => build_trojan_config(remote, users, allow_private).await,
+        ProtocolKind::Tuic => build_tuic_config(remote, users, allow_private).await,
+        ProtocolKind::Vless => build_vless_config(remote, users, allow_private).await,
+        ProtocolKind::Vmess => build_vmess_config(remote, users, allow_private).await,
     }
 }
 
 async fn build_anytls_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     require_tcp_network(remote, "AnyTLS")?;
     let tls = tls_config(remote)?;
@@ -1401,7 +1407,7 @@ async fn build_anytls_config(
     let multiplex = parse_anytls_multiplex(remote)?;
     let identity = aerion_tls_identity(&tls, "AnyTLS").await?;
     Ok(BuiltServerConfig::Anytls(::aerion::ServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         password: String::new(),
         users: credentials_for_server(ProtocolKind::Anytls, users)?,
@@ -1459,16 +1465,18 @@ fn hysteria_version(remote: &NodeConfigResponse) -> anyhow::Result<u64> {
 async fn build_hysteria_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     match hysteria_version(remote)? {
-        1 => build_hysteria1_config(remote, users).await,
-        _ => build_hysteria2_config(remote, users).await,
+        1 => build_hysteria1_config(remote, users, allow_private).await,
+        _ => build_hysteria2_config(remote, users, allow_private).await,
     }
 }
 
 async fn build_hysteria1_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_hysteria1_remote(remote)?;
     let tls = tls_config(remote)?;
@@ -1479,7 +1487,7 @@ async fn build_hysteria1_config(
     let identity = aerion_tls_identity(&tls, "Hysteria").await?;
     Ok(BuiltServerConfig::Hysteria(
         ::aerion::HysteriaServerConfig {
-            allow_private_destinations: false,
+            allow_private_destinations: allow_private,
             listen: listen_addr(remote)?,
             password: String::new(),
             users: credentials_for_server(ProtocolKind::Hysteria, users)?,
@@ -1499,6 +1507,7 @@ async fn build_hysteria1_config(
 async fn build_hysteria2_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_hysteria2_remote(remote)?;
     let tls = tls_config(remote)?;
@@ -1517,7 +1526,7 @@ async fn build_hysteria2_config(
     };
     Ok(BuiltServerConfig::Hysteria2(
         ::aerion::Hysteria2ServerConfig {
-            allow_private_destinations: false,
+            allow_private_destinations: allow_private,
             listen: listen_addr(remote)?,
             password: String::new(),
             users: credentials_for_server(ProtocolKind::Hysteria, users)?,
@@ -1629,6 +1638,7 @@ fn hysteria1_obfs_password(remote: &NodeConfigResponse) -> anyhow::Result<Option
 fn build_mieru_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     ignore_mieru_unused_fields(remote);
     let users = users
@@ -1641,7 +1651,7 @@ fn build_mieru_config(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(BuiltServerConfig::Mieru(::aerion::MieruServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         username: String::new(),
         password: String::new(),
@@ -1656,6 +1666,7 @@ fn build_mieru_config(
 async fn build_naive_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_naive_remote(remote)?;
     let tls = tls_config(remote)?;
@@ -1669,7 +1680,7 @@ async fn build_naive_config(
         .split_once(':')
         .with_context(|| "Naive primary credential must be username:password".to_string())?;
     Ok(BuiltServerConfig::Naive(::aerion::NaiveServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         username: username.to_string(),
         password: password.to_string(),
@@ -1692,6 +1703,7 @@ async fn build_naive_config(
 async fn build_trojan_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_trojan_remote(remote)?;
     let transport = vless_transport(remote)?;
@@ -1714,7 +1726,7 @@ async fn build_trojan_config(
     };
     let has_reality = reality.is_some();
     Ok(BuiltServerConfig::Trojan(::aerion::TrojanServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         password: String::new(),
         users: credentials_for_server(ProtocolKind::Trojan, users)?,
@@ -1738,6 +1750,7 @@ async fn build_trojan_config(
 fn build_socks_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     ensure!(
         remote.tls_mode() == 0,
@@ -1761,7 +1774,7 @@ fn build_socks_config(
         "SOCKS node enables neither TCP CONNECT nor UDP ASSOCIATE"
     );
     Ok(BuiltServerConfig::Socks(::aerion::SocksServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         password: String::new(),
         users: credentials_for_server(ProtocolKind::Socks, users)?,
@@ -1778,6 +1791,7 @@ fn build_socks_config(
 async fn build_http_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     ensure!(
         matches!(remote.tls_mode(), 0 | 1),
@@ -1816,7 +1830,7 @@ async fn build_http_config(
         )
     };
     Ok(BuiltServerConfig::Http(::aerion::HttpServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         password: String::new(),
         users: credentials_for_server(ProtocolKind::Http, users)?,
@@ -1860,6 +1874,7 @@ fn proxy_inbound_networks(
 async fn build_tuic_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_tuic_remote(remote)?;
     let tls = tls_config(remote)?;
@@ -1884,7 +1899,7 @@ async fn build_tuic_config(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(BuiltServerConfig::Tuic(::aerion::TuicServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         uuid: String::new(),
         password: String::new(),
@@ -1904,6 +1919,7 @@ async fn build_tuic_config(
 async fn build_vless_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_vless_remote(remote)?;
     let credentials = credentials_for_server(ProtocolKind::Vless, users)?;
@@ -1936,7 +1952,7 @@ async fn build_vless_config(
     };
     let has_reality = reality.is_some();
     Ok(BuiltServerConfig::Vless(::aerion::VlessServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         user_id,
         users: rest,
@@ -1960,6 +1976,7 @@ async fn build_vless_config(
 async fn build_vmess_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     validate_vmess_remote(remote, users)?;
     let credentials = credentials_for_server(ProtocolKind::Vmess, users)?;
@@ -1982,7 +1999,7 @@ async fn build_vmess_config(
         (None, None, Vec::new(), None)
     };
     Ok(BuiltServerConfig::Vmess(::aerion::VmessServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         listen: listen_addr(remote)?,
         user_id,
         users: rest,

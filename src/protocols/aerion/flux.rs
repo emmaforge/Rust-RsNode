@@ -689,6 +689,7 @@ pub(super) fn probe_targets(
 pub(super) async fn build_config(
     remote: &NodeConfigResponse,
     users: &[PanelUser],
+    allow_private: bool,
 ) -> anyhow::Result<BuiltServerConfig> {
     let (key, extra_users) = split_primary(credentials_for_server(ProtocolKind::Flux, users)?)?;
     let settings = parse_settings(remote)?;
@@ -1114,7 +1115,7 @@ pub(super) async fn build_config(
     });
 
     let server_config = ::aerion::FluxServerConfig {
-        allow_private_destinations: false,
+        allow_private_destinations: allow_private,
         key,
         users: extra_users,
         udp: udp_enabled,
