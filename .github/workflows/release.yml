@@ -495,14 +495,14 @@ jobs:
           fi
           # audit25 L07: a bundle must come from its own leg
           # directory (linux-release-bundle-<suffix>).
-          for _f in $(find dist-artifacts -type f -printf '%p\n'); do
+          while IFS= read -r -d '' _f; do
             _leg="$(printf '%s' "$_f" | cut -d/ -f2)"
             _base="$(basename "$_f")"
             case "$_base" in
               *-"${_leg#linux-release-bundle-}".tar.gz|*-"${_leg#linux-release-bundle-}".tar.gz.sha256) ;;
               *) echo "artifact $_base in wrong leg dir $_leg" >&2; exit 1 ;;
             esac
-          done
+          done < <(find dist-artifacts -type f -print0)
           find dist-artifacts -type f -exec mv -t dist/ {} +
 
       - name: Assert exact release asset set
